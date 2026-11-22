@@ -1915,9 +1915,13 @@ ${(() => {
         return '<span class="badge neutral">观望 ' + conf + "</span>";
       };
       const accBadge = (it) => {
-        if (it.anti) return ' <span style="color:var(--up);font-weight:700" title="信号引擎在此品种命中率<30%——反指！">🚫反指' + it.sym_acc + "</span>";
-        if (it.sym_acc) return ' <span class="muted small" title="信号引擎在该品种的历史命中率">🎯' + it.sym_acc + "</span>";
-        return "";
+        let s = "";
+        if (it.anti) s += ' <span style="color:var(--up);font-weight:700" title="信号引擎在此品种命中率<30%——反指！">🚫反指' + it.sym_acc + "</span>";
+        else if (it.sym_acc) s += ' <span class="muted small" title="信号引擎在该品种的历史命中率">🎯' + it.sym_acc + "</span>";
+        if (it.calibrated != null && it.calibrated < it.confidence - 15) {
+          s += ' <span style="color:var(--warn);font-size:10px" title="该置信度区间实际命中率仅' + it.calibrated + '%——引擎在此区间过度自信">⚡实际' + it.calibrated + "%</span>";
+        }
+        return s;
       };
       const rows = items.map((it) => {
         const cls = it.direction === "long" ? "bull" : it.direction === "short" ? "bear" : "neutral";

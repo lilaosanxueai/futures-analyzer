@@ -2723,6 +2723,7 @@ async def _compute_trading_desk():
             "evidence": sig.get("evidence", [])[:3],
             "plan": plan, "position": position,
             "sym_acc": _sym_acc, "anti": _anti,
+            "calibrated": _SIG_CALIB.get(int(sig["confidence"] // 10) * 10),
         }
         # ★ 行级风险着色：红=高危(陷阱≥70/判停) 黄=谨慎(陷阱≥50/减半) 绿=安全
         trap = sig.get("trap_risk", 0) or 0
@@ -5967,6 +5968,8 @@ async def _sig_settle_daily() -> dict:
 _SIM_BAND_ACC: dict[int, dict] = {}
 # 品种级信号反指缓存：{sym: {n, hit_rate}}——命中率<30% 且 ≥5 样本 → 该品种信号标记反指
 _SYM_ANTI: dict[str, dict] = {}
+# 置信度校准表：{band: calibrated_pct}——引擎说X%→实际Y%，用校准值替代原始置信度
+_SIG_CALIB: dict[int, float] = {}
 
 
 def _refresh_sim_band_acc() -> None:
@@ -5987,6 +5990,11 @@ def _refresh_sim_band_acc() -> None:
         for s, hits in syms.items():
             hr = round(sum(hits) / len(hits) * 100, 1)
             _SYM_ANTI[s] = {"n": len(hits), "hit_rate": hr}
+        # ★ 置信度校准：每个置信带的实际命中率 → 用于校准显示
+        _SIG_CALIB.clear()
+        for b, hits in bands.items():
+            if len(hits) >= 3:
+                _SIG_CALIB[b] = round(sum(hits) / len(hits) * 100, 1)
     except Exception:
         pass
 
