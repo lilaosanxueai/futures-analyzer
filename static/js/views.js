@@ -1914,8 +1914,11 @@ ${(() => {
         if (dir === "short") return '<span class="badge bear">空 ' + conf + "</span>";
         return '<span class="badge neutral">观望 ' + conf + "</span>";
       };
-      const accBadge = (it) => it.sym_acc
-        ? ' <span class="muted small" title="信号引擎在该品种的历史命中率">🎯' + it.sym_acc + "</span>" : "";
+      const accBadge = (it) => {
+        if (it.anti) return ' <span style="color:var(--up);font-weight:700" title="信号引擎在此品种命中率<30%——反指！">🚫反指' + it.sym_acc + "</span>";
+        if (it.sym_acc) return ' <span class="muted small" title="信号引擎在该品种的历史命中率">🎯' + it.sym_acc + "</span>";
+        return "";
+      };
       const rows = items.map((it) => {
         const cls = it.direction === "long" ? "bull" : it.direction === "short" ? "bear" : "neutral";
         const ev = (it.evidence && it.evidence[0]) || it.regime || "";

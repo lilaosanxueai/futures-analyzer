@@ -1417,12 +1417,25 @@ async def _comprehensive_shield(positions: list[dict], scan_result: dict):
             try:
                 _sym_pref = _ths_pref(sym_key)
                 _sig_dir = _SIG_TRACK.get("last_dir", {}).get(_sym_pref, "")
+                # 反指检测
+                _anti_info = _SYM_ANTI.get(_sym_pref, {})
+                _is_anti = (_anti_info.get("n", 0) >= 5 and _anti_info.get("hit_rate", 100) < 30)
+                if _is_anti:
+                    _emit_event({
+                        "id": f"newpos-anti-{now_ms}-{sym_key}", "ts": now_ms,
+                        "kind": "diag", "etype": "NEW_POS", "level": "warn",
+                        "symbol": _sym_pref, "name": "", "dir": "down", "price": pos.get("avg_entry"),
+                        "text": f"🚫 反指品种！{sym_key} — 信号引擎在此品种命中率仅 "
+                                f"{_anti_info['hit_rate']}%（{_anti_info['n']} 次）"
+                                f"——{'反着做可能更准，或干脆不做' if _sig_dir else '建议回避'}",
+                        "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
+                    })
                 if _sig_dir in ("long", "short"):
                     pos_dir = pos.get("direction", "long")
                     aligned_sig = (pos_dir == _sig_dir)
                     side = "多" if pos_dir == "long" else "空"
                     sig_side = "多" if _sig_dir == "long" else "空"
-                    if aligned_sig:
+                    if aligned_sig and not _is_anti:
                         _emit_event({
                             "id": f"newpos-{now_ms}-{sym_key}", "ts": now_ms,
                             "kind": "diag", "etype": "NEW_POS", "level": "info",
@@ -2686,6 +2699,7 @@ async def _compute_trading_desk():
 
         # ★ 品种级信号战绩（引擎在这个品种上命中了几次）
         _sym_acc = ""
+        _anti = False
         try:
             _sig_track_load()
             _s_settled = [e for e in _SIG_TRACK["events"]
@@ -2693,6 +2707,9 @@ async def _compute_trading_desk():
             if len(_s_settled) >= 3:
                 _s_hits = sum(1 for e in _s_settled if e["hit"])
                 _sym_acc = f"{_s_hits}/{len(_s_settled)}"
+            # 反指检测：≥5 样本且 <30% 命中率
+            if len(_s_settled) >= 5 and _s_hits / len(_s_settled) < 0.30:
+                _anti = True
         except Exception:
             pass
 
@@ -2705,7 +2722,7 @@ async def _compute_trading_desk():
             "risk_note": sig.get("risk_note", ""),
             "evidence": sig.get("evidence", [])[:3],
             "plan": plan, "position": position,
-            "sym_acc": _sym_acc,
+            "sym_acc": _sym_acc, "anti": _anti,
         }
         # ★ 行级风险着色：红=高危(陷阱≥70/判停) 黄=谨慎(陷阱≥50/减半) 绿=安全
         trap = sig.get("trap_risk", 0) or 0
@@ -5948,20 +5965,28 @@ async def _sig_settle_daily() -> dict:
 
 # 模拟引擎置信度门控缓存：{band: {n, hit_rate}}——从信号战绩同步
 _SIM_BAND_ACC: dict[int, dict] = {}
+# 品种级信号反指缓存：{sym: {n, hit_rate}}——命中率<30% 且 ≥5 样本 → 该品种信号标记反指
+_SYM_ANTI: dict[str, dict] = {}
 
 
 def _refresh_sim_band_acc() -> None:
-    """从 signal_track 已结算事件按置信带聚合命中率 → 供模拟引擎门控。"""
+    """从 signal_track 已结算事件按置信带+品种聚合命中率 → 供模拟引擎门控+反指标记。"""
     try:
         _sig_track_load()
         settled = [e for e in _SIG_TRACK["events"] if e.get("settled") and e.get("hit") is not None]
         bands: dict[int, list] = {}
+        syms: dict[str, list] = {}
         for e in settled:
             b = int(e.get("confidence", 0) // 10) * 10
             bands.setdefault(b, []).append(e["hit"])
+            syms.setdefault(e["symbol"], []).append(e["hit"])
         _SIM_BAND_ACC.clear()
         for b, hits in bands.items():
             _SIM_BAND_ACC[b] = {"n": len(hits), "hit_rate": round(sum(hits) / len(hits) * 100, 1)}
+        _SYM_ANTI.clear()
+        for s, hits in syms.items():
+            hr = round(sum(hits) / len(hits) * 100, 1)
+            _SYM_ANTI[s] = {"n": len(hits), "hit_rate": hr}
     except Exception:
         pass
 
