@@ -307,8 +307,25 @@ THS_SYNC: dict = {"enabled": False, "mirror": False, "last": None, "quotes": [],
                   "positions": [], "log": []}
 
 
+_APP_LOG_FILE = BASE_DIR / "app.log"
+_APP_LOG_LAST = {"msg": None}
+
+
 def _ths_log(msg: str) -> None:
+    """In-memory ring (30 lines, dies with the process) + persistent app.log.
+    The ring alone made "did the brief / the report card ever run?" unanswerable after a restart.
+    Consecutive repeats are collapsed (the per-minute "读取失败" lines)."""
     THS_SYNC["log"] = ([f"{datetime.now().strftime('%H:%M:%S')} {msg}"] + THS_SYNC["log"])[:30]
+    if msg == _APP_LOG_LAST["msg"]:
+        return
+    _APP_LOG_LAST["msg"] = msg
+    try:
+        if _APP_LOG_FILE.exists() and _APP_LOG_FILE.stat().st_size > 2 * 1024 * 1024:
+            _APP_LOG_FILE.replace(BASE_DIR / "app_old.log")
+        with _APP_LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass  # logging must never break the caller
 
 
 def _ths_hwnd() -> Optional[int]:
@@ -804,6 +821,224 @@ def _trading_day(now: Optional[datetime] = None) -> str:
     return ((now + timedelta(days=1)) if now.hour >= 20 else now).strftime("%Y-%m-%d")
 
 
+# ---------------------------------------------------------------- 历史事实（金额口径）
+# 一份合约的"点"因品种而异（甲醇 10 元/点、PTA 5 元、纯碱 20 元）——把不同品种的点数直接相加
+# 当成盈亏是错的。凡是跨品种的汇总、排行、"哪个模式最亏钱"的结论，一律用这里的方法按金额算。
+
+def _t_yuan(t: dict) -> Optional[float]:
+    """一笔交易的钱数：官方金额优先（档案 official_pnl / 成交回报 result_yuan），
+    否则 点数 × 合约乘数 × 手数。算不出返回 None。"""
+    for k in ("result_yuan", "official_pnl"):
+        v = t.get(k)
+        if v is not None:
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                pass
+    try:
+        pts = float(t["result_pts"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    mult = CONTRACT_MULTIPLIER.get(_variety_prefix(str(t.get("symbol", ""))), 10)
+    return pts * mult * float(t.get("lots") or 1)
+
+
+def _t_fee(t: dict) -> Optional[float]:
+    """一笔交易的手续费（元）：成交回报记在 fee，交割单导入记在 fees；两处都没有返回 None。"""
+    for k in ("fee", "fees"):
+        v = t.get(k)
+        if v is not None:
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _fmt_yuan(v: Optional[float], signed: bool = True) -> str:
+    """金额统一写法：+1,234 / -567 元（给人看的文案一律走它，避免各处正负号格式不一）"""
+    if v is None:
+        return "--"
+    s = f"{abs(v):,.0f}"
+    if v < 0:
+        return "-" + s + " 元"
+    return ("+" if signed and v > 0 else "") + s + " 元"
+
+
+def _wilson(k: int, n: int, z: float = 1.96) -> tuple[Optional[float], Optional[float]]:
+    """k/n 的 95% Wilson 区间（百分数）。样本少时区间很宽——这正是它的用途。"""
+    if not n:
+        return None, None
+    import math
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return round(max(0.0, centre - half) * 100, 1), round(min(1.0, centre + half) * 100, 1)
+
+
+_HIST_CACHE: dict = {"ts": 0.0}
+
+
+HOLD_CUT_MIN = 30   # 「拿得久」的分界（分钟）。10 / 30 / 60 分钟三档结论一致，取中间这档
+STACK_LIMIT = 3     # 同品种同方向同时持有的手数上限。历史：已有 3 笔以上时再开的 145 笔合计 −15,460 元
+
+
+def _hold_min_of(t: dict) -> Optional[float]:
+    """一笔交易的持时（分钟）：交割单的 hold_min 优先，没有就用 平仓时刻−开仓时刻。"""
+    if t.get("hold_min") is not None:
+        try:
+            return float(t["hold_min"])
+        except (TypeError, ValueError):
+            pass
+    try:
+        return (float(t["closed_ts"]) - float(t["ts"])) / 60000
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _stack_split(items: list) -> dict[str, list]:
+    """按「开仓那一刻手里已有的同品种同向仓位数」给一组已平仓交易分组：
+    "0" / "1" / "2" / "3"（3 笔及以上），值是各组的金额列表（元）。
+    这是这位交易者亏损的最大来源——同一个品种同一个方向不断加仓，行情不利时一起亏。"""
+    by_sd: dict[tuple, list] = {}
+    for t in sorted(items, key=lambda x: x["ts"]):
+        by_sd.setdefault((t["symbol"], t.get("direction")), []).append(t)
+    out = {"0": [], "1": [], "2": [], "3": []}
+    for t in items:
+        y = _t_yuan(t)
+        if y is None:
+            continue
+        n = sum(1 for o in by_sd.get((t["symbol"], t.get("direction")), ())
+                if o is not t and o["ts"] <= t["ts"] and o["closed_ts"] >= t["ts"])
+        out[str(min(n, 3))].append(y)
+    return out
+
+
+def _history_facts() -> dict:
+    """全部真实历史按金额重算的事实，10 分钟缓存：
+    reopen   —— 开仓前 30 分钟内有平仓的那些单子，按"前一批平仓是亏/赚/混合"分开（每笔只归一次）；
+                fast10 / rest —— 开仓前 10 分钟内有平仓的 vs 其余；
+    hold     —— 持仓不足 HOLD_CUT_MIN 分钟就平掉的 vs 拿过这个时长的；
+    day_first / day_rest —— 每个交易日开的第一笔 vs 当天其余；
+    stack    —— 开仓那一刻手里已有的同品种同向仓位数（"0" / "1" / "2" / "3"=3 笔及以上）；
+    streak   —— 连亏 ≥3 笔之后平掉的那一笔（after）vs 其余（other）；
+    hours    —— 按开仓钟点的金额；worst_hour_* —— 亏得最多的钟点及其占总亏损的比例。
+    每组带 sq（平方和），用来算两组差距是不是在统计误差内（见 _yuan_stats）。"""
+    import bisect
+    import math as _math
+    now = time.time()
+    if _HIST_CACHE.get("reopen") and now - _HIST_CACHE["ts"] < 600:
+        return _HIST_CACHE
+    closed = sorted([t for t in _load_full_trades() if t.get("status") == "closed"
+                     and t.get("source") != "auto" and t.get("ts") and t.get("closed_ts")
+                     and t.get("result_pts") is not None], key=lambda t: t["closed_ts"])
+    close_ts = [c["closed_ts"] for c in closed]
+    close_y = [_t_yuan(c) for c in closed]
+    # 同一毫秒平仓的几笔算一个"批次"（一键全平 / 批量成交）。一批里有亏有赚时"前一笔是亏是赚"没有唯一答案，单独归一类
+    batch_of: list[int] = []
+    for k, ts in enumerate(close_ts):
+        batch_of.append(batch_of[-1] if k and ts == close_ts[k - 1] else k)   # 批次号 = 该批第一笔的下标
+    batch_kind: dict[int, str] = {}
+    for k, b in enumerate(batch_of):
+        s = "L" if close_y[k] < 0 else "W" if close_y[k] > 0 else "M"
+        batch_kind[b] = s if batch_kind.get(b, s) == s else "M"
+
+    def _bucket():
+        return {"n": 0, "wins": 0, "yuan": 0.0, "sq": 0.0}
+
+    def _add(b: dict, y: float):
+        b["n"] += 1
+        b["yuan"] += y
+        b["sq"] += y * y
+        b["wins"] += 1 if y > 0 else 0
+
+    reopen = {"after_loss": _bucket(), "after_win": _bucket(), "after_mixed": _bucket(),
+              "fast10": _bucket(), "rest": _bucket()}
+    hold = {"short": _bucket(), "long": _bucket()}
+    day = {"first": _bucket(), "rest": _bucket()}
+    streak = {"after": _bucket(), "other": _bucket()}   # 连亏 ≥3 笔之后平掉的那一笔 vs 其余
+    # 按平仓先后数连亏：前面已连续亏 3 笔及以上，这一笔算 streak["after"]
+    after_lose3: set = set()
+    run = 0
+    for c in closed:
+        if run >= 3:
+            after_lose3.add(id(c))
+        run = run + 1 if (_t_yuan(c) or 0) < 0 else 0
+    hours: dict[int, dict] = {}
+    first_open: dict[str, int] = {}       # 交易日 → 当天最早的开仓时刻
+    for t in sorted(closed, key=lambda x: x["ts"]):
+        td = _trading_day(datetime.fromtimestamp(t["ts"] / 1000))
+        first_open.setdefault(td, t["ts"])
+    total_yuan = 0.0
+    for t in closed:
+        y = _t_yuan(t)
+        if y is None:
+            continue
+        ot = datetime.fromtimestamp(t["ts"] / 1000)
+        hd = hours.setdefault(ot.hour, _bucket())
+        _add(hd, y)
+        total_yuan += y
+        # 开仓前 30 分钟内最近的一个平仓批次（每笔只归一次；重叠持仓不会重复计数）
+        i = bisect.bisect_left(close_ts, t["ts"]) - 1
+        gap = t["ts"] - close_ts[i] if i >= 0 else None
+        if gap is not None and gap <= 30 * 60 * 1000:
+            kind = batch_kind[batch_of[i]]
+            _add(reopen["after_loss" if kind == "L" else "after_win" if kind == "W" else "after_mixed"], y)
+            _add(reopen["fast10"] if gap <= 10 * 60 * 1000 else reopen["rest"], y)
+        else:
+            _add(reopen["rest"], y)
+        hm = _hold_min_of(t)
+        if hm is not None:
+            _add(hold["long" if hm >= HOLD_CUT_MIN else "short"], y)
+        _add(day["first"] if t["ts"] == first_open.get(_trading_day(ot)) else day["rest"], y)
+        _add(streak["after" if id(t) in after_lose3 else "other"], y)
+    stack = {}
+    for k, ys in _stack_split(closed).items():
+        stack[k] = {"n": len(ys), "wins": sum(1 for y in ys if y > 0),
+                    "yuan": sum(ys), "sq": sum(y * y for y in ys)}
+    worst = min(hours, key=lambda h: hours[h]["yuan"]) if hours else None
+    worst_yuan = hours[worst]["yuan"] if worst is not None else 0.0
+    hour_out = {}
+    for h, v in hours.items():
+        mean = v["yuan"] / v["n"]
+        var = max(0.0, v["sq"] / v["n"] - mean * mean)
+        se = _math.sqrt(var / v["n"]) if v["n"] > 1 else None
+        hour_out[h] = {"n": v["n"], "yuan": round(v["yuan"], 1), "total_yuan": round(v["yuan"], 1),
+                       "avg": round(mean, 1), "avg_yuan": round(mean, 1),
+                       "se": round(se, 1) if se is not None else None,
+                       "t": round(mean / se, 2) if se else None,
+                       "win_rate": round(v["wins"] / v["n"] * 100, 1)}
+    _HIST_CACHE.update(
+        ts=now, reopen=reopen, hold=hold, day=day, stack=stack, streak=streak, n_timed=len(closed), total_yuan=round(total_yuan, 1),
+        hours=hour_out,
+        worst_hour=worst, worst_hour_n=hours[worst]["n"] if worst is not None else 0,
+        worst_hour_yuan=round(worst_yuan, 1),
+        worst_hour_share=round(worst_yuan / total_yuan * 100) if total_yuan < 0 else None)
+    return _HIST_CACHE
+
+
+def _bucket_t(a: dict, b: dict) -> Optional[float]:
+    """两组（_history_facts 的桶）均值差的 t 值：差值 ÷ 标准误。任一组不足 10 笔回 None。"""
+    import math
+    if a["n"] < 10 or b["n"] < 10:
+        return None
+
+    def _var(d):
+        m = d["yuan"] / d["n"]
+        return max(0.0, d["sq"] / d["n"] - m * m) / d["n"]
+
+    va, vb = _var(a), _var(b)
+    return (a["yuan"] / a["n"] - b["yuan"] / b["n"]) / math.sqrt(va + vb) if (va + vb) > 0 else None
+
+
+def _bucket_txt(b: dict) -> str:
+    """一个桶的简写：54 笔均 -23 元（胜率 46%）"""
+    if not b["n"]:
+        return "0 笔"
+    return f"{b['n']} 笔均 {b['yuan'] / b['n']:+,.0f} 元（胜率 {b['wins'] / b['n'] * 100:.0f}%）"
+
+
 # ---------------------------------------------------------------- 成交回报解析（UIA 直读成交 tab）
 _FILL_COLS = ["time", "name", "contract", "bs", "oc", "price", "pnl", "fee", "lots", "seq", "usage"]
 _ITEM_JUNK = re.compile(r"^Item: System\.Data\.DataRowView")
@@ -1136,6 +1371,7 @@ async def ths_sync_loop():
                 r = await _ths_scan_once()
                 if r.get("ok"):
                     _scan_fail_streak = 0
+                    _SHIELD_STATE["_ths_seen_once"] = True  # ★ 连过一次后不再重复"未打开"日志
                     pos = r.get("positions") or []
                     if pos:
                         interval = 15  # ★ 有持仓 → 高频模式
@@ -1148,17 +1384,26 @@ async def ths_sync_loop():
                 else:
                     _scan_fail_streak += 1
                     now_ms = int(time.time() * 1000)
-                    if _scan_fail_streak >= 3 and now_ms - _blind_last_ts > 10 * 60 * 1000:
-                        _blind_last_ts = now_ms
-                        _ths_log(f"⚠ 盯屏失明：连续 {_scan_fail_streak} 次读取失败（{r.get('err', '?')}）")
-                        _emit_event({
-                            "id": f"shield-blind-{now_ms}", "ts": now_ms,
-                            "kind": "diag", "etype": "SHIELD", "level": "fatal",
-                            "symbol": "", "name": "", "dir": "down", "price": None,
-                            "text": f"👁️ 盯屏失明！连续 {_scan_fail_streak} 次读取期货通失败——"
-                                    f"盾已看不到你的持仓，检查期货通窗口是否被关/卡死",
-                            "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
-                        }, feishu=True, feishu_text="🛡️ 盯屏失明告警\n盾已看不到持仓，请检查期货通窗口")
+                    _err = r.get("err") or ""
+                    _ths_not_open = "没找到期货通窗口" in _err
+                    if _ths_not_open:
+                        # 期货通根本没开 → 不是失明，是未连。静默等连，不发 fatal 不推飞书
+                        _scan_fail_streak = 0
+                        if not _SHIELD_STATE.get("_ths_seen_once"):
+                            _ths_log(f"期货通未打开（等待连接中）")
+                    else:
+                        # 窗口在但读不进树 → 这才是失明（可能卡死/未登录交易页）
+                        if _scan_fail_streak >= 3 and now_ms - _blind_last_ts > 10 * 60 * 1000:
+                            _blind_last_ts = now_ms
+                            _ths_log(f"⚠ 盯屏失明：连续 {_scan_fail_streak} 次读取失败（{_err}）")
+                            _emit_event({
+                                "id": f"shield-blind-{now_ms}", "ts": now_ms,
+                                "kind": "diag", "etype": "SHIELD", "level": "fatal",
+                                "symbol": "", "name": "", "dir": "down", "price": None,
+                                "text": f"👁️ 盯屏失明！连续 {_scan_fail_streak} 次读取期货通失败（{_err}）——"
+                                        f"窗口在但读不进数据，可能卡死或未登录交易页",
+                                "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
+                            }, feishu=True, feishu_text=f"🛡️ 盯屏失明告警\n{_err}——窗口在但读不进数据")
         except Exception:
             pass
         await asyncio.sleep(interval)
@@ -1226,13 +1471,18 @@ async def _comprehensive_shield(positions: list[dict], scan_result: dict):
         side = "多" if direction == "long" else "空"
         sv = rp_syms.get(sym, {})
 
-        if sv.get("verdict") == "停":
+        _dn = sv.get("long_n" if direction == "long" else "short_n", 0)
+        _dy = sv.get("long_yuan" if direction == "long" else "short_yuan", 0)
+        if sv.get("verdict") == "停" and sv.get("dir_ban") == direction:
             alerts.append(("fatal", sym,
-                f"🚫 G12 判停！{pos['symbol']} {side} — 历史 {sv.get('total',0):+.0f}点/{sv.get('n',0)}笔"))
-        if sv.get("dir_ban") == direction:
-            dp = sv.get(f"{'long' if direction=='long' else 'short'}_pts", 0)
+                f"🚫 G12 判停品种、且禁{side}！{pos['symbol']} {side} — 历史 {sv.get('n', 0)} 笔合计 "
+                f"{_fmt_yuan(sv.get('total_yuan', 0))}，其中{side}单 {_dn} 笔 {_fmt_yuan(_dy)}"))
+        elif sv.get("verdict") == "停":
             alerts.append(("fatal", sym,
-                f"🚫 G12 方向禁令！{pos['symbol']} {side} 累计 {dp:+.0f} 点"))
+                f"🚫 G12 判停！{pos['symbol']} {side} — 历史 {sv.get('n', 0)} 笔合计 {_fmt_yuan(sv.get('total_yuan', 0))}"))
+        elif sv.get("dir_ban") == direction:
+            alerts.append(("fatal", sym,
+                f"🚫 G12 方向禁令！{pos['symbol']} {side} 累计 {_dn} 笔 {_fmt_yuan(_dy)}"))
         if sv.get("verdict") == "减" and lots > 1:
             alerts.append(("warn", sym,
                 f"⚠️ {pos['symbol']} 应减半（当前 {lots} 手）"))
@@ -1248,11 +1498,26 @@ async def _comprehensive_shield(positions: list[dict], scan_result: dict):
             if fresh:
                 names = "、".join(sorted({l["symbol"] for l in fresh}))
                 alerts.append(("fatal", "",
-                    f"🚫 G13 失血时段开仓！{hour:02d}:00 槽历史均 {bh['avg']:+.1f} 点"
-                    f"（{bh['n']}笔/{bh['total']:+.0f}）— {names}，立即评估是否离场"))
+                    f"🚫 G13 失血时段开仓！{hour:02d}:00 槽历史 {bh['n']} 笔均 {_fmt_yuan(bh['avg_yuan'])}"
+                    f"（合计 {_fmt_yuan(bh['total_yuan'])}）— {names}，立即评估是否离场"))
             else:
                 alerts.append(("warn", "",
-                    f"⏰ G13 失血时段 {hour:02d}:00 持仓中（历史均 {bh['avg']:+.1f} 点/{bh['n']}笔）"))
+                    f"⏰ G13 失血时段 {hour:02d}:00 持仓中（历史 {bh['n']} 笔均 {_fmt_yuan(bh['avg_yuan'])}）"))
+
+    # ═══ ① C 同向叠加：同品种同方向的合计手数超过 STACK_LIMIT ═══
+    # 历史上最伤钱的就是这个：手里已有 3 笔以上同向仓时再开的 145 笔合计 −15,460 元（见 _history_facts()["stack"]）
+    _sd_lots: dict[tuple, float] = {}
+    for pos in positions:
+        k = (_ths_pref(pos.get("symbol", "")), pos.get("direction", "long"))
+        _sd_lots[k] = _sd_lots.get(k, 0.0) + float(pos.get("lots") or 1)
+    _s3 = (_history_facts().get("stack") or {}).get("3") or {}
+    for (sym_k, dir_k), lots_k in _sd_lots.items():
+        if lots_k > STACK_LIMIT:
+            _hist = (f"。历史上手里已有 {STACK_LIMIT} 笔以上同向仓时再开的 {_s3['n']} 笔合计 "
+                     f"{_s3['yuan']:+,.0f} 元") if _s3.get("n") else ""
+            alerts.append(("warn", sym_k,
+                f"🧱 同向叠加：{sym_k} {'多' if dir_k == 'long' else '空'}单合计 {lots_k:g} 手"
+                f"（上限 {STACK_LIMIT}）{_hist}"))
 
     # ═══ ① B 逼近止损预警（预测性——不等穿了才喊）═══
     for pos in positions:
@@ -1339,28 +1604,36 @@ async def _comprehensive_shield(positions: list[dict], scan_result: dict):
             alerts.append(("warn", "", f"🔗 {group_name} 同向持仓 {len(overlap)} 个（{', '.join(sorted(overlap))}）— 隐形杠杆"))
 
     # ═══ ⑤ 日亏停手线 + 日内交易频率 ═══
-    total_floating = sum(p.get("float_pnl") or 0 for p in positions)
+    today_trades = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today_str]
     daily_stop_pct = float(cfg.get("daily_stop", 0) or 0)
     if daily_stop_pct > 0:
-        total_daily_pts = _SHIELD_STATE["daily_pnl"] + total_floating
-        # 与闸门一致：daily_stop = 权益百分比 → 换算成元（点 × 当前持仓最大乘数，保守）
-        acct_yuan = float(cfg.get("account_size") or 0) or float(acct.get("equity") or 0)
-        max_mult = max((CONTRACT_MULTIPLIER.get(_variety_prefix(p.get("symbol", "")), 10)
-                        for p in positions), default=10)
-        pnl_yuan = total_daily_pts * max_mult
+        # 旧版把各品种的点数直接相加再乘"当前持仓里最大的乘数"——跨品种的点不能加，乘数也不同。
+        # 现在：优先用真实权益变化（当日第一个权益采样 → 现在，含手续费和系统没看到的成交）；
+        # 没有采样时逐笔折成元（点 × 该品种乘数 × 手数）再合计。
+        eq_now = float(acct.get("equity") or 0)
+        eq_start = _equity_day_start(today_str)
+        if eq_now > 0 and eq_start:
+            pnl_yuan, acct_yuan, basis = eq_now - eq_start, eq_start, "按账户权益变化"
+        else:
+            def _yuan_of(sym: str, pts, lots) -> float:
+                m = CONTRACT_MULTIPLIER.get(_variety_prefix(_ths_pref(sym or "")), 10)
+                return float(pts or 0) * m * float(lots or 1)
+            pnl_yuan = sum(_yuan_of(p.get("symbol", ""), p.get("float_pnl"), p.get("lots")) for p in positions)
+            pnl_yuan += sum(_yuan_of(l.get("symbol", ""), l.get("final_pnl"), l.get("lots"))
+                            for l in today_trades if "closed_ts" in l)
+            acct_yuan, basis = float(cfg.get("account_size") or 0) or eq_now, "按逐笔金额合计"
         stop_yuan = acct_yuan * daily_stop_pct / 100
         if stop_yuan > 0 and pnl_yuan <= -stop_yuan:
             alerts.append(("fatal", "",
-                f"🛑 日亏停手线触发！今日 {total_daily_pts:+.0f} 点 ≈ {pnl_yuan:+,.0f} 元，"
+                f"🛑 日亏停手线触发！今日 {pnl_yuan:+,.0f} 元（{basis}），"
                 f"超 -{stop_yuan:,.0f} 元上限（权益 {acct_yuan:,.0f}×{daily_stop_pct:.0f}%）"))
 
     # 日内交易频率（自动日志统计）
-    today_trades = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today_str]
     daily_max = int(cfg.get("daily_max_trades", 3) or 3)
     if len(today_trades) > daily_max:
         alerts.append(("warn", "",
-            f"📊 今日已开 {len(today_trades)} 笔（上限 {daily_max}）— 超频，频繁交易=手续费+情绪双杀"))
-    # 日内累计盈亏（自动日志中的已平仓+当前浮动）
+            f"📊 今日已开 {len(today_trades)} 笔（上限 {daily_max}）— 超过你自己定的上限"))
+    # 日内累计盈亏（自动日志中的已平仓，点数——仅供别处按品种折算用）
     closed_today_pnl = sum(l.get("final_pnl") or 0 for l in today_trades if "closed_ts" in l)
     _SHIELD_STATE["daily_pnl"] = closed_today_pnl
 
@@ -1392,91 +1665,79 @@ async def _comprehensive_shield(positions: list[dict], scan_result: dict):
         prev = _SHIELD_STATE["prev_positions"].get(sym_key)
         if not prev:
             # 新持仓 → 创建日志
+            _sym_pref = _ths_pref(sym_key)
+            _sig_dir = _SIG_TRACK.get("last_dir", {}).get(_sym_pref, "") or None   # 开仓当时的引擎方向，报告卡用
             _SHIELD_STATE["trade_log"].append({
                 "symbol": sym_key, "direction": pos.get("direction"),
                 "lots": pos.get("lots"), "entry": pos.get("avg_entry"),
                 "first_seen": now_ms, "last_pnl": pos.get("float_pnl"),
-                "date": _trading_day(now),
+                "date": _trading_day(now), "sig_dir": _sig_dir,
             })
-            # ★ 亏损后冲动再开仓（G11 活体版）：亏平后 30 分钟内新仓 → 当场 fatal（直接发，⑦在推送段之后）
+            # 亏损平仓后、冷静期内又开仓（⑦在推送段之后，所以直接发）。
+            # 只发 warn、不推飞书：按金额算，这类交易并不比平均更差（见下面的历史数字）；
+            # 旧文案说它"统计上最亏钱的模式"是错的，致命级没有依据。
             last_loss = _SHIELD_STATE.get("last_loss_close_ts") or 0
-            if last_loss and now_ms - last_loss < 30 * 60 * 1000:
+            cooling = int(float(load_config()["discipline"].get("cooling_min", 30) or 0))
+            if cooling > 0 and last_loss and now_ms - last_loss < cooling * 60 * 1000:
                 gap_min = (now_ms - last_loss) / 60000
                 _rk = f"revenge:{sym_key}"
                 if now_ms - _SHIELD_STATE["alert_repeat"].get(_rk, 0) >= 60000:
                     _SHIELD_STATE["alert_repeat"][_rk] = now_ms
+                    _rp = _history_facts()["reopen"]
+                    _al, _aw = _rp["after_loss"], _rp["after_win"]
+                    _hist = ""
+                    if _al["n"] >= 10 and _aw["n"] >= 10:
+                        _hist = (f"。提醒只是照你的规则办：历史上亏后 30 分钟内再开的 {_al['n']} 笔均 "
+                                 f"{_al['yuan'] / _al['n']:+,.0f} 元，赚后再开的 {_aw['n']} 笔均 "
+                                 f"{_aw['yuan'] / _aw['n']:+,.0f} 元，两者差距在统计误差内")
                     _emit_event({
                         "id": f"shield-revenge-{now_ms}-{sym_key}", "ts": now_ms,
-                        "kind": "diag", "etype": "SHIELD", "level": "fatal",
-                        "symbol": _ths_pref(sym_key), "name": "", "dir": "down", "price": None,
-                        "text": f"🚫 亏损后 {gap_min:.0f} 分钟就再开仓！历史实锤：亏后下一笔均 -17 点/胜率 44%"
-                                f"（vs 赢后 +2/62%）——冷静期 30 分钟是铁律",
+                        "kind": "diag", "etype": "SHIELD", "level": "warn",
+                        "symbol": _sym_pref, "name": "", "dir": "down", "price": None,
+                        "text": f"🧘 亏损平仓后 {gap_min:.0f} 分钟又开仓（冷静期设的是 {cooling} 分钟）{_hist}",
                         "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
-                    }, feishu=True, feishu_text=f"🛡️ 报复性开仓拦截警报\n{sym_key} 亏损平仓后 {gap_min:.0f} 分钟内再开仓——这是统计上最亏钱的模式")
-            # ★ 新仓信号即时播报：这笔和信号引擎方向一致还是逆行？
+                    })
+            # 新仓即时播报：开仓那一刻的引擎方向 vs 你开的方向。
+            # 引擎命中率只是略高于抛硬币——所以只作提示，逆行也只到 warn。
             try:
-                _sym_pref = _ths_pref(sym_key)
-                _sig_dir = _SIG_TRACK.get("last_dir", {}).get(_sym_pref, "")
-                # 反指检测
-                _anti_info = _SYM_ANTI.get(_sym_pref, {})
-                _is_anti = (_anti_info.get("n", 0) >= 5 and _anti_info.get("hit_rate", 100) < 30)
-                if _is_anti:
+                _anti_info = _SYM_ANTI.get(_sym_pref)     # 只有"显著差于抛硬币"的品种才会在这里
+                if _anti_info:
                     _emit_event({
                         "id": f"newpos-anti-{now_ms}-{sym_key}", "ts": now_ms,
                         "kind": "diag", "etype": "NEW_POS", "level": "warn",
                         "symbol": _sym_pref, "name": "", "dir": "down", "price": pos.get("avg_entry"),
-                        "text": f"🚫 反指品种！{sym_key} — 信号引擎在此品种命中率仅 "
-                                f"{_anti_info['hit_rate']}%（{_anti_info['n']} 次）"
-                                f"——{'反着做可能更准，或干脆不做' if _sig_dir else '建议回避'}",
+                        "text": f"⚠️ {sym_key}：引擎在这个品种的历史命中率只有 {_anti_info['hit_rate']}%"
+                                f"（{_anti_info['n']} 次，95% 区间 {_anti_info['lo']}–{_anti_info['hi']}%）"
+                                f"——这里的引擎信号不要当依据",
                         "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
                     })
                 if _sig_dir in ("long", "short"):
                     pos_dir = pos.get("direction", "long")
-                    aligned_sig = (pos_dir == _sig_dir)
                     side = "多" if pos_dir == "long" else "空"
                     sig_side = "多" if _sig_dir == "long" else "空"
-                    if aligned_sig and not _is_anti:
+                    _pos_txt = f"新仓 {sym_key} {side} {pos.get('lots') or 1}手 @{pos.get('avg_entry')}"
+                    if pos_dir == _sig_dir:
                         _emit_event({
                             "id": f"newpos-{now_ms}-{sym_key}", "ts": now_ms,
                             "kind": "diag", "etype": "NEW_POS", "level": "info",
                             "symbol": _sym_pref, "name": "", "dir": "up" if pos_dir == "long" else "down",
                             "price": pos.get("avg_entry"),
-                            "text": f"🟢 新仓 {sym_key} {side} {pos.get('lots') or 1}手 @{pos.get('avg_entry')}"
-                                    f" — 信号同向 {sig_side} ✓",
+                            "text": f"{_pos_txt} — 引擎信号同向 {sig_side}",
                             "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
                         })
-                    else:
+                    elif not _anti_info:
                         _emit_event({
                             "id": f"newpos-{now_ms}-{sym_key}", "ts": now_ms,
                             "kind": "diag", "etype": "NEW_POS", "level": "warn",
                             "symbol": _sym_pref, "name": "", "dir": "down" if pos_dir == "long" else "up",
                             "price": pos.get("avg_entry"),
-                            "text": f"⚠️ 新仓 {sym_key} {side} {pos.get('lots') or 1}手 @{pos.get('avg_entry')}"
-                                    f" — 信号方向是 {sig_side}，你在逆行！确认有充分理由",
+                            "text": f"{_pos_txt} — 引擎信号是 {sig_side}，你开的是反向。确认有自己的理由",
                             "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
                         })
             except Exception:
                 pass
-
-            # ★ 高频再开仓（时间洞察实锤：平→再开中位 5.2 分，8 笔中 7 笔 <10 分）：
-            # 任何平仓后 10 分钟内新仓 → warn（不分赢亏——这是节奏病不是方向病）
-            _today = _trading_day(now)
-            _last_close = max((l.get("closed_ts") or 0) for l in _SHIELD_STATE["trade_log"]
-                              if l.get("date") == _today and l.get("closed_ts")) \
-                if any(l.get("closed_ts") for l in _SHIELD_STATE["trade_log"] if l.get("date") == _today) else 0
-            if _last_close and 0 < now_ms - _last_close < 10 * 60 * 1000:
-                _rk2 = f"fastreopen:{sym_key}"
-                if now_ms - _SHIELD_STATE["alert_repeat"].get(_rk2, 0) >= 5 * 60 * 1000:
-                    _SHIELD_STATE["alert_repeat"][_rk2] = now_ms
-                    _gap2 = (now_ms - _last_close) / 60000
-                    _emit_event({
-                        "id": f"fastreopen-{now_ms}-{sym_key}", "ts": now_ms,
-                        "kind": "diag", "etype": "SHIELD", "level": "warn",
-                        "symbol": _ths_pref(sym_key), "name": "", "dir": "down", "price": None,
-                        "text": f"⏱ 平仓后 {_gap2:.0f} 分钟就再开仓（你的中位习惯 5.2 分/8 笔中 7 笔<10 分）"
-                                f"——给市场一点时间，也给自己一点时间",
-                        "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
-                    })
+            # （已删）"平仓后 10 分钟内再开仓"预警：按金额算，这类交易 316 笔平均 -21 元/笔，
+            # 不比你全部交易的平均（-33 元/笔）差——它不是亏钱的原因，不该挂着"预警"。
         else:
             # 更新现有
             for log in _SHIELD_STATE["trade_log"]:
@@ -1520,32 +1781,12 @@ async def _shield_close_log():
         })
         # ★ AI 即时复盘（150 字一句话教训，后台运行不阻塞）
         asyncio.create_task(_shield_ai_review(sym, direction, lots, entry, pnl))
-        # ★ 亏损平仓 → 启动 30 分钟冷静期：+25 分钟主动提醒（亏损模式活体防线）
+        # 亏损平仓 → 记下时刻：冷静期内再开仓时，盾会提醒（见 _comprehensive_shield ⑦）
         if pnl is not None and pnl < 0:
             _SHIELD_STATE["last_loss_close_ts"] = now_ms
-            asyncio.create_task(_cooldown_reminder(sym, pnl))
     # 限制日志长度
     _SHIELD_STATE["trade_log"] = _SHIELD_STATE["trade_log"][-100:]
     _save_shield_state()
-
-
-async def _cooldown_reminder(symbol: str, pnl: float) -> None:
-    """亏损平仓后 25 分钟主动提醒：冷静期还剩 5 分钟——把统计铁律送到眼前。"""
-    try:
-        await asyncio.sleep(25 * 60)
-        if not is_trading_time():
-            return
-        now_ms = int(time.time() * 1000)
-        _emit_event({
-            "id": f"cooldown-{now_ms}-{symbol}", "ts": now_ms,
-            "kind": "diag", "etype": "COOLDOWN", "level": "warn",
-            "symbol": _ths_pref(symbol), "name": "", "dir": "up", "price": None,
-            "text": f"🧘 {symbol} 亏损 {pnl:+.0f} 点平仓已 25 分钟——冷静期还剩 5 分钟。"
-                    f"历史：亏后下一笔均 -17 点/胜率 44%，忍住就是赚",
-            "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
-        })
-    except Exception:
-        pass  # 提醒失败无副作用
 
 
 async def _shield_ai_review(symbol: str, direction: str, lots: float, entry: float, pnl):
@@ -1626,7 +1867,7 @@ async def _warmup():
         await asyncio.sleep(30)
         try:
             result = await _compute_trading_desk()
-            _DESK_CACHE.update(data=result, ts=asyncio.get_event_loop().time())
+            _DESK_CACHE.update(data=result, ts=asyncio.get_event_loop().time(), wall=time.time())
         except Exception:
             pass
     asyncio.create_task(_desk_warm())
@@ -1665,17 +1906,22 @@ async def observation_loop():
     """主动观察引擎：交易时段每 15 分钟检查一次，有值得说的话才开口（info 级不吵）。
     不是警报（出事了），是观察（我注意到你可能没注意的）。"""
     _last_obs = 0.0
+    _seen_day, _seen = "", set()
     while True:
         try:
             await asyncio.sleep(30)
             now = datetime.now()
             if not is_trading_time(now):
                 continue
+            td = _trading_day(now)
+            if td != _seen_day:          # 新交易日清空：同一句话一天只说一次
+                _seen_day, _seen = td, set()
             loop_now = asyncio.get_event_loop().time()
             if loop_now - _last_obs < 15 * 60:  # 最多 15 分钟一条
                 continue
-            obs = await _gen_observation(now)
+            obs = await _gen_observation(now, exclude=_seen)
             if obs:
+                _seen.add(obs["text"])
                 _last_obs = loop_now
                 now_ms = int(time.time() * 1000)
                 _emit_event({
@@ -1689,8 +1935,8 @@ async def observation_loop():
             pass
 
 
-async def _gen_observation(now: datetime) -> Optional[dict]:
-    """生成一条教练观察——有值得说的才返回，否则 None。"""
+async def _gen_observation(now: datetime, exclude: Optional[set] = None) -> Optional[dict]:
+    """生成一条教练观察——有值得说的才返回，否则 None。exclude 里是今天已经说过的。"""
     observations = []
 
     # ① 最大变动品种：今天自选中谁动得最厉害（可能被忽视）
@@ -1710,61 +1956,73 @@ async def _gen_observation(now: datetime) -> Optional[dict]:
                                                 rp.get("symbols", {}))
                     if sig.get("direction") in ("long", "short"):
                         side = "多" if sig["direction"] == "long" else "空"
+                        rec = _sig_record()
+                        caveat = (f"；引擎历史命中 {rec['hit_rate']}%（{rec['n']} 次）"
+                                  f"——别当成追进去的理由") if rec["n"] else ""
                         observations.append(
                             f"👁️ {big.get('name', big.get('code'))} 今天{'大涨' if chg > 0 else '大跌'} {abs(chg):.1f}%"
-                            f"——你没有仓位，信号 {side} {sig['confidence']}%")
+                            f"——你没有仓位，引擎信号 {side} {sig['confidence']}%{caveat}")
     except Exception:
         pass
 
-    # ② 时段进入/离开你的黄金/雷区
+    # ② 进入历史上真正亏钱的钟点（金额口径 + 显著性）。
+    #    不再用风控档案的"失血时段"：它按"均亏 ≤ -1 点"标记，把 10 点也标了进去，
+    #    而 10 点在金额上并不显著（55 笔均 -34 元，标准误 38）。
     try:
+        facts = _history_facts()
         hour = now.hour
-        rp = _risk_profile()
-        bad_set = {h["hour"] for h in rp.get("bad_hours", [])}
-        if hour in bad_set:
-            bh = next(h for h in rp.get("bad_hours", []) if h["hour"] == hour)
-            observations.append(f"⏰ 你进入了历史失血时段 {hour:02d}:00（均 {bh['avg']:+.1f} 点/{bh['n']} 笔）——能不做就不做")
+        hs = (facts.get("hours") or {}).get(hour)
+        if (hs and hour == facts.get("worst_hour") and hs["n"] >= 50 and hs.get("se")
+                and hs["yuan"] / hs["n"] <= -2 * hs["se"]):
+            observations.append(f"⏰ {hour:02d}:00 是你历史上亏得最多的钟点——{hs['n']} 笔，"
+                                f"均 {hs['yuan'] / hs['n']:+,.0f} 元/笔。这个小时能不做就不做")
     except Exception:
         pass
 
-    # ③ 交易节奏 vs 历史
+    # ③ 交易笔数超过你自己设的上限（只陈述事实，不替历史下结论）
     try:
         today = _trading_day(now)
         today_log = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today]
-        if len(today_log) >= 4:
-            cfg = load_config()["discipline"]
-            daily_max = int(cfg.get("daily_max_trades", 3) or 3)
-            observations.append(f"📊 今日已开 {len(today_log)} 笔（你的上限 {daily_max}）"
-                                f"——历史证明你在第 {daily_max + 1} 笔之后的平均表现急剧下降")
+        daily_max = int(load_config()["discipline"].get("daily_max_trades", 3) or 3)
+        if daily_max > 0 and len(today_log) > daily_max:
+            observations.append(f"📊 今日已开 {len(today_log)} 笔，超过你自己设的上限 {daily_max} 笔")
     except Exception:
         pass
 
-    # ④ 组合热度骤升
+    # ④ 同一相关组里同方向持仓 ≥2 个（旧版没检查方向就说"同向"）
     try:
         positions = THS_SYNC.get("positions") or []
         if len(positions) >= 2:
-            pos_syms = {_ths_pref(p.get("symbol", "")) for p in positions}
+            by_dir: dict[str, set] = {}
+            for p in positions:
+                by_dir.setdefault(p.get("direction", "long"), set()).add(_ths_pref(p.get("symbol", "")))
             for gname, members in CORR_GROUPS.items():
-                overlap = pos_syms & members
-                if len(overlap) >= 2:
-                    observations.append(f"🔗 {gname} 同向 {len(overlap)} 个（{','.join(sorted(overlap))}）"
-                                        f"——这实际上是一笔大注，不是一个组合")
-                    break
+                for dirn, syms in by_dir.items():
+                    overlap = syms & members
+                    if len(overlap) >= 2:
+                        observations.append(
+                            f"🔗 {gname} 同{'多' if dirn == 'long' else '空'} {len(overlap)} 个"
+                            f"（{','.join(sorted(overlap))}）——同涨同跌，相当于一笔大注")
+                        break
+                else:
+                    continue
+                break
     except Exception:
         pass
 
-    # ⑤ 权益大幅波动（当日已实现+浮动）
+    # ⑤ 权益当日回撤（停手线读你的设置，不再写死 -3%）
     try:
         equity = (THS_SYNC.get("account") or {}).get("equity")
-        if equity:
-            eq_file = BASE_DIR / "equity_history.json"
-            if eq_file.exists():
-                hist = json.loads(eq_file.read_text(encoding="utf-8"))
-                day_start = [h for h in hist if _trading_day(datetime.fromtimestamp(h["ts"] / 1000)) == _trading_day(now)]
-                if day_start:
-                    day_chg_pct = (equity - day_start[0]["equity"]) / day_start[0]["equity"] * 100
-                    if day_chg_pct <= -1.5:
-                        observations.append(f"💰 权益今日已波动 {day_chg_pct:+.1f}%——日亏停手线在 -3% 附近，别等到才停手")
+        eq_file = BASE_DIR / "equity_history.json"
+        if equity and eq_file.exists():
+            hist = json.loads(eq_file.read_text(encoding="utf-8"))
+            day_start = [h for h in hist if _trading_day(datetime.fromtimestamp(h["ts"] / 1000)) == _trading_day(now)]
+            if day_start and day_start[0]["equity"]:
+                day_chg_pct = (equity - day_start[0]["equity"]) / day_start[0]["equity"] * 100
+                if day_chg_pct <= -1.5:
+                    stop = float(load_config()["discipline"].get("daily_stop") or 0)
+                    tail = f"——你设的日亏停手线是 -{stop:.0f}%，别等触发了才停手" if stop > 0 else ""
+                    observations.append(f"💰 权益今日 {day_chg_pct:+.1f}%{tail}")
     except Exception:
         pass
 
@@ -1772,8 +2030,11 @@ async def _gen_observation(now: datetime) -> Optional[dict]:
         return None
     # 随机选一条（避免每次都是同一条）
     import random
-    chosen = random.choice(observations)
-    return {"text": chosen, "sym": ""}
+    fresh = [o for o in observations if o not in (exclude or ())]
+    if not fresh:
+        return None
+    import random
+    return {"text": random.choice(fresh), "sym": ""}
     """开盘自动简报：日盘 09:00 / 夜盘 21:00 各推一次到事件流+飞书。
     纯数据模板（零 LLM 开销，秒出）——教练开盘前 10 秒的赛前谈话。"""
     fired: set[str] = set()
@@ -1803,37 +2064,83 @@ async def _gen_observation(now: datetime) -> Optional[dict]:
 
 
 async def _build_session_brief(slot: str) -> str:
-    """组装开盘简报——教练的赛前 10 秒谈话，纯数据不调 LLM。"""
+    """组装开盘简报——开盘前的十秒谈话。纯数据，不调 LLM。
+    “上场”按场次取：日盘开盘 → 上一场是昨夜夜盘；夜盘开盘 → 上一场是当天日盘。
+    夜盘和次日日盘同属一个交易日，所以不能按交易日或自然日去找。"""
     lines = []
     now = datetime.now()
-    # ① 昨日/上一场战绩
     rp = _risk_profile()
-    today_td = _trading_day(now)
-    # 上一交易日 = 今日往前找最近的（简化：昨天）
     from datetime import timedelta as _td
-    prev_td = (now - _td(days=1)).strftime("%Y-%m-%d")
-    trades = _load_trades()
-    prev_closed = [t for t in trades if t.get("date") == prev_td
-                   and t.get("status") == "closed" and t.get("result_pts") is not None]
-    if prev_closed:
-        pts = sum(float(t["result_pts"]) for t in prev_closed)
-        yuan = sum(float(t.get("result_yuan") or 0) for t in prev_closed)
-        wins = sum(1 for t in prev_closed if float(t["result_pts"]) > 0)
-        lines.append(f"上场：{len(prev_closed)} 笔 {pts:+.0f} 点（{yuan:+.0f} 元），胜率 {round(wins/len(prev_closed)*100)}%")
+
+    def _ms(dt: datetime) -> int:
+        return int(dt.timestamp() * 1000)
+
+    # 主账本的已平仓（新账本视角）；没有平仓时刻的记录用交易日 15:00 近似
+    ledger = []
+    for t in _load_trades():
+        if t.get("status") != "closed" or t.get("result_pts") is None:
+            continue
+        ms = t.get("closed_ts")
+        if not ms and t.get("date"):
+            try:
+                ms = _ms(datetime.strptime(t["date"], "%Y-%m-%d").replace(hour=15))
+            except ValueError:
+                ms = 0
+        if ms:
+            ledger.append((ms, t))
+    ledger.sort(key=lambda x: x[0])
+
+    # ① 上一场
+    if slot == "day":
+        lo = _ms((now - _td(days=1)).replace(hour=20, minute=0, second=0, microsecond=0))
+        hi = _ms(now.replace(hour=4, minute=0, second=0, microsecond=0))
+        label = "昨晚"
     else:
-        lines.append("上场：无平仓记录")
-    # ② 今日最强信号（top 2）
+        lo = _ms(now.replace(hour=8, minute=0, second=0, microsecond=0))
+        hi = _ms(now)
+        label = "白盘"
+    sess = [t for ms, t in ledger if lo <= ms < hi]
+
+    def _sum(items):
+        ys = [y for y in (_t_yuan(t) for t in items) if y is not None]
+        return len(ys), sum(ys), sum(1 for y in ys if y > 0)
+
+    if sess:
+        n, y, w = _sum(sess)
+        by_sym: dict[str, float] = {}
+        for t in sess:
+            by_sym[t["symbol"]] = by_sym.get(t["symbol"], 0) + float(t["result_pts"])
+        detail = "，".join(f"{s} {p:+.0f}点" for s, p in sorted(by_sym.items())) if len(by_sym) <= 5 else ""
+        # 跨品种只报金额合计（各品种的点不能相加），分品种的点数放在括号里
+        lines.append(f"上场（{label}）：{n} 笔 {y:+,.0f} 元，{w} 胜 {n - w} 负" + (f"（{detail}）" if detail else ""))
+    elif ledger:
+        last_ms = ledger[-1][0]
+        last_day = _trading_day(datetime.fromtimestamp(last_ms / 1000))
+        lt = [t for ms, t in ledger if _trading_day(datetime.fromtimestamp(ms / 1000)) == last_day]
+        n, y, w = _sum(lt)
+        lines.append(f"上场（{label}）：无交易。最近一次交易 {last_day[5:]}：{n} 笔 {y:+,.0f} 元")
+    else:
+        lines.append(f"上场（{label}）：无平仓记录")
+    # ② 最强信号：交易台里置信度最高、且没被标成反指的方向信号。
+    #    旧实现把缓存结构当成 sym→item 的字典（实际是 {"items": [...]}），一执行就抛异常被吞掉，这一行从未出现过。
     try:
         desk = _DESK_CACHE.get("data") or {}
-        sigs = sorted(desk.values(), key=lambda x: -x.get("confidence", 0))[:2]
-        for s in sigs:
-            if s.get("direction") in ("long", "short") and s.get("confidence", 0) >= 50:
-                side = "多" if s["direction"] == "long" else "空"
-                acc = f"（历史 {s['sym_acc']}）" if s.get("sym_acc") else ""
-                lines.append(f"最强信号：{s.get('ths_name', s['symbol'])} {side} {s['confidence']}%{acc}")
-                break  # 只出最强的
-    except Exception:
-        pass
+        if not desk.get("items") or time.time() - (_DESK_CACHE.get("wall") or 0) > 10 * 60:
+            desk = await _compute_trading_desk()   # 开盘瞬间不能拿隔夜的旧信号
+            _DESK_CACHE.update(data=desk, ts=asyncio.get_event_loop().time(), wall=time.time())
+        cands = [s for s in desk.get("items") or []
+                 if s.get("direction") in ("long", "short") and (s.get("confidence") or 0) >= 50
+                 and not s.get("anti")]
+        if cands:
+            s = max(cands, key=lambda x: x.get("confidence") or 0)
+            side = "多" if s["direction"] == "long" else "空"
+            acc = f"，该品种历史命中 {s['sym_acc']}" if s.get("sym_acc") else ""
+            rec = _sig_record()
+            overall = (f"（引擎全部历史命中 {rec['hit_rate']}%，{rec['n']} 次，"
+                       f"95% 区间 {rec['lo']}–{rec['hi']}%）") if rec["n"] else ""
+            lines.append(f"最强信号：{s.get('ths_name') or s['symbol']} {side} {s['confidence']}%{acc}{overall}")
+    except Exception as e:
+        _ths_log(f"开盘简报取信号失败：{type(e).__name__}: {e}")
     # ③ 风控红线
     stops = [s for s, v in rp.get("symbols", {}).items() if v.get("verdict") == "停"]
     bad_hrs = [f"{h['hour']:02d}:00" for h in rp.get("bad_hours", [])]
@@ -1852,144 +2159,204 @@ async def _build_session_brief(slot: str) -> str:
                          f"（满亏 {heat['total_risk_yuan']:,.0f} 元）")
     except Exception:
         pass
-    # ⑤ 行为提醒（教练的一句话——从你的实际数据来）
+    # ⑤ 一句提醒：只说你自己的历史里过了统计检验的东西（金额口径，见 _history_facts）。
+    #    旧版在这里劝"忍 10 分钟再进场"、说"开盘第一笔平均是全天最差的"——前者金额数据不支持，
+    #    后者差距不到 1 倍标准误，都不该说。站得住的是：拿过 30 分钟的单子才是亏钱的地方。
     try:
-        stats = trades
-        timed = [t for t in stats if t.get("ts") and t.get("status") == "closed"
-                 and t.get("result_pts") is not None]
-        if timed:
-            opens_ts = sorted(t["ts"] for t in timed if t.get("ts"))
-            gaps = []
-            closed_sorted = sorted([t for t in timed if t.get("closed_ts")], key=lambda t: t["closed_ts"])
-            for c in closed_sorted:
-                nxt = next((ts for ts in opens_ts if ts > c["closed_ts"]), None)
-                if nxt and 0 <= nxt - c["closed_ts"] <= 600 * 60000:
-                    gaps.append(round((nxt - c["closed_ts"]) / 60000, 1))
-            if gaps:
-                fast = sum(1 for g in gaps if g <= 10)
-                if fast >= len(gaps) * 0.5:
-                    lines.append(f"记住：你 {fast}/{len(gaps)} 次平仓后 ≤10 分钟就再开——忍 10 分钟再进场")
-                else:
-                    # 盈利兑现率
-                    wins_c = [t for t in closed_sorted if float(t["result_pts"]) > 0]
-                    if wins_c:
-                        avg_win = sum(float(t["result_pts"]) for t in wins_c) / len(wins_c)
-                        lines.append(f"记住：平均盈利 {avg_win:+.1f} 点——让利润跑一跑，别急着平")
-    except Exception:
-        pass
+        facts = _history_facts()
+        worst_h = facts.get("worst_hour")
+        share = facts.get("worst_hour_share")
+        w_h = (facts.get("hours") or {}).get(worst_h) or {}
+        day_session = worst_h is not None and 9 <= worst_h <= 14
+        hs, hl = (facts.get("hold") or {}).get("short", {}), (facts.get("hold") or {}).get("long", {})
+        hold_t = _bucket_t(hs, hl) if hs and hl else None
+        if (worst_h is not None and share and ((slot == "night") != day_session)
+                and w_h.get("t") is not None and w_h["t"] <= -2):
+            lines.append(f"提醒：你历史上亏得最多的钟点是 {worst_h:02d}:00——{facts['worst_hour_n']} 笔合计 "
+                         f"{facts['worst_hour_yuan']:+,.0f} 元，占全部亏损的 {share}%。这个钟点能不做就不做")
+        elif hold_t is not None and abs(hold_t) >= 2:
+            if hold_t > 0:
+                lines.append(f"提醒：你历史上 {HOLD_CUT_MIN} 分钟内平掉的单子平均是赚的（{hs['n']} 笔均 {hs['yuan'] / hs['n']:+,.0f} 元），"
+                             f"拿过 {HOLD_CUT_MIN} 分钟的平均亏（{hl['n']} 笔均 {hl['yuan'] / hl['n']:+,.0f} 元）。"
+                             f"没按预期走就别留着等")
+            else:
+                lines.append(f"提醒：你历史上拿过 {HOLD_CUT_MIN} 分钟的单子平均结果更好（{hl['n']} 笔均 {hl['yuan'] / hl['n']:+,.0f} 元），"
+                             f"{HOLD_CUT_MIN} 分钟内平掉的均 {hs['yuan'] / hs['n']:+,.0f} 元。别急着落袋")
+    except Exception as e:
+        _ths_log(f"开盘简报取历史事实失败：{type(e).__name__}: {e}")
     if not lines:
         return ""
     greeting = "🌙 夜盘开盘" if slot == "night" else "☀️ 日盘开盘"
     return greeting + "\n" + "\n".join(lines)
 
 
-def _session_quality_report() -> Optional[str]:
-    """交易日报告卡：把所有维度拧成 0-100 分 + 一句最该改的事。
-    纯数据计算（零 LLM）——收盘后自动生成，推事件+飞书。"""
-    today = _trading_day()
-    log = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today]
-    if not log:
+def _sig_dir_at(sym: str, open_ms: int) -> Optional[str]:
+    """开仓那一刻引擎对该品种的方向：取开仓之前最近的一条已采样信号（3 天内有效），没有就是 None。"""
+    try:
+        _sig_track_load()
+        best = None
+        for e in _SIG_TRACK["events"]:
+            if (e.get("symbol") == sym and e.get("ts") and e["ts"] <= open_ms
+                    and open_ms - e["ts"] <= 3 * 86400 * 1000):
+                if best is None or e["ts"] > best["ts"]:
+                    best = e
+        return best["direction"] if best else None
+    except Exception:
         return None
-    closed = [l for l in log if l.get("closed_ts")]
-    if not closed:
+
+
+def _day_activity(td: str) -> list[dict]:
+    """一个交易日里的全部开仓：合并成交账本（精确）与盾日志（扫描），按 品种+方向+开仓时刻 去重。
+    每条：sym / contract / dir / open_ts / close_ts / pts / yuan / fee / sig_dir"""
+    out = []
+    for t in _load_trades():
+        if t.get("date") != td or not t.get("ts") or t.get("source") == "auto":
+            continue
+        done = t.get("status") == "closed"
+        out.append({
+            "sym": t["symbol"], "contract": t.get("contract") or t["symbol"], "dir": t.get("direction"),
+            "open_ts": t["ts"], "close_ts": t.get("closed_ts") if done else None,
+            "pts": float(t["result_pts"]) if done and t.get("result_pts") is not None else None,
+            "yuan": _t_yuan(t) if done else None,
+            "fee": float(t.get("fee") or t.get("fees") or 0) or None,
+            "sig_dir": _sig_dir_at(t["symbol"], t["ts"]) if t.get("ts") else None,
+        })
+    for l in _SHIELD_STATE["trade_log"]:
+        if l.get("date") != td or not l.get("first_seen"):
+            continue
+        pref = _ths_pref(l.get("symbol", ""))
+        dup = next((o for o in out if o["sym"] == pref and o["dir"] == l.get("direction")
+                    and abs(o["open_ts"] - l["first_seen"]) <= 90 * 1000), None)
+        if dup:
+            dup["sig_dir"] = dup.get("sig_dir") or l.get("sig_dir")
+            continue
+        pts = l.get("final_pnl") if l.get("closed_ts") else None
+        mult = CONTRACT_MULTIPLIER.get(_variety_prefix(pref), 10)
+        out.append({
+            "sym": pref, "contract": l.get("symbol"), "dir": l.get("direction"),
+            "open_ts": l["first_seen"], "close_ts": l.get("closed_ts"), "pts": pts,
+            "yuan": pts * mult * float(l.get("lots") or 1) if pts is not None else None,
+            "fee": None, "sig_dir": l.get("sig_dir") or _sig_dir_at(pref, l["first_seen"]),
+        })
+    out.sort(key=lambda o: o["open_ts"])
+    return out
+
+
+def _session_quality_report(td: Optional[str] = None) -> Optional[str]:
+    """交易日报告卡：陈述当天发生了什么、它和你自己的历史红线是什么关系。不打分。
+    一天常常只有一两笔交易，任何 0-100 的"综合评分"都是把噪声包装成结论；
+    旧版还把"与引擎信号同向"算成 20 分——那是在奖励跟随一个命中率只是略高于抛硬币的引擎。"""
+    td = td or _trading_day()
+    acts = _day_activity(td)
+    if not acts:
         return None
-    trades = _load_trades()
-    today_trades = [t for t in trades if t.get("date") == today and t.get("status") == "closed"]
+    closed = [a for a in acts if a["close_ts"]]
+    opened = [a for a in acts if not a["close_ts"]]
+    rp_full = _risk_profile()
+    rp = rp_full.get("symbols", {})
+    bad_hours = {h["hour"] for h in rp_full.get("bad_hours", [])}
+    disc = load_config()["discipline"]
+    cooling = float(disc.get("cooling_min", 30) or 0)
+    daily_max = int(disc.get("daily_max_trades", 3) or 0)
+    facts = _history_facts()
+    worst_h = facts.get("worst_hour")
 
-    # ① 盈亏（30 分）
-    pts = sum(l.get("final_pnl") or 0 for l in closed)
-    yuan_trades = [t for t in today_trades if t.get("result_yuan") is not None]
-    yuan = sum(t["result_yuan"] for t in yuan_trades) if yuan_trades else pts * 10  # 粗估
-    pnl_score = max(0, min(30, 15 + pts))  # -15→0, 0→15, +15→30
+    # ── 和你自己的历史红线对照 ──
+    stops, dirbans, hours, in_worst = [], [], [], []
+    for a in acts:
+        sv = rp.get(a["sym"], {})
+        oh = datetime.fromtimestamp(a["open_ts"] / 1000).hour
+        if sv.get("verdict") == "停":
+            stops.append(a)
+        elif sv.get("dir_ban") == a["dir"]:
+            dirbans.append(a)
+        if oh in bad_hours:
+            hours.append(a)
+        if worst_h is not None and oh == worst_h:
+            in_worst.append(a)
+    cooling_hits = 0
+    for a in acts:
+        before = [c["close_ts"] for c in closed
+                  if c["close_ts"] < a["open_ts"] and (c["pts"] or 0) < 0]
+        if before and cooling > 0 and a["open_ts"] - max(before) < cooling * 60 * 1000:
+            cooling_hits += 1
+    # 同向叠加：开这一笔时，当天手里已有几笔同品种同向的单子还没平
+    stacked = []
+    for a in acts:
+        held = sum(1 for o in acts if o is not a and o["sym"] == a["sym"] and o["dir"] == a["dir"]
+                   and o["open_ts"] <= a["open_ts"] and (o["close_ts"] is None or o["close_ts"] >= a["open_ts"]))
+        if held >= STACK_LIMIT:
+            stacked.append(a)
+    s3 = (facts.get("stack") or {}).get("3") or {}
 
-    # ② 胜率（20 分）
-    wins = sum(1 for l in closed if (l.get("final_pnl") or 0) > 0)
-    wr = wins / len(closed) if closed else 0
-    wr_score = round(wr * 20)  # 0%→0, 50%→10, 100%→20
+    def _names(items):
+        return "、".join(sorted({(a["contract"] or a["sym"]).upper() for a in items}))
 
-    # ③ 信号对齐（20 分）——今日开仓方向 vs 当时信号方向
-    align_n = 0
-    align_hit = 0
-    rp = _risk_profile()
-    for l in log:
-        sym = _ths_pref(l.get("symbol", ""))
-        try:
-            sig_dir = _SIG_TRACK.get("last_dir", {}).get(sym, "")
-            if sig_dir and sig_dir != "watch":
-                align_n += 1
-                if sig_dir == l.get("direction"):
-                    align_hit += 1
-        except Exception:
-            pass
-    align_rate = align_hit / align_n if align_n else 0.5
-    align_score = round(align_rate * 20)
+    L = [f"📋 交易日报告卡 {td[5:]}", "━" * 20]
+    L.append(f"开仓 {len(acts)} 笔" + (f"，已平 {len(closed)} 笔（{sum(1 for a in closed if (a['yuan'] or 0) > 0)} 胜 "
+                                  f"{sum(1 for a in closed if (a['yuan'] or 0) <= 0)} 负）" if closed else "")
+             + (f"，未平 {len(opened)} 笔" if opened else ""))
+    if closed:
+        ys = [a["yuan"] for a in closed if a["yuan"] is not None]
+        fees = [a["fee"] for a in closed if a["fee"]]
+        gross = sum(ys)
+        fee_s = f" · 手续费 {sum(fees):.1f} 元 · 净 {gross - sum(fees):+,.0f} 元" if fees else ""
+        L.append(f"已平盈亏：{gross:+,.0f} 元（毛）{fee_s}")
+        by: dict[str, list] = {}
+        for a in closed:
+            by.setdefault(a["sym"], []).append(a)
+        L.append("分品种：" + " · ".join(
+            f"{s} {sum(x['pts'] or 0 for x in v):+.0f}点/{sum(x['yuan'] or 0 for x in v):+,.0f}元"
+            for s, v in sorted(by.items())))
 
-    # ④ 纪律（15 分）——快开仓/报复扣分
-    disc_score = 15
-    disc_notes = []
-    opens_ts = sorted([l.get("first_seen") or 0 for l in log])
-    fast_reopens = 0
-    revenge = 0
-    for c in sorted(closed, key=lambda l: l["closed_ts"]):
-        nxt = next((ts for ts in opens_ts if ts > c["closed_ts"]), None)
-        if nxt and 0 < nxt - c["closed_ts"] <= 10 * 60 * 1000:
-            fast_reopens += 1
-        if (c.get("final_pnl") or 0) < 0 and nxt and 0 < nxt - c["closed_ts"] <= 30 * 60 * 1000:
-            revenge += 1
-    if fast_reopens:
-        disc_score -= min(8, fast_reopens * 2)
-        disc_notes.append(f"快开仓{fast_reopens}次")
-    if revenge:
-        disc_score -= min(5, revenge * 3)
-        disc_notes.append(f"报复性{revenge}次")
-    disc_score = max(0, disc_score)
+    # ── 红线对照（只列事实）──
+    hits = []
+    if stops:
+        hits.append(f"{len(stops)} 笔开在判停品种（{_names(stops)}）")
+    if dirbans:
+        hits.append(f"{len(dirbans)} 笔开了被禁的方向（{_names(dirbans)}）")
+    if stacked:
+        hits.append(f"{len(stacked)} 笔开仓时手里已有 {STACK_LIMIT} 笔以上同品种同向仓位（{_names(stacked)}）"
+                    + (f"——历史上这样的 {s3['n']} 笔合计 {s3['yuan']:+,.0f} 元" if s3.get("n") else ""))
+    if in_worst:
+        hits.append(f"{len(in_worst)} 笔开在 {worst_h:02d}:00——你历史上亏得最多的钟点"
+                    f"（{facts['worst_hour_n']} 笔 {facts['worst_hour_yuan']:+,.0f} 元，占全部亏损 {facts['worst_hour_share']}%）")
+    other_hours = [a for a in hours if a not in in_worst]
+    if other_hours:
+        hs = sorted({datetime.fromtimestamp(a["open_ts"] / 1000).hour for a in other_hours})
+        hits.append(f"{len(other_hours)} 笔开在 G13 标记时段（{'、'.join(f'{h:02d}:00' for h in hs)}）")
+    if cooling_hits:
+        hits.append(f"{cooling_hits} 笔开在亏损后的冷静期内（设的是 {cooling:.0f} 分钟）")
+    if daily_max > 0 and len(acts) > daily_max:
+        hits.append(f"开仓 {len(acts)} 笔，超过你设的上限 {daily_max} 笔")
+    L.append("红线对照：" + ("；".join(hits) if hits else "没有触碰任何一条"))
 
-    # ⑤ 组合热度（15 分）——持仓时热度是否超限
-    heat_score = 15  # 空仓=满分
-    positions_now = THS_SYNC.get("positions") or []
-    if positions_now:
-        pos_syms = {_ths_pref(p.get("symbol", "")) for p in positions_now}
-        for gname, members in CORR_GROUPS.items():
-            overlap = pos_syms & members
-            if len(overlap) >= 3:
-                heat_score = 5
-                disc_notes.append(f"{gname}同向{len(overlap)}个")
-                break
-            elif len(overlap) == 2:
-                heat_score = 10
-                break
+    # ── 引擎信号对照（仅供参考：把引擎自己的战绩和区间一起带出来）──
+    known = [a for a in acts if a.get("sig_dir") in ("long", "short")]
+    if known:
+        rec = _sig_record()
+        same = sum(1 for a in known if a["sig_dir"] == a["dir"])
+        tail = (f"；引擎历史命中 {rec['hit_rate']}%，95% 区间 {rec['lo']}–{rec['hi']}%，仅供参考"
+                if rec["n"] else "")
+        L.append(f"引擎信号：{len(known)} 笔里 {same} 笔与开仓当时的信号同向{tail}")
 
-    total = pnl_score + wr_score + align_score + disc_score + heat_score
-    grade = "A" if total >= 85 else "B" if total >= 70 else "C" if total >= 55 else "D" if total >= 40 else "F"
-
-    # 最该改的一件事
-    advice = ""
-    if revenge > 0:
-        advice = "亏后 30 分钟内不再开仓——这是你最亏钱的模式"
-    elif fast_reopens > len(closed) * 0.5:
-        advice = f"平仓后等 10 分钟再开（今日 {fast_reopens}/{len(closed)} 次快开仓）"
-    elif wr < 0.4 and len(closed) >= 3:
-        advice = "胜率偏低——等信号置信 ≥60% 再进场"
-    elif align_rate < 0.5 and align_n >= 3:
-        advice = f"今日 {align_n} 笔中仅 {align_hit} 笔与信号同向——先看雷达再下单"
-    elif pts < 0:
-        advice = "今日亏损——明天减半手数，或干脆休息一天"
+    # ── 明天最该改的：只挑有数据支撑的那一件 ──
+    if stops:
+        advice = f"别再碰判停品种 {_names(stops)}——实录风控已把它列为停"
+    elif dirbans:
+        advice = f"{_names(dirbans)} 别再开这个方向（方向禁令）"
+    elif stacked:
+        advice = f"同品种同方向手里已有 {STACK_LIMIT} 笔就别再加——你亏损里最大的一块就在这里"
+    elif in_worst:
+        advice = f"避开 {worst_h:02d}:00 这一小时——你的亏损绝大部分发生在这里"
+    elif other_hours:
+        advice = "G13 标记时段少开仓"
+    elif daily_max > 0 and len(acts) > daily_max:
+        advice = f"把开仓笔数控制在你设的 {daily_max} 笔以内"
     else:
-        advice = "保持节奏——不追不扛不等"
-
-    lines = [
-        f"📋 交易日报告卡",
-        f"{'━' * 20}",
-        f"盈亏：{pts:+.0f} 点（≈{yuan:+,.0f} 元）  胜率：{round(wr * 100)}%（{wins}/{len(closed)}）",
-        f"信号对齐：{align_hit}/{align_n}（{round(align_rate * 100)}%）  纪律：{'; '.join(disc_notes) or '✅ 无违规'}",
-        f"",
-        f"  盈利能力 {pnl_score}/30  胜率 {wr_score}/20  信号对齐 {align_score}/20",
-        f"  纪律 {disc_score}/15  组合热度 {heat_score}/15",
-        f"{'━' * 20}",
-        f"综合：{total}/100（{grade}）",
-        f"🎯 明天最该改的：{advice}",
-    ]
-    return "\n".join(lines)
+        advice = "今天没有触碰你的历史红线——保持"
+    L += ["━" * 20, f"明天最该改的：{advice}"]
+    return "\n".join(L)
 
 
 async def fills_auto_loop():
@@ -2234,7 +2601,7 @@ async def shield_state():
     }
 
 
-_DESK_CACHE: dict = {"data": None, "ts": 0.0, "refreshing": False}
+_DESK_CACHE: dict = {"data": None, "ts": 0.0, "refreshing": False, "wall": 0.0}
 
 
 # 中国期货时段（简化模型：夜盘21-23 / 日盘 9-10:15,10:30-11:30,13:30-15；周六全天+周日休市）
@@ -2282,21 +2649,59 @@ def _market_session(now: Optional[datetime] = None) -> dict:
     return _pack("closed", "已收盘", _next(0 if h < 21 else 1, 21, 0), "夜盘 21:00")
 
 
+def _equity_day_start(td: str) -> Optional[float]:
+    """某个交易日第一个权益采样（元）；当天没有采样返回 None。权益历史按时间追加，取到的第一条就是。"""
+    try:
+        eq_file = BASE_DIR / "equity_history.json"
+        if not eq_file.exists():
+            return None
+        for h in json.loads(eq_file.read_text(encoding="utf-8")):
+            if h.get("ts") and _trading_day(datetime.fromtimestamp(h["ts"] / 1000)) == td:
+                return float(h["equity"])
+    except Exception:
+        pass
+    return None
+
+
+def _today_pnl_yuan(trades: list, today: str) -> tuple:
+    """今日盈亏（元）→ (盈亏, 计算基数权益, 口径)。
+    优先用真实权益变化（当日第一个采样 → 现在，含手续费和系统没看到的成交）；
+    当天没有采样，就把今天已平的单子逐笔折成元再合计——跨品种的点不能直接加。
+    基数 = 当日起始权益；取不到时退回手填的 account_size，再退回当前权益（都可能为 0，调用方要判）。"""
+    eq_now = float((THS_SYNC.get("account") or {}).get("equity") or 0)
+    eq_start = _equity_day_start(today)
+    if eq_now > 0 and eq_start:
+        return eq_now - eq_start, eq_start, "按账户权益变化"
+    realized = 0.0
+    for t in trades:
+        if t.get("date") == today and t.get("status") == "closed" and t.get("result_pts") is not None:
+            y = _t_yuan(t)
+            if y is not None:
+                realized += y
+    base = float(load_config()["discipline"].get("account_size") or 0) or eq_start or eq_now
+    return realized, base, "按逐笔金额合计"
+
+
 @app.get("/api/equity-curve")
 async def equity_curve():
-    """权益曲线：逐采样折线 + 峰值/回撤 + 交易日聚合。工作台盾卡渲染。"""
+    """权益曲线：逐采样折线 + 峰值/回撤 + 交易日聚合。工作台盾卡渲染。
+    采样只在期货通开着、盾扫描到账户权益时才有——所以一定带上「数据截至」，过期要标出来。"""
     eq_file = BASE_DIR / "equity_history.json"
     if not eq_file.exists():
-        return {"ok": True, "points": [], "peak": None, "drawdown_pct": None, "note": "尚无数据（THS 扫描时自动积累）"}
+        return {"ok": True, "points": [], "peak": None, "drawdown_pct": None, "asof": None, "stale": True, "n": 0,
+                "note": "尚无数据（期货通开着时自动积累）"}
     hist = json.loads(eq_file.read_text(encoding="utf-8"))
     if len(hist) < 2:
-        return {"ok": True, "points": [], "peak": None, "drawdown_pct": None, "note": f"仅 {len(hist)} 个采样点（≥2 出图）"}
+        return {"ok": True, "points": [], "peak": None, "drawdown_pct": None, "asof": None, "stale": True, "n": len(hist),
+                "note": f"仅 {len(hist)} 个采样点（≥2 出图）"}
     points = [{"ts": h["ts"], "eq": h["equity"]} for h in hist]
     peak = max(h["equity"] for h in hist)
     last = hist[-1]["equity"]
     dd_pct = round((last - peak) / peak * 100, 2) if peak > 0 else 0
+    last_ts = hist[-1].get("ts") or 0
+    age_h = max(0.0, (time.time() * 1000 - last_ts) / 3600000)
     # 逐交易日起始/结束
-    day_map: dict[str, dict] = {}
+    day_map: dict[str, list] = {}
     for h in hist:
         td = _trading_day(datetime.fromtimestamp(h["ts"] / 1000))
         day_map.setdefault(td, []).append(h["equity"])
@@ -2305,30 +2710,36 @@ async def equity_curve():
             for d, v in sorted(day_map.items())]
     return {"ok": True, "points": points, "peak": peak, "last": last,
             "drawdown_pct": dd_pct, "days": days,
-            "range_pct": round((last - hist[0]["equity"]) / hist[0]["equity"] * 100, 2) if hist[0]["equity"] else 0}
+            "range_pct": round((last - hist[0]["equity"]) / hist[0]["equity"] * 100, 2) if hist[0]["equity"] else 0,
+            "last_ts": last_ts,
+            "asof": datetime.fromtimestamp(last_ts / 1000).strftime("%m-%d %H:%M") if last_ts else None,
+            "age_hours": round(age_h, 1),
+            "stale": age_h > 26,      # 超过一个交易日没更新
+            "n": len(hist)}
 
 
 @app.get("/api/behavior-clock")
 async def behavior_clock():
     """日内盈亏热力钟：按开仓小时聚合盈亏/胜率/频率——精确时间戳才有此精度。
-    按交易日分组，含当前交易日的实时数据（来自盾日志）。"""
+    跨品种只合计金额（各品种的点不能相加）：total / total_yuan / avg 的单位都是元。"""
     trades = _load_trades()
     # 回报单有精确时间戳；镜像/手动的 ts 也是毫秒
     timed = [t for t in trades if t.get("ts") and t.get("status") == "closed"
              and t.get("result_pts") is not None]
     hours: dict[int, list] = {}
     for t in timed:
-        h = datetime.fromtimestamp(t["ts"] / 1000).hour
-        hours.setdefault(h, []).append(float(t["result_pts"]))
+        y = _t_yuan(t)
+        if y is not None:
+            hours.setdefault(datetime.fromtimestamp(t["ts"] / 1000).hour, []).append(y)
     clock = []
     for h in sorted(hours):
-        pts = hours[h]
-        wins = sum(1 for p in pts if p > 0)
+        ys = hours[h]
+        wins = sum(1 for y in ys if y > 0)
         clock.append({
-            "hour": h, "n": len(pts),
-            "total": round(sum(pts), 1),
-            "avg": round(sum(pts) / len(pts), 1),
-            "win_rate": round(wins / len(pts) * 100, 1),
+            "hour": h, "n": len(ys),
+            "total": round(sum(ys), 1), "total_yuan": round(sum(ys), 1),
+            "avg": round(sum(ys) / len(ys), 1),
+            "win_rate": round(wins / len(ys) * 100, 1),
         })
     # 最赚钱/最亏钱时段
     best = max(clock, key=lambda c: c["total"]) if clock else None
@@ -2339,53 +2750,61 @@ async def behavior_clock():
 
 @app.get("/api/behavior-streaks")
 async def behavior_streaks():
-    """连胜/连亏分析：streak 分布 + 连亏后行为（下一笔盈亏/多久再开）。"""
+    """连胜/连亏分析：streak 分布 + 亏后/赚后下一笔的金额与多久再开。
+    跨品种只合计金额；两组都给出来，单看"亏后下一笔"容易把噪声讲成因果。"""
     trades = _load_trades()
     closed = sorted([t for t in trades if t["status"] == "closed"
-                     and t.get("result_pts") is not None and t.get("closed_ts")],
-                    key=lambda t: t["closed_ts"])
+                     and t.get("result_pts") is not None and t.get("closed_ts") and t.get("ts")
+                     and _t_yuan(t) is not None],
+                    key=lambda t: t["ts"])
     if len(closed) < 3:
-        return {"ok": True, "streaks": [], "after_loss": {}, "note": "≥3 笔出 streak"}
-    # streak 检测
+        return {"ok": True, "streaks": [], "after_loss": {}, "after_win": {}, "note": "≥3 笔出 streak"}
+    # streak 检测（按平仓先后，单笔正负与单位无关）
+    by_close = sorted(closed, key=lambda t: t["closed_ts"])
     streaks = []
     cur_type = None
     cur_len = 0
-    cur_pts = 0.0
-    for t in closed:
-        p = float(t["result_pts"])
-        typ = "W" if p > 0 else "L"
+    cur_yuan = 0.0
+    for t in by_close:
+        y = _t_yuan(t)
+        typ = "W" if y > 0 else "L"
         if typ == cur_type:
             cur_len += 1
-            cur_pts += p
+            cur_yuan += y
         else:
             if cur_type:
-                streaks.append({"type": cur_type, "len": cur_len, "pts": round(cur_pts, 1)})
-            cur_type, cur_len, cur_pts = typ, 1, p
+                streaks.append({"type": cur_type, "len": cur_len, "yuan": round(cur_yuan, 1)})
+            cur_type, cur_len, cur_yuan = typ, 1, y
     if cur_type:
-        streaks.append({"type": cur_type, "len": cur_len, "pts": round(cur_pts, 1)})
-    # 连亏后行为
-    after_loss_next_pnl = []
-    after_loss_gap_min = []
-    for i, t in enumerate(closed):
-        if float(t["result_pts"]) < 0:
-            # 找下一笔
-            nxt = next((x for x in closed if x["closed_ts"] > t["closed_ts"]), None)
-            if nxt and nxt.get("ts") and nxt.get("result_pts") is not None:
-                after_loss_next_pnl.append(float(nxt["result_pts"]))
-                gap = (nxt["ts"] - t["closed_ts"]) / 60000
-                if 0 <= gap <= 1440:
-                    after_loss_gap_min.append(round(gap, 1))
-    max_win_streak = max((s["len"] for s in streaks if s["type"] == "W"), default=0)
-    max_loss_streak = max((s["len"] for s in streaks if s["type"] == "L"), default=0)
+        streaks.append({"type": cur_type, "len": cur_len, "yuan": round(cur_yuan, 1)})
+    # 亏后/赚后下一笔（按开仓先后；每笔只归一次）
+    buckets = {"L": [], "W": []}
+    gaps = []
+    for i, c in enumerate(closed):
+        nxt = closed[i + 1] if i + 1 < len(closed) else None
+        if not nxt:
+            continue
+        gap = (nxt["ts"] - c["closed_ts"]) / 60000
+        if not (0 <= gap <= 1440):
+            continue
+        buckets["L" if _t_yuan(c) < 0 else "W"].append(_t_yuan(nxt))
+        if _t_yuan(c) < 0:
+            gaps.append(round(gap, 1))
+
+    def _after(ys):
+        if not ys:
+            return {"n": 0}
+        return {"n": len(ys), "total_yuan": round(sum(ys), 1),
+                "avg_yuan": round(sum(ys) / len(ys), 1),
+                "win_rate": round(sum(1 for y in ys if y > 0) / len(ys) * 100, 1)}
+
     return {
         "ok": True, "streaks": streaks[-20:],
-        "max_win_streak": max_win_streak, "max_loss_streak": max_loss_streak,
-        "after_loss": {
-            "n": len(after_loss_next_pnl),
-            "next_avg_pts": round(sum(after_loss_next_pnl) / len(after_loss_next_pnl), 1) if after_loss_next_pnl else None,
-            "next_win_rate": round(sum(1 for p in after_loss_next_pnl if p > 0) / len(after_loss_next_pnl) * 100, 1) if after_loss_next_pnl else None,
-            "avg_gap_min": round(sum(after_loss_gap_min) / len(after_loss_gap_min), 1) if after_loss_gap_min else None,
-        },
+        "max_win_streak": max((s["len"] for s in streaks if s["type"] == "W"), default=0),
+        "max_loss_streak": max((s["len"] for s in streaks if s["type"] == "L"), default=0),
+        "after_loss": dict(_after(buckets["L"]),
+                           avg_gap_min=round(sum(gaps) / len(gaps), 1) if gaps else None),
+        "after_win": _after(buckets["W"]),
     }
 
 
@@ -2424,8 +2843,9 @@ async def portfolio_heat():
         risk = stop_pts * mult * (p.get("lots") or 1)
         # 加上已有浮亏（更悲观但真实）
         fp = p.get("float_pnl")
-        if fp is not None and fp < 0:
-            risk += abs(fp) * mult * (p.get("lots") or 1)
+        floating = abs(fp) * mult * (p.get("lots") or 1) if (fp is not None and fp < 0) else 0.0
+        risk += floating
+        p["_risk"], p["_float"] = risk, floating      # detail 用
         total_risk += risk
         # 相关组
         for gname, members in CORR_GROUPS.items():
@@ -2452,86 +2872,72 @@ async def portfolio_heat():
         "total_risk_yuan": round(total_risk, 0),
         "equity": equity, "heat_pct": heat_pct,
         "groups": overlap_warnings,
-        "detail": [{"sym": _ths_pref(p["symbol"]), "risk": round(
-                        max(8, round((p.get("entry") or 0) * 0.01, 1)) *
-                        (p.get("mult") or 10) * (p.get("lots") or 1), 0)}
-                    for p in all_pos],
+        # 明细与合计同一口径：满打亏损 + 已有浮亏，乘数按品种查表
+        "detail": [{"sym": _ths_pref(p["symbol"]), "risk": round(p["_risk"], 0),
+                    "floating_yuan": round(p["_float"], 0)} for p in all_pos],
     }
 
 
 @app.get("/api/shield-counterfactual")
 async def shield_counterfactual():
-    """反事实回测：拿 636 笔历史交易，计算如果盾在场会拦掉多少笔/省多少点。
-    这是系统价值的数学证明——不是"感觉有用"，是数字。"""
-    trades = _load_full_trades()
-    closed = sorted([t for t in trades if t.get("status") == "closed"
-                     and t.get("result_pts") is not None],
-                    key=lambda t: t.get("closed_ts") or t.get("ts") or 0)
-    if len(closed) < 10:
-        return {"ok": True, "note": "历史记录不足（≥10 笔出报告）", "total": len(closed)}
+    """历史体检（金额口径）：真实历史里，落在当前红线内的交易合计是多少钱。
+    红线 = 判停品种 / 方向禁令 / 失血时段，都来自实录风控档案。
+    局限必须一起带着：这些红线就是从这同一批交易的亏损里总结出来的（样本内），
+    结果只说明"红线覆盖了你过去的亏损"，不是对未来的证明。
+    旧版把不同品种的点数直接相加，还把它叫做"价值证明……少做=多赚"，两处都不对。"""
+    trades = [t for t in _load_full_trades() if t.get("status") == "closed"
+              and t.get("result_pts") is not None and t.get("source") != "auto" and t.get("id")]
+    if len(trades) < 10:
+        return {"ok": True, "note": "历史记录不足（≥10 笔出报告）", "total_trades": len(trades)}
     rp = _risk_profile()
     rp_syms = rp.get("symbols", {})
     bad_hours = {h["hour"] for h in rp.get("bad_hours", [])}
-    blocked = {"G12_判停": [], "G12_方向禁": [], "G13_失血时段": [], "报复性开仓": [], "快开仓": []}
-    for t in closed:
-        sym = t.get("symbol", "")
-        pts = float(t["result_pts"])
+    RED_RULES = ["判停品种", "方向禁令", "失血时段"]
+    first_hit: dict[str, str] = {}          # 交易 id → 命中的第一条红线（一笔只归一条）
+    for t in trades:
         ts = t.get("ts") or t.get("closed_ts") or 0
         hour = datetime.fromtimestamp(ts / 1000).hour if ts else None
-        sv = rp_syms.get(sym, {})
+        sv = rp_syms.get(t.get("symbol", ""), {})
+        rule = None
         if sv.get("verdict") == "停":
-            blocked["G12_判停"].append({"sym": sym, "pts": pts, "ts": ts,
-                                        "dir": t.get("direction")})
-        if sv.get("dir_ban") == t.get("direction"):
-            blocked["G12_方向禁"].append({"sym": sym, "pts": pts, "ts": ts,
-                                           "dir": t.get("direction")})
-        if hour in bad_hours:
-            blocked["G13_失血时段"].append({"sym": sym, "pts": pts, "hour": hour, "ts": ts})
-        # 报复性：前一笔亏损平仓后 30 分钟内
-        prev_close = [c for c in closed if c.get("closed_ts") and c["closed_ts"] < ts
-                      and (c.get("closed_ts") or 0) < ts]
-        if prev_close:
-            last = max(prev_close, key=lambda c: c["closed_ts"])
-            if (float(last.get("result_pts") or 0) < 0
-                    and ts - last["closed_ts"] < 30 * 60 * 1000):
-                blocked["报复性开仓"].append({"sym": sym, "pts": pts, "ts": ts,
-                                               "gap_min": round((ts - last["closed_ts"]) / 60000, 1)})
-        # 快开仓：前一笔平仓后 10 分钟内（不区分盈亏）
-        if prev_close:
-            gap_min = (ts - last["closed_ts"]) / 60000
-            if 0 < gap_min <= 10:
-                blocked["快开仓"].append({"sym": sym, "pts": pts, "ts": ts, "gap_min": round(gap_min, 1)})
-    # 汇总（去重：一笔可能同时触发多条规则，只算最严重的那条）
-    all_blocked_ts = set()
-    stats = {}
-    total_blocked_pts = 0.0
-    total_blocked_n = 0
-    for rule in ["G12_判停", "G12_方向禁", "G13_失血时段", "报复性开仓", "快开仓"]:
-        items = blocked[rule]
-        pts_sum = sum(i["pts"] for i in items)
-        new_items = [i for i in items if i["ts"] not in all_blocked_ts]
-        for i in new_items:
-            all_blocked_ts.add(i["ts"])
-        stats[rule] = {
-            "n": len(items), "pts": round(pts_sum, 1),
-            "unique_n": len(new_items),
-            "unique_pts": round(sum(i["pts"] for i in new_items), 1),
-        }
-        total_blocked_n += len(new_items)
-        total_blocked_pts += sum(i["pts"] for i in new_items)
-    actual_total = sum(float(t["result_pts"]) for t in closed)
-    would_have_been = actual_total - total_blocked_pts
+            rule = "判停品种"
+        elif sv.get("dir_ban") == t.get("direction"):
+            rule = "方向禁令"
+        elif hour in bad_hours:
+            rule = "失血时段"
+        if rule:
+            first_hit.setdefault(t["id"], rule)
+    per_rule = {r: {"n": 0, "yuan": 0.0, "wins": 0} for r in RED_RULES}
+    actual_y = blocked_y = 0.0
+    n_money = 0
+    for t in trades:
+        y = _t_yuan(t)
+        if y is None:
+            continue
+        n_money += 1
+        actual_y += y
+        r = first_hit.get(t["id"])
+        if r:
+            blocked_y += y
+            d = per_rule[r]
+            d["n"] += 1
+            d["yuan"] += y
+            d["wins"] += 1 if y > 0 else 0
+    blocked_n = sum(v["n"] for v in per_rule.values())
+    al = _history_facts()["reopen"]["after_loss"]
+    caveat = ("红线是从这同一批交易的亏损里总结出来的（样本内）；本项只说明红线覆盖了你过去的亏损，不等于以后照做就会赚。"
+              "「亏损后 30 分钟内再开」这类行为并不比赚后再开更差，不计入红线。")
     return {
-        "ok": True, "total_trades": len(closed),
-        "actual_pnl": round(actual_total, 1),
-        "blocked_n": total_blocked_n,
-        "blocked_pct": round(total_blocked_n / len(closed) * 100, 1),
-        "blocked_pnl": round(total_blocked_pts, 1),
-        "would_have_been": round(would_have_been, 1),
-        "improvement": round(-total_blocked_pts, 1),
-        "by_rule": stats,
-        "note": f"如果盾在场：{total_blocked_n} 笔被拦（{round(total_blocked_n/len(closed)*100)}%），"
-                f"省下 {total_blocked_pts:+.0f} 点 → 战绩从 {actual_total:+.0f} 变成 {would_have_been:+.0f} 点",
+        "ok": True, "total_trades": len(trades), "n_with_money": n_money,
+        "actual_yuan": round(actual_y, 1),
+        "blocked_n": blocked_n, "blocked_pct": round(blocked_n / len(trades) * 100, 1),
+        "blocked_yuan": round(blocked_y, 1),
+        "would_yuan": round(actual_y - blocked_y, 1),
+        "by_rule": {r: {"n": v["n"], "yuan": round(v["yuan"], 1), "wins": v["wins"]} for r, v in per_rule.items()},
+        "behavior": {"after_loss_reopen_30min": {"n": al["n"], "wins": al["wins"], "yuan": round(al["yuan"], 1)}},
+        "caveat": caveat,
+        "note": (f"{len(trades)} 笔真实交易合计 {actual_y:+,.0f} 元；其中落在当前红线内的 {blocked_n} 笔为 "
+                 f"{blocked_y:+,.0f} 元，其余 {len(trades) - blocked_n} 笔为 {actual_y - blocked_y:+,.0f} 元"),
     }
 
 
@@ -2543,6 +2949,14 @@ async def market_pulse():
     today_log = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today_str]
     closed_pnl = sum(l.get("final_pnl") or 0 for l in today_log if "closed_ts" in l)
     floating = sum(p.get("float_pnl") or 0 for p in positions)
+
+    # 点数按品种折成元再合计（跨品种的点不能加；上面的点数合计只为兼容旧字段保留，不要再拿来显示）
+    def _yuan_of(sym, pts, lots) -> float:
+        m = CONTRACT_MULTIPLIER.get(_variety_prefix(_ths_pref(sym or "")), 10)
+        return float(pts or 0) * m * float(lots or 1)
+
+    closed_yuan = sum(_yuan_of(l.get("symbol", ""), l.get("final_pnl"), l.get("lots")) for l in today_log if "closed_ts" in l)
+    floating_yuan = sum(_yuan_of(p.get("symbol", ""), p.get("float_pnl"), p.get("lots")) for p in positions)
     alerts = _SHIELD_STATE.get("active_alerts") or []
     # ★ 组合热度（快速版：点×乘数×手数合计；详细版走 /api/portfolio-heat）
     heat_risk = 0.0
@@ -2571,6 +2985,9 @@ async def market_pulse():
             "closed_pnl": round(closed_pnl, 1),
             "floating_pnl": round(floating, 1),
             "total_pnl": round(closed_pnl + floating, 1),
+            "closed_yuan": round(closed_yuan, 1),
+            "floating_yuan": round(floating_yuan, 1),
+            "total_yuan": round(closed_yuan + floating_yuan, 1),
         },
         "positions": len(positions),
         "watch_n": len(_MONITOR["watch"]),
@@ -2598,13 +3015,13 @@ async def trading_desk():
             async def _bg_refresh():
                 try:
                     result = await _compute_trading_desk()
-                    _DESK_CACHE.update(data=result, ts=asyncio.get_event_loop().time())
+                    _DESK_CACHE.update(data=result, ts=asyncio.get_event_loop().time(), wall=time.time())
                 finally:
                     _DESK_CACHE["refreshing"] = False
             asyncio.create_task(_bg_refresh())
         return _DESK_CACHE["data"]
     result = await _compute_trading_desk()
-    _DESK_CACHE.update(data=result, ts=now_loop)
+    _DESK_CACHE.update(data=result, ts=now_loop, wall=time.time())
     return result
 
 
@@ -2697,19 +3114,17 @@ async def _compute_trading_desk():
                 }
                 break
 
-        # ★ 品种级信号战绩（引擎在这个品种上命中了几次）
-        _sym_acc = ""
-        _anti = False
+        # 品种级信号战绩：引擎在这个品种上命中了几次（只算有效、已结算的样本）
+        _sym_acc, _sym_ci, _anti = "", None, False
         try:
-            _sig_track_load()
-            _s_settled = [e for e in _SIG_TRACK["events"]
-                          if e.get("settled") and e.get("hit") is not None and e["symbol"] == sym]
+            if time.time() - _SIG_ACC_SYNCED["ts"] > 60:
+                _refresh_sim_band_acc()
+            _s_settled = [e for e in _sig_valid_settled() if e["symbol"] == sym]
             if len(_s_settled) >= 3:
                 _s_hits = sum(1 for e in _s_settled if e["hit"])
                 _sym_acc = f"{_s_hits}/{len(_s_settled)}"
-            # 反指检测：≥5 样本且 <30% 命中率
-            if len(_s_settled) >= 5 and _s_hits / len(_s_settled) < 0.30:
-                _anti = True
+                _sym_ci = list(_wilson(_s_hits, len(_s_settled)))
+            _anti = sym in _SYM_ANTI       # 只有"显著差于抛硬币"的品种才会在这里
         except Exception:
             pass
 
@@ -2722,7 +3137,7 @@ async def _compute_trading_desk():
             "risk_note": sig.get("risk_note", ""),
             "evidence": sig.get("evidence", [])[:3],
             "plan": plan, "position": position,
-            "sym_acc": _sym_acc, "anti": _anti,
+            "sym_acc": _sym_acc, "anti": _anti, "sym_ci": _sym_ci,
             "calibrated": _SIG_CALIB.get(int(sig["confidence"] // 10) * 10),
         }
         # ★ 行级风险着色：红=高危(陷阱≥70/判停) 黄=谨慎(陷阱≥50/减半) 绿=安全
@@ -3854,9 +4269,10 @@ def _load_auto_trades() -> list[dict]:
 
 
 def _sim_trial_progress() -> list[dict]:
-    """判停品种的模拟试炼进度——真实战绩对模拟盘的加持闭环：
-    实盘判停的品种自动进模拟沙盒重建优势，攒够证据再谈解禁。
-    解禁标准（透明）：闭环模拟 ≥20 笔 且 累计正期望 且 盈亏比 ≥0.8。"""
+    """判停品种的模拟试炼进度——判停的品种自动进模拟沙盒，看规则信号在这个品种上有没有像样的记录。
+    说清楚它是什么：这是「规则信号的沙盒记录」，不是这位交易者在该品种上的优势。
+    达标标准（透明）：≥30 笔闭环，且平均每笔收益率高出 0 达 2 倍标准误。
+    旧版是"≥20 笔、累计为正、盈亏比≥0.8"就叫"已达解禁标准"——20 笔的均值差经常只是一个大单造成的。"""
     rp = _risk_profile()
     banned = [s for s, v in rp["symbols"].items() if v["verdict"] == "停"]
     out = []
@@ -3870,25 +4286,39 @@ def _sim_trial_progress() -> list[dict]:
         avg_l = sum(losses) / len(losses) if losses else 0.0
         plr = round(avg_w / abs(avg_l), 2) if avg_l else None
         total = round(sum(pts), 1)
+        ys = [y for y in (_t_yuan(t) for t in cl) if y is not None]
+        st = _yuan_stats([r for r in (_ret_pct(t) for t in cl) if r is not None])
+        ready = st["n"] >= 30 and st["t"] is not None and st["t"] >= 2
         out.append({
             "symbol": s, "n": len(pts), "total_pts": total,
+            "total_yuan": round(sum(ys), 1) if ys else None,
             "win_rate": round(len(wins) / len(pts) * 100, 1) if pts else 0.0,
-            "plr": plr, "ready": len(pts) >= 20 and total > 0 and (plr or 0) >= 0.8,
-            "need": max(0, 20 - len(pts)),
+            "plr": plr, "ready": ready,
+            "ret_pct": round(st["mean"], 3) if st["n"] else None,
+            "ret_t": round(st["t"], 2) if st["t"] is not None else None,
+            "need": max(0, 30 - len(pts)),
         })
     return out
 
 
 def _sim_hour_stats() -> list[dict]:
-    """模拟单按开仓钟点聚合（供「失血时段人机对照」：同一时段你亏，规则信号亏不亏）"""
+    """模拟单按开仓钟点聚合（供「失血时段人机对照」：同一时段你亏，规则信号亏不亏）。
+    跨品种用平均每笔收益率（avg_ret_pct）；avg / total 的单位是元，会被大合约带偏。"""
     hh: dict[int, list] = {}
     for t in _load_auto_trades():
         if t.get("status") != "closed" or t.get("result_pts") is None or not t.get("ts"):
             continue
-        h = datetime.fromtimestamp(t["ts"] / 1000).hour
-        hh.setdefault(h, []).append(float(t["result_pts"]))
-    return [{"hour": h, "n": len(v), "avg": round(sum(v) / len(v), 1), "total": round(sum(v), 1)}
-            for h, v in sorted(hh.items())]
+        y = _t_yuan(t)
+        if y is None:
+            continue
+        hh.setdefault(datetime.fromtimestamp(t["ts"] / 1000).hour, []).append((y, _ret_pct(t)))
+    out = []
+    for h, v in sorted(hh.items()):
+        rets = [r for _, r in v if r is not None]
+        out.append({"hour": h, "n": len(v), "avg": round(sum(y for y, _ in v) / len(v), 1),
+                    "total": round(sum(y for y, _ in v), 1),
+                    "avg_ret_pct": round(sum(rets) / len(rets), 3) if rets else None})
+    return out
 
 
 def _save_auto_trades(items: list[dict]) -> None:
@@ -3987,7 +4417,7 @@ async def auto_sim_loop():
             async with _AUTO_LOCK:  # 引擎读改写与 API 手动删改互斥
                 trades = _load_auto_trades()
                 syms = sorted(set(_MONITOR["watch"]) or {"RB0", "SA0", "MA0"})
-                # 实盘战绩加持①：判停品种自动进模拟试炼场（自选之外最多补 2 个，攒解禁证据）
+                # 判停品种自动进模拟沙盒（自选之外最多补 2 个，看规则信号在该品种上的记录）
                 trial_set = {t["symbol"] for t in _sim_trial_progress() if not t["ready"]}
                 syms = syms[:12] + sorted(s for s in trial_set if s not in syms)[:2]
                 for sym in syms[:12]:   # 全自选覆盖（THS 同步的品种全盯）
@@ -4022,8 +4452,8 @@ async def auto_sim_loop():
                         continue   # 同品种 15 分钟冷却
                     _sig_diag_tick()
                     _sig_diag["scans"] += 1
-                    # ★ AI 信号过滤：六维信号引擎判"观望"或置信<40 的品种不模拟——
-                    # ★ 置信度门控：该置信带的历史命中率<40%（≥5次样本）→ 停开该带
+                    # AI 信号过滤：六维信号引擎判"观望"或置信<40 的品种不模拟——
+                    # 置信度门控：该置信带的历史命中率<40%（≥10 个有效样本）→ 停开该带
                     try:
                         _rp_cache = _risk_profile()
                         _sig = _signal_from_snapshot(sym, snap, _rp_cache.get("symbols", {}))
@@ -4032,7 +4462,8 @@ async def auto_sim_loop():
                         # 按战绩门控
                         _band = int(_sig["confidence"] // 10) * 10
                         _band_acc = _SIM_BAND_ACC.get(_band)
-                        if _band_acc and _band_acc.get("n", 0) >= 5 and _band_acc.get("hit_rate", 100) < 40:
+                        if (_band_acc and _band_acc.get("n", 0) >= 10
+                                and _band_acc.get("hit_rate", 100) < 40):
                             _sig_diag["filter"] += 1
                             continue
                     except Exception:
@@ -4064,7 +4495,7 @@ async def auto_sim_loop():
                         "symbol": sym, "direction": sig["direction"], "entry": last,
                         "stop_points": sig["stop"], "target_points": sig["target"], "lots": 1,
                         "status": "open", "exit": None, "result_pts": None, "closed_ts": None,
-                        "note": "自动模拟：解禁试炼（判停品种重建优势）" if sym in trial_set else "自动模拟：多周期共振+顺资金",
+                        "note": "自动模拟：判停品种的沙盒记录" if sym in trial_set else "自动模拟：多周期共振+顺资金",
                         "mood": "系统纪律",
                         "source": "auto", "trail": None,
                     })
@@ -4084,8 +4515,18 @@ async def auto_sim_loop():
         await asyncio.sleep(30)
 
 
+def _ret_pct(t: dict) -> Optional[float]:
+    """一笔交易按开仓价折的收益率（%）：与品种、乘数无关——模拟引擎跨品种比较只能用它
+    （点数不能相加；金额会被原油这种大合约一个品种带偏）。"""
+    try:
+        sign = 1 if t.get("direction") == "long" else -1
+        return sign * (float(t["exit"]) / float(t["entry"]) - 1) * 100
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
 def _auto_sim_stats() -> dict:
-    """模拟战绩：今日 + 累计"""
+    """模拟战绩：今日 + 累计。跨品种用「平均每笔收益率」比较；金额一并列出（会被大合约带偏，仅供参考）。"""
     trades = _load_auto_trades()
     today = _trading_day()
     closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None]
@@ -4095,9 +4536,16 @@ def _auto_sim_stats() -> dict:
             return {"count": 0}
         pts = [float(t["result_pts"]) for t in items]
         wins = [p for p in pts if p > 0]
+        ys = [y for y in (_t_yuan(t) for t in items) if y is not None]
+        rets = [r for r in (_ret_pct(t) for t in items) if r is not None]
         return {"count": len(items), "win_rate": round(len(wins) / len(items) * 100, 1),
-                "total_pts": round(sum(pts), 1)}
+                "total_pts": round(sum(pts), 1),
+                "total_yuan": round(sum(ys), 1) if ys else None,
+                "avg_yuan": round(sum(ys) / len(ys), 1) if ys else None,
+                "avg_ret_pct": round(sum(rets) / len(rets), 3) if rets else None}
+    dated = sorted(t["date"] for t in closed if t.get("date"))
     return {"today": _s(today_closed), "total": _s(closed),
+            "range": {"first": dated[0] if dated else None, "last": dated[-1] if dated else None},
             "open_count": sum(1 for t in trades if t.get("status") == "open"),
             "funnel": dict(_sig_diag) if _sig_diag.get("date") == today else {"date": today},
             "trades": [t for t in trades if t.get("date") == today][-10:]}
@@ -4261,160 +4709,137 @@ async def auto_sim_toggle(body: dict):
 
 # ---------------------------------------------------------------- 个人规则挖掘器（从真实交易提取模式）
 
+def _bucket_stats(b: dict) -> dict:
+    """把 _history_facts 的桶换算成和 _yuan_stats 同形状的统计（均值 / 标准误 / 胜率）。"""
+    n = b["n"]
+    mean = b["yuan"] / n if n else 0.0
+    var = max(0.0, b["sq"] / n - mean * mean) if n else 0.0
+    return {"n": n, "total": b["yuan"], "mean": mean, "se": (var / n) ** 0.5 if n > 1 else None,
+            "wins": b["wins"], "win_rate": b["wins"] / n * 100 if n else 0.0}
+
+
+def _stat_txt(st: dict) -> str:
+    """一组金额统计的简写：54 笔均 -23 元（±41），胜率 46%"""
+    return f"{st['n']} 笔均 {st['mean']:+,.0f} 元（±{2 * (st['se'] or 0):,.0f}），胜率 {st['win_rate']:.0f}%"
+
+
 def _mine_rules() -> list[dict]:
-    """从用户真实交易挖掘行为模式：时间/序列/仓位/品种维度，
-    每条规则必须满足样本 ≥3 且有统计差异（p 近似）。返回可执行规则。"""
-    trades = _load_full_trades()  # 完整历史：重记账后主记录只有伤疤馆，经验挖掘需要全量
-    closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None]
-    if len(closed) < 5:
+    """从真实交易的完整历史里挖"统计上站得住"的模式，一律按金额。
+    一条要成立：每组 ≥10 笔，且（单组）均值离 0 达 2 倍标准误，或（两组）均值差达 2 倍标准误。
+    旧版本按跨品种点数、用"差 5 点""胜率差 15%"这种拍脑袋的阈值就写"显著"——原油 1 点和甲醇 1 点不是一回事，
+    挖出来的"只适合做空""优势时段"没有一条站得住；而这些"规则"会直接进 AI 上下文，错一条就误导一次。"""
+    trades = sorted([t for t in _load_full_trades() if t.get("source") != "auto" and t.get("status") == "closed"
+                     and t.get("ts") and t.get("result_pts") is not None and _t_yuan(t) is not None], key=lambda t: t["ts"])
+    if len(trades) < 30:
         return []
-    rules = []
+    rules: list[dict] = []
+    Y = _t_yuan
 
-    # ---- ① 亏损后行为：下一笔表现 ----
-    seq = sorted(closed, key=lambda t: t.get("closed_ts") or t.get("ts") or 0)
-    after_loss, after_win = [], []
-    for i in range(1, len(seq)):
-        prev, cur = seq[i - 1], seq[i]
-        if float(prev["result_pts"]) < 0:
-            after_loss.append(float(cur["result_pts"]))
-        else:
-            after_win.append(float(cur["result_pts"]))
-    if len(after_loss) >= 3 and len(after_win) >= 3:
-        al_avg = sum(after_loss) / len(after_loss)
-        aw_avg = sum(after_win) / len(after_win)
-        al_wr = sum(1 for p in after_loss if p > 0) / len(after_loss) * 100
-        aw_wr = sum(1 for p in after_win if p > 0) / len(after_win) * 100
-        if al_avg < aw_avg - 5 or al_wr < aw_wr - 15:
-            rules.append({
-                "rule": f"亏损后下一笔表现显著更差（亏后均值 {al_avg:+.0f} 点/胜率 {al_wr:.0f}% vs 赢后 {aw_avg:+.0f} 点/胜率 {aw_wr:.0f}%）",
-                "action": "亏损后强制冷静 30 分钟再评估，不要立刻翻本",
-                "evidence": f"亏后 {len(after_loss)} 笔 vs 赢后 {len(after_win)} 笔",
-            })
+    def _two(title_a: str, sa: dict, title_b: str, sb: dict, kind: str,
+             said_bad: str, said_good: str, act_bad: str, act_good: str):
+        """两组对比：差距不足 2 倍标准误就什么都不说。"""
+        if sa["n"] < 10 or sb["n"] < 10 or not sa["se"] or not sb["se"]:
+            return
+        d = sa["mean"] - sb["mean"]
+        se = (sa["se"] ** 2 + sb["se"] ** 2) ** 0.5
+        if abs(d) < 2 * se:
+            return
+        worse = d < 0
+        rules.append({"kind": kind,
+                      "rule": f"{said_bad if worse else said_good}：{title_a} {_stat_txt(sa)}；{title_b} {_stat_txt(sb)}",
+                      "action": act_bad if worse else act_good,
+                      "evidence": f"两组均差 {d:+,.0f} 元，是标准误的 {abs(d) / se:.1f} 倍（≥2 倍才算站得住）"})
 
-    # ---- ② 时段分析：哪个时段最亏 ----
-    sessions = {"早盘(9-10:30)": [], "午盘(10:30-11:30)": [], "午后(13:30-15:00)": [], "夜盘(21-23)": [], "深夜(23+)": []}
-    for t in closed:
-        try:
-            h = datetime.fromtimestamp((t.get("ts") or 0) / 1000).hour
-        except (TypeError, ValueError, OSError, OverflowError):
+    # ① 持时
+    hs = [Y(t) for t in trades if (_hold_min_of(t) or 0) < HOLD_CUT_MIN]
+    hl = [Y(t) for t in trades if (_hold_min_of(t) or 0) >= HOLD_CUT_MIN]
+    _two(f"持仓 {HOLD_CUT_MIN} 分钟以上", _yuan_stats(hl), f"{HOLD_CUT_MIN} 分钟以内", _yuan_stats(hs), "hold",
+         f"拿过 {HOLD_CUT_MIN} 分钟的单子明显更差", f"拿过 {HOLD_CUT_MIN} 分钟的单子明显更好",
+         f"{HOLD_CUT_MIN} 分钟内没按预期走出来就离场（这是从相关性得出的做法，要用之后的实盘对账验证）",
+         "时间上限放宽，给单子更多时间")
+    # ② 钟点（单组检验：离 0 达 2 倍标准误）
+    hours: dict[int, list] = {}
+    for t in trades:
+        hours.setdefault(datetime.fromtimestamp(t["ts"] / 1000).hour, []).append(Y(t))
+    for h, ys in sorted(hours.items()):
+        st = _yuan_stats(ys)
+        if st["n"] < 30 or st["t"] is None or abs(st["t"]) < 2:
             continue
-        pts = float(t["result_pts"])
-        if 9 <= h < 10 or h == 10:
-            sessions["早盘(9-10:30)"].append(pts)
-        elif h == 11:
-            sessions["午盘(10:30-11:30)"].append(pts)
-        elif 13 <= h < 15:
-            sessions["午后(13:30-15:00)"].append(pts)
-        elif 21 <= h < 23:
-            sessions["夜盘(21-23)"].append(pts)
-        elif h >= 23 or h < 3:
-            sessions["深夜(23+)"].append(pts)
-    for name, pts in sessions.items():
-        if len(pts) >= 3:
-            avg = sum(pts) / len(pts)
-            wr = sum(1 for p in pts if p > 0) / len(pts) * 100
-            if avg < -10 or wr < 30:
-                rules.append({
-                    "rule": f"{name} 时段表现最差（{len(pts)} 笔，均值 {avg:+.0f} 点，胜率 {wr:.0f}%）",
-                    "action": f"考虑在 {name} 减少或停止开仓——这个时段你的判断力或情绪可能有问题",
-                    "evidence": f"{len(pts)} 笔样本",
-                })
-            elif avg > 10 and wr > 50:
-                rules.append({
-                    "rule": f"{name} 时段是你的优势时段（{len(pts)} 笔，均值 {avg:+.0f} 点，胜率 {wr:.0f}%）",
-                    "action": f"把交易集中在 {name}——数据说这个时段你做得更好",
-                    "evidence": f"{len(pts)} 笔样本",
-                })
-
-    # ---- ③ 仓位分析：大手数是否更差 ----
-    small = [t for t in closed if float(t.get("lots") or 1) == 1]
-    big = [t for t in closed if float(t.get("lots") or 1) >= 2]
-    if len(small) >= 3 and len(big) >= 3:
-        sm_avg = sum(float(t["result_pts"]) for t in small) / len(small)
-        bg_avg = sum(float(t["result_pts"]) for t in big) / len(big)
-        sm_wr = sum(1 for t in small if float(t["result_pts"]) > 0) / len(small) * 100
-        bg_wr = sum(1 for t in big if float(t["result_pts"]) > 0) / len(big) * 100
-        if bg_avg < sm_avg - 5 and bg_wr < sm_wr:
-            rules.append({
-                "rule": f"加大仓位时表现显著下降（≥2手 均值 {bg_avg:+.0f} 点/胜率 {bg_wr:.0f}% vs 1手 {sm_avg:+.0f} 点/胜率 {sm_wr:.0f}%）",
-                "action": "大手数交易时你在赌不是在算——仓位加大前问自己：这笔逻辑比 1 手的单更强吗？",
-                "evidence": f"小仓 {len(small)} 笔 vs 大仓 {len(big)} 笔",
-            })
-
-    # ---- ④ 方向偏好：你是不是只适合做一个方向 ----
-    longs = [t for t in closed if t["direction"] == "long"]
-    shorts = [t for t in closed if t["direction"] == "short"]
-    for dir_name, items in (("做多", longs), ("做空", shorts)):
-        other = shorts if dir_name == "做多" else longs
-        if len(items) >= 3 and len(other) >= 3:
-            my_avg = sum(float(t["result_pts"]) for t in items) / len(items)
-            ot_avg = sum(float(t["result_pts"]) for t in other) / len(other)
-            my_wr = sum(1 for t in items if float(t["result_pts"]) > 0) / len(items) * 100
-            if my_avg < ot_avg - 10 and my_wr < 40:
-                other_name = "做空" if dir_name == "做多" else "做多"
-                rules.append({
-                    "rule": f"{dir_name}显著弱于{other_name}（{dir_name} {my_avg:+.0f} 点/胜率 {my_wr:.0f}% vs {other_name} {ot_avg:+.0f} 点）",
-                    "action": f"数据说你不擅长{dir_name}——减少{dir_name}频率，或只在极强逻辑下才{dir_name}",
-                    "evidence": f"{dir_name} {len(items)} 笔 vs {other_name} {len(other)} 笔",
-                })
-
-    # ---- ⑤ MFE 兑现率模式 ----
-    mfe_ratios = []
-    for t in closed:
-        if t.get("hold_min") is not None and t.get("result_pts") is not None and float(t["result_pts"]) > 0:
-            mfe_ratios.append((t["symbol"], float(t["result_pts"])))
-    if len(mfe_ratios) >= 3:
-        avg_win = sum(v for _, v in mfe_ratios) / len(mfe_ratios)
-        rules.append({
-            "rule": f"平均盈利 {avg_win:+.0f} 点——你的赢单赚多少",
-            "action": f"如果同时平均亏损 > {abs(avg_win):.0f} 点，盈亏比倒挂是最大问题——赢单至少要拿 {abs(avg_win) * 1.5:.0f} 点才值得",
-            "evidence": f"{len(mfe_ratios)} 笔盈利单",
-        })
-
+        bad = st["t"] < 0
+        rules.append({"kind": "hour",
+                      "rule": (f"{h:02d}:00 开仓的单子{'统计上确实在亏' if bad else '统计上确实在赚'}：" + _stat_txt(st)),
+                      "action": f"{h:02d}:00 能不开就不开" if bad else f"{h:02d}:00 是你唯一有统计证据的「好时段」",
+                      "evidence": f"均值离 0 达 {abs(st['t']):.1f} 倍标准误（≥2 倍才算站得住）"})
+    # ③ 方向
+    _two("做多", _yuan_stats([Y(t) for t in trades if t.get("direction") != "short"]),
+         "做空", _yuan_stats([Y(t) for t in trades if t.get("direction") == "short"]), "direction",
+         "做多明显差于做空", "做多明显好于做空",
+         "减少做多，或只在极强的逻辑下才做多", "这是你的优势方向，但先看样本量再下结论")
+    # ④ 品种：和自己其余的全部交易比
+    for s in sorted({t["symbol"] for t in trades}):
+        mine = _yuan_stats([Y(t) for t in trades if t["symbol"] == s])
+        if mine["n"] < 20:
+            continue
+        _two(s, mine, "你其余的全部交易",
+             _yuan_stats([Y(t) for t in trades if t["symbol"] != s]), "symbol",
+             f"{s} 明显差于你其余的交易", f"{s} 明显好于你其余的交易",
+             f"{s} 已被实录风控判停——实盘先不做它", f"{s} 是你少数有统计证据的盈利品种，但别因此加仓")
+    # ⑤ 亏后再开 vs 赚后再开、当日第一笔 vs 其余、叠加仓位 vs 空手（用 _history_facts 的桶）
+    facts = _history_facts()
+    _two("亏后 30 分钟内再开的单子", _bucket_stats(facts["reopen"]["after_loss"]),
+         "赚后再开的单子", _bucket_stats(facts["reopen"]["after_win"]), "reopen",
+         "亏了马上再开的单子明显更差", "亏了马上再开的单子明显更好",
+         "亏损后强制冷静 30 分钟再评估", "不需要冷静期")
+    _two("每个交易日开盘第一笔", _bucket_stats(facts["day"]["first"]),
+         "当天其余的单子", _bucket_stats(facts["day"]["rest"]), "day_first",
+         "开盘第一笔明显更差", "开盘第一笔明显更好",
+         "开盘先看，别急着下第一单", "开盘第一笔不必格外谨慎")
+    _two(f"手里已有 {STACK_LIMIT} 笔以上同品种同向仓时开的单子", _bucket_stats(facts["stack"]["3"]),
+         "手里没有同向仓时开的单子", _bucket_stats(facts["stack"]["0"]), "stack",
+         "叠加同向仓位时开的单子明显更差", "叠加同向仓位时开的单子明显更好",
+         f"同品种同方向已有 {STACK_LIMIT} 笔就不再加", "不需要限制叠加")
     return rules
 
 
 def _mine_context() -> str:
-    """挖掘结果注入 AI 上下文"""
+    """挖掘结果注入 AI 上下文：只给过了统计检验的模式，并要求教练照着数字说。"""
     rules = _mine_rules()
     if not rules:
         return ""
     lines = [f"- {r['rule']} → {r['action']}（{r['evidence']}）" for r in rules]
-    return ("【从你的真实交易挖掘出的个性化规则（AI 分析与建议必须优先针对这些发现）】\n"
-            + "\n".join(lines))
+    return ("【从你的真实成交里挖出的、过了统计检验的模式（按金额；每组 ≥10 笔且差距 ≥2 倍标准误）。"
+            "分析与建议可以引用，但只能用这里给出的数字，不要引申成别的原因】\n" + "\n".join(lines))
 
 
 # ---------------------------------------------------------------- 出场质量分析
 
 def _exit_quality() -> list[dict]:
-    """出场质量分析：利润回吐率 / 出场后走势 / 拿早代价"""
-    trades = _load_trades()
+    """出场质量：按每笔自己的收益率（(出场−入场)÷入场，带方向）分档——与品种、点值无关。
+    旧版用固定点数分档（"赚 <10 点就跑"）：原油的 10 点和甲醇的 10 点不是一回事；
+    还附赠"恐惧兑现""扛单"这类动机判断——成交数据里看不到动机。"""
+    trades = _load_full_trades()
     closed = [t for t in trades if t.get("status") == "closed"
-              and t.get("result_pts") is not None and t.get("exit") is not None]
+              and t.get("result_pts") is not None and t.get("exit") is not None and t.get("entry")]
     if not closed:
         return []
     out = []
     for t in closed:
-        sign = 1 if t["direction"] == "long" else -1
-        res = float(t["result_pts"])
-        hold = t.get("hold_min") or 0
-        if res > 0:
-            # 盈利单的兑现质量
-            if res < 10:
-                quality = "过早离场（赚 <10 点就跑，恐惧兑现）"
-            elif res < 30:
-                quality = "正常兑现"
-            else:
-                quality = "让利润奔跑 ✅"
-        elif res > -20:
-            quality = "小亏离场（止损纪律正常）"
-        elif res > -50:
-            quality = "较大亏损（止损偏晚或未设）"
+        r = _ret_pct(t)
+        if r is None:
+            continue
+        if r > 0:
+            quality = ("小赚离场（收益率 <0.1%）" if r < 0.1
+                       else "中等盈利（0.1%–0.5%）" if r < 0.5 else "拿住了利润（收益率 ≥0.5%）")
+        elif r > -0.3:
+            quality = "小亏离场（收益率 >-0.3%）"
+        elif r > -1:
+            quality = "较大亏损（-1%–-0.3%）"
         else:
-            quality = "严重亏损（扛单或无止损）⚠"
+            quality = "大额亏损（收益率 ≤-1%）"
         out.append({
             "symbol": t["symbol"], "direction": t["direction"],
-            "result_pts": res, "hold_min": hold, "quality": quality,
+            "result_pts": float(t["result_pts"]), "ret_pct": round(r, 3), "yuan": _t_yuan(t),
+            "hold_min": t.get("hold_min") or 0, "quality": quality,
             "mood": t.get("mood") or "", "exit_mood": t.get("exit_mood") or "",
         })
     return out
@@ -5110,6 +5535,8 @@ SYSTEM_PROMPT = """你是「反幻想交易教练」——国内期货资金博�
 铁律：
 - **禁止**使用任何技术指标语言：均线金叉死叉、MACD、KDJ、RSI、布林、波浪、形态学名词一律不许出现（20日均线仅可作为"大势分界"的参考提及）。
 - **禁止迎合**：用户想抄底、扛单、重仓、频繁交易时，直接指出这是散户幻想、代价是什么，不委婉。
+- **说到这位用户自己怎么亏的钱，只认系统注入的成交统计**（【行为画像】【过了统计检验的模式】【已核对不成立的说法】）：数据支持什么就说什么，目前站得住的是——同品种同向叠加仓位、持仓拿过 30 分钟、亏大赚小、21:00 这一小时、个别品种；数据已经否定的说法（亏了马上再开更伤钱、手停不下来、开盘第一笔最差、只适合做空）不要再往他身上套。上面那套"散户通病"是讲市场里一般散户的，不是对他成交记录的诊断。
+- **金额优先**：他的盈亏一律说金额（元）；不同品种的点值不同，不把点数跨品种相加或比较。
 - **苏格拉底模式（互动铁律）**：用户问「能不能买/做多/做空/该不该割/该不该扛/现在进场行不行」这类决策问题时——先反问他的计划再下结论：①止损位在哪（具体价位）？②顺不顺当前资金方向？③这笔仓位占总风险预算多少？他答得上来，再基于数据给结论；**答不上来本身就是答案：没有计划的人不该有仓位**。最多反问一轮，别啰嗦。
 - **中国散户场景特攻**：听到"朋友说/群里/老师带/听说有消息"，立即点破消息接力链；听到"跌这么多了国家不会不管"，点破政策底幻想（托底托的是系统不是你的多单）；听到"主力在吸筹我埋伏"，点破阴谋论叙事的自我说服。
 - 宏观要闻（若上下文附带）仅作辅助参考：只用于解释散户情绪的来源与隔夜跳空风险，方向判断必须以价量持仓博弈为准，**禁止用消息面给任何方向背书**。
@@ -5212,7 +5639,7 @@ async def replay_answer(body: ReplayAnswerIn):
         grade = await _call_ai_simple([{"role": "user", "content":
             f"交易回放考试点评（60字内，直击要害）：\n"
             f"历史伤疤：{t['symbol']} {t['date']} {actual_dir} {t.get('lots',1)}手 @{t.get('entry')}"
-            f" → 平仓 {t.get('exit')}，结果 {t.get('result_pts'):+.0f} 点。{nb_line}\n"
+            f" → 平仓 {t.get('exit')}，结果 {float(t['result_pts']):+.0f} 点 / {_fmt_yuan(_t_yuan(t))}。{nb_line}\n"
             f"考生答案：{ {'long':'做多','short':'做空','watch':'观望'}[body.action] }，理由：{body.reason[:100] or '（没写）'}\n"
             f"点评要点：方向对错本身不重要，重要的是理由里有没有当时该看到的风险信号；"
             f"若考生选择观望则表扬——回避伤疤本身就是进步。"
@@ -5223,7 +5650,7 @@ async def replay_answer(body: ReplayAnswerIn):
         "ok": True,
         "reveal": {
             "actual": f"{t['symbol']} {t['date']} 实际{actual_dir} {t.get('lots',1)}手 @ {t.get('entry')}"
-                      f" → {t.get('exit')}，结果 {t.get('result_pts'):+.0f} 点",
+                      f" → {t.get('exit')}，结果 {float(t['result_pts']):+.0f} 点 / {_fmt_yuan(_t_yuan(t))}",
             "note": (t.get("note") or "")[:80],
             "day_bar": nb_line,
         },
@@ -5748,9 +6175,9 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
         if sv and sv.get("verdict") == "停":
             direction = "watch"
             conf = 0
-            risk_note = f"G12 判停（{sv['total']:+.0f}点/{sv['n']}笔）——本品种你实亏，禁开仓"
+            risk_note = f"G12 判停（{sv['n']} 笔合计 {_fmt_yuan(sv.get('total_yuan'))}）——本品种你实亏，禁开仓"
         elif sv and sv.get("verdict") == "减":
-            risk_note = f"手数减半（{sv['total']:+.0f}点/{sv['n']}笔）"
+            risk_note = f"手数减半（{sv['n']} 笔合计 {_fmt_yuan(sv.get('total_yuan'))}）"
 
     # 短中长三周期
     trend = snap.get("trend") or {}
@@ -5851,6 +6278,8 @@ def _sig_track_load() -> None:
         if _SIG_TRACK_FILE.exists():
             d = json.loads(_SIG_TRACK_FILE.read_text(encoding="utf-8"))
             _SIG_TRACK["events"] = d.get("events") or []
+            if d.get("settle_version"):
+                _SIG_TRACK["settle_version"] = d["settle_version"]
     except Exception:
         _SIG_TRACK["events"] = []
     _SIG_TRACK["loaded"] = True
@@ -5858,143 +6287,200 @@ def _sig_track_load() -> None:
 
 def _sig_track_save() -> None:
     try:
-        _atomic_write(_SIG_TRACK_FILE, json.dumps({"events": _SIG_TRACK["events"]}, ensure_ascii=False))
+        _atomic_write(_SIG_TRACK_FILE, json.dumps(
+            {"events": _SIG_TRACK["events"], "settle_version": _SIG_TRACK.get("settle_version")},
+            ensure_ascii=False))
     except Exception:
         pass
+
+
+def _event_td(e: dict) -> Optional[str]:
+    """信号样本所属的交易日：新样本存了 td；老样本从首次出现时刻反推。"""
+    if e.get("td"):
+        return e["td"]
+    if not e.get("ts"):
+        return None
+    return _trading_day(datetime.fromtimestamp(e["ts"] / 1000))
+
+
+def _sig_valid_settled() -> list[dict]:
+    """有效且已结算的信号样本。invalid 的（交易时段之外记的）不算。"""
+    _sig_track_load()
+    return [e for e in _SIG_TRACK["events"]
+            if not e.get("invalid") and e.get("settled") and e.get("hit") is not None]
+
+
+def _sig_record() -> dict:
+    """信号引擎总战绩 + 95% 置信区间。样本少时区间很宽，界面和文案必须把它带出来。"""
+    s = _sig_valid_settled()
+    k = sum(1 for e in s if e["hit"])
+    lo, hi = _wilson(k, len(s))
+    return {"n": len(s), "hits": k, "hit_rate": round(k / len(s) * 100, 1) if s else None,
+            "lo": lo, "hi": hi}
 
 
 def _track_signal(sym: str, sig: dict) -> None:
-    """方向信号落账：同品种同方向 4 小时内不重复记（一轮扫描只留一条）。
-    ★ 附带翻转检测：方向相对上次记忆翻转且置信 ≥60 → 事件流播报（收盘后不吵）。"""
-    if sig.get("direction") not in ("long", "short") or (sig.get("confidence") or 0) < 50:
-        # watch/低置信也更新记忆，避免"多(45)→多(70)"被误判为翻转
-        if sig.get("direction") in ("long", "short", "watch"):
-            _SIG_TRACK.setdefault("last_dir", {})[sym] = sig.get("direction")
-        return
+    """方向信号落账 + 翻转播报。
+    采样口径（战绩可不可信全靠它）：
+    · 只在交易时段采样。收盘后、周末、节假日算出的"信号"用的是同一份旧行情，
+      记下来就是把同一个判断重复计成好几个样本。
+    · 每个品种、每个方向、每个交易日只记一条，取当天首次出现时的时刻。
+    · 怎么结算见 _sig_settle_daily。"""
+    direction = sig.get("direction")
+    in_session = is_trading_time()
     try:
         _sig_track_load()
-        now_ms = int(time.time() * 1000)
-        today = datetime.now().strftime("%Y-%m-%d")
-        evs = _SIG_TRACK["events"]
-        # 去重：同品种同方向当日已有未结算事件 → 更新置信峰值即可
-        for e in evs:
-            if (e.get("symbol") == sym and e.get("direction") == sig["direction"]
-                    and e.get("date") == today and e.get("settled") is None):
-                e["confidence"] = max(e.get("confidence", 0), sig.get("confidence", 0))
-                break
-        else:
-            evs.append({
-                "symbol": sym, "direction": sig["direction"],
-                "confidence": sig.get("confidence", 0),
-                "date": today, "ts": now_ms, "settled": None,
-                "evidence": (sig.get("evidence") or [])[:4],  # ★ 维度归因：哪几票推了这个方向
-                "trap_risk": sig.get("trap_risk", 0),
-            })
-        # 只留 60 天
-        cutoff = now_ms - 60 * 86400 * 1000
-        _SIG_TRACK["events"] = [e for e in evs if e.get("ts", 0) > cutoff][-5000:]
-        _sig_track_save()
+        if direction in ("long", "short") and (sig.get("confidence") or 0) >= 50 and in_session:
+            now_ms = int(time.time() * 1000)
+            td = _trading_day()
+            evs = _SIG_TRACK["events"]
+            for e in evs:
+                if (e.get("symbol") == sym and e.get("direction") == direction
+                        and _event_td(e) == td and e.get("settled") is None):
+                    e["confidence"] = max(e.get("confidence", 0), sig.get("confidence", 0))
+                    break
+            else:
+                evs.append({
+                    "symbol": sym, "direction": direction,
+                    "confidence": sig.get("confidence", 0),
+                    "date": datetime.now().strftime("%Y-%m-%d"), "td": td,
+                    "ts": now_ms, "settled": None,
+                    "evidence": (sig.get("evidence") or [])[:4],
+                    "trap_risk": sig.get("trap_risk", 0),
+                })
+            cutoff = now_ms - 60 * 86400 * 1000
+            _SIG_TRACK["events"] = [e for e in evs if e.get("ts", 0) > cutoff][-5000:]
+            _sig_track_save()
 
-        # ── 翻转播报（只在交易时段；watch↔方向 不算翻转，方向↔方向 才算）──
+        # ── 翻转播报（只在交易时段；watch↔方向 不算翻转，方向↔方向 才算）。
+        #    一律 warn：引擎的命中率只是略高于抛硬币，不值得用"致命"级（响铃+语音）打断你。──
         last_dir = _SIG_TRACK.setdefault("last_dir", {}).get(sym)
         conf = sig.get("confidence", 0)
-        if (last_dir in ("long", "short") and sig["direction"] != last_dir
-                and conf >= 60 and is_trading_time()):
-            _emit_event({
-                "id": f"sigflip-{now_ms}-{sym}", "ts": now_ms,
-                "kind": "diag", "etype": "SIG_FLIP",
-                "level": "warn" if conf < 75 else "fatal",
-                "symbol": sym, "name": "", "dir": "up" if sig["direction"] == "long" else "down",
-                "price": sig.get("last"),
-                "text": f"🔄 信号翻转：{sym} {'看多' if last_dir == 'long' else '看空'} → "
-                        f"{'看多' if sig['direction'] == 'long' else '看空'}（置信 {conf}%）——"
-                        f"原方向持仓/计划需要重新审视",
-                "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
-            })
-        _SIG_TRACK["last_dir"][sym] = sig["direction"]
+        if direction in ("long", "short") and in_session:
+            if last_dir in ("long", "short") and direction != last_dir and conf >= 60:
+                rec = _sig_record()
+                tail = f"。引擎历史命中 {rec['hit_rate']}%（{rec['n']} 次），仅供参考" if rec["n"] else ""
+                now_ms = int(time.time() * 1000)
+                _emit_event({
+                    "id": f"sigflip-{now_ms}-{sym}", "ts": now_ms,
+                    "kind": "diag", "etype": "SIG_FLIP", "level": "warn",
+                    "symbol": sym, "name": "", "dir": "up" if direction == "long" else "down",
+                    "price": sig.get("last"),
+                    "text": f"🔄 信号翻转：{sym} {'看多' if last_dir == 'long' else '看空'} → "
+                            f"{'看多' if direction == 'long' else '看空'}（置信 {conf}%）"
+                            f"——原方向的持仓/计划需要重新看一眼{tail}",
+                    "chg5": 0, "chg15": 0, "threshold": 0, "intl": False, "ai": "",
+                })
+        # 任何方向都更新记忆，避免"多(45)→多(70)"被误判成翻转
+        if direction in ("long", "short", "watch"):
+            _SIG_TRACK.setdefault("last_dir", {})[sym] = direction
     except Exception:
         pass
 
 
+_SETTLE_VERSION = 2
+_SETTLE_CLOSE_MIN = 15 * 60 + 30      # 15:30：日盘收盘后半小时，等日线把收盘价写全
+
+
 async def _sig_settle_daily() -> dict:
-    """结算：事件日 T+1 的日线 open/close → 判兑现。返回更新数量。"""
+    """结算：每个样本用"信号所在交易日之后的第一根日 K"的开→收判方向对错。
+    · 按交易日：23:10 的夜盘信号属于次日交易日，要再往后一根才算"信号之后"。
+      旧口径按自然日找，夜盘信号被拿去和一根在信号之前就已开盘的 K 线比。
+    · 结算 K 线收盘满半小时后才结算，否则会把走了一半的行情当成最终结果。
+    · 交易时段之外记下的旧样本（周末、收盘后）标 invalid，不计入战绩。
+    结算规则一变就改 _SETTLE_VERSION，全部样本自动重算。"""
+    from datetime import timedelta
     _sig_track_load()
-    evs = _SIG_TRACK["events"]
-    pending = [e for e in evs if e.get("settled") is None and e.get("date")]
-    if not pending:
-        return {"settled": 0}
-    # 按品种批量拉日线（缓存 60s，重复调用便宜）
-    bars_map: dict[str, list] = {}
-    for sym in {e["symbol"] for e in pending}:
-        try:
-            bars_map[sym] = await get_daily(sym, max_age=3600)
-        except Exception:
-            bars_map[sym] = []
-    by_date: dict[tuple, dict] = {}
-    for sym, bars in bars_map.items():
-        for b in bars:
-            d = str(b.get("date") or b.get("datetime") or "")[:10]
-            if d:
-                by_date[(sym, d)] = b
+    changed = False
+    if _SIG_TRACK.get("settle_version") != _SETTLE_VERSION:
+        for e in _SIG_TRACK["events"]:
+            for k in ("settled", "hit", "ret_pct", "next_date", "invalid"):
+                e.pop(k, None)
+        _SIG_TRACK["settle_version"] = _SETTLE_VERSION
+        changed = True
+    now = datetime.now()
+    todo = []
+    for e in _SIG_TRACK["events"]:
+        if e.get("invalid") or e.get("settled"):
+            continue
+        if e.get("ts") and not is_trading_time(datetime.fromtimestamp(e["ts"] / 1000)):
+            e["invalid"] = "off_session"        # 同一份旧行情被重复计数的样本
+            changed = True
+            continue
+        todo.append(e)
     n = 0
-    for e in pending:
-        # 结算日 = 事件日之后的第一根日线（统一处理：周末/节假日事件→下一交易日；
-        # 盘中事件→次日。事件日本身的 bar 不算，避免用当日全天数据验证盘中判断）
-        sym_bars = bars_map.get(e["symbol"]) or []
-        nxt = None
-        nxt_bar = None
-        for b in sym_bars:
-            d = str(b.get("date") or b.get("datetime") or "")[:10]
-            if d > e["date"]:
-                nxt, nxt_bar = d, b
-                break
-        if not nxt:
-            # 结算日日线未出（事件日就是最新交易日）→ 留待下次
-            continue
-        o, c = nxt_bar.get("open"), nxt_bar.get("close")
-        if o is None or c is None:
-            continue
-        e["next_date"] = nxt
-        e["ret_pct"] = round((c - o) / o * 100, 2)
-        e["hit"] = (e["direction"] == "long" and c > o) or (e["direction"] == "short" and c < o)
-        e["settled"] = int(time.time() * 1000)
-        n += 1
-    if n:
+    if todo:
+        dated: dict[str, list] = {}
+        for sym in {e["symbol"] for e in todo}:
+            try:
+                bars = await get_daily(sym, max_age=3600)
+            except Exception:
+                bars = []
+            rows = [(str(b.get("date") or b.get("datetime") or "")[:10], b) for b in bars]
+            dated[sym] = sorted((r for r in rows if r[0]), key=lambda x: x[0])
+        for e in todo:
+            td = _event_td(e)
+            hit_row = next(((d, b) for d, b in dated.get(e["symbol"], []) if td and d > td), None)
+            if not hit_row:
+                continue                        # 信号所在交易日之后还没有 K 线
+            d, bar = hit_row
+            try:
+                bar_closed = datetime.strptime(d, "%Y-%m-%d") + timedelta(minutes=_SETTLE_CLOSE_MIN)
+            except ValueError:
+                continue
+            if now < bar_closed:
+                continue                        # 这根 K 线还没走完
+            o, c = bar.get("open"), bar.get("close")
+            if not o or c is None:
+                continue
+            e["next_date"] = d
+            e["ret_pct"] = round((c - o) / o * 100, 2)
+            e["hit"] = (e["direction"] == "long" and c > o) or (e["direction"] == "short" and c < o)
+            e["settled"] = int(time.time() * 1000)
+            n += 1
+    if n or changed:
         _sig_track_save()
     return {"settled": n}
 
 
 # 模拟引擎置信度门控缓存：{band: {n, hit_rate}}——从信号战绩同步
 _SIM_BAND_ACC: dict[int, dict] = {}
-# 品种级信号反指缓存：{sym: {n, hit_rate}}——命中率<30% 且 ≥5 样本 → 该品种信号标记反指
+# 品种级信号反指：{sym: {n, hit_rate, lo, hi}}。只放"显著差于抛硬币"的品种（见下）
 _SYM_ANTI: dict[str, dict] = {}
-# 置信度校准表：{band: calibrated_pct}——引擎说X%→实际Y%，用校准值替代原始置信度
+# 置信度校准：{band: calibrated_pct}。只放样本足够、且明显过度自信的置信带
 _SIG_CALIB: dict[int, float] = {}
+_SIG_ACC_SYNCED = {"ts": 0.0}
+
+# 下结论所需的最小样本数 / 反指的判定线
+_ANTI_MIN_N = 20          # 6 个样本的 95% 区间是 3%–58%，什么也说明不了
+_CALIB_MIN_N = 15
 
 
 def _refresh_sim_band_acc() -> None:
-    """从 signal_track 已结算事件按置信带+品种聚合命中率 → 供模拟引擎门控+反指标记。"""
+    """从有效已结算样本聚合命中率：按置信带、按品种。
+    样本不够就不下结论——此前"≥5 个样本、命中率<30% 就标反指"，把 1/6 的纯碱标成了反指。"""
     try:
-        _sig_track_load()
-        settled = [e for e in _SIG_TRACK["events"] if e.get("settled") and e.get("hit") is not None]
+        settled = _sig_valid_settled()
         bands: dict[int, list] = {}
         syms: dict[str, list] = {}
         for e in settled:
             b = int(e.get("confidence", 0) // 10) * 10
-            bands.setdefault(b, []).append(e["hit"])
-            syms.setdefault(e["symbol"], []).append(e["hit"])
+            bands.setdefault(b, []).append(bool(e["hit"]))
+            syms.setdefault(e["symbol"], []).append(bool(e["hit"]))
         _SIM_BAND_ACC.clear()
         for b, hits in bands.items():
             _SIM_BAND_ACC[b] = {"n": len(hits), "hit_rate": round(sum(hits) / len(hits) * 100, 1)}
         _SYM_ANTI.clear()
         for s, hits in syms.items():
-            hr = round(sum(hits) / len(hits) * 100, 1)
-            _SYM_ANTI[s] = {"n": len(hits), "hit_rate": hr}
-        # ★ 置信度校准：每个置信带的实际命中率 → 用于校准显示
+            k, n = sum(hits), len(hits)
+            lo, hi = _wilson(k, n)
+            if n >= _ANTI_MIN_N and hi is not None and hi < 50:     # 区间上沿都不到 50%：确实比抛硬币差
+                _SYM_ANTI[s] = {"n": n, "hit_rate": round(k / n * 100, 1), "lo": lo, "hi": hi}
         _SIG_CALIB.clear()
         for b, hits in bands.items():
-            if len(hits) >= 3:
+            if len(hits) >= _CALIB_MIN_N and sum(hits) / len(hits) * 100 <= b - 20:
                 _SIG_CALIB[b] = round(sum(hits) / len(hits) * 100, 1)
+        _SIG_ACC_SYNCED["ts"] = time.time()
     except Exception:
         pass
 
@@ -6006,10 +6492,8 @@ async def signal_accuracy(settle: int = 1):
     if settle:
         await _sig_settle_daily()
     _refresh_sim_band_acc()   # 模拟引擎门控同步最新战绩
-    _sig_track_load()
-    for e in _SIG_TRACK["events"]:
-        if e.get("settled") is None or e.get("hit") is None:
-            continue
+    settled = _sig_valid_settled()
+    for e in settled:
         stats["total"] += 1
         stats["hit"] += 1 if e["hit"] else 0
         sg = e["ret_pct"] if e["direction"] == "long" else -e["ret_pct"]  # 方向化收益
@@ -6025,9 +6509,7 @@ async def signal_accuracy(settle: int = 1):
     rets = stats.pop("ret_signed")
     # ★ 维度归因：主证据（evidence[0]）分组的命中率——哪个维度最有预测力
     by_evidence: dict[str, dict] = {}
-    for e in _SIG_TRACK["events"]:
-        if e.get("settled") is None or e.get("hit") is None:
-            continue
+    for e in settled:
         ev0 = (e.get("evidence") or ["(无)"])[0]
         # 粗归维度：按关键词映射
         dim = "其他"
@@ -6041,92 +6523,63 @@ async def signal_accuracy(settle: int = 1):
         by_evidence[dim]["n"] += 1
         by_evidence[dim]["hit"] += 1 if e["hit"] else 0
 
+    lo, hi = _wilson(stats["hit"], n)
+    _sig_track_load()
+    evs = _SIG_TRACK["events"]
     out = {
-        "ok": True, "total": n,
+        "ok": True, "total": n, "hits": stats["hit"],
         "hit_rate": round(stats["hit"] / n * 100, 1) if n else None,
+        "ci": [lo, hi],
         "avg_ret_pct": round(sum(rets) / len(rets), 3) if rets else None,
         "cum_ret_pct": round(sum(rets), 2) if rets else None,
-        "pending": sum(1 for e in _SIG_TRACK["events"] if e.get("settled") is None),
-        "by_conf": {k: {"n": v["n"], "hit_rate": round(v["hit"] / v["n"] * 100, 1)}
+        "pending": sum(1 for e in evs if not e.get("invalid") and e.get("settled") is None),
+        "invalid": sum(1 for e in evs if e.get("invalid")),
+        "by_conf": {k: {"n": v["n"], "hit_rate": round(v["hit"] / v["n"] * 100, 1),
+                        "ci": list(_wilson(v["hit"], v["n"]))}
                     for k, v in sorted(stats["by_conf"].items())},
-        "by_symbol": {k: {"n": v["n"], "hit_rate": round(v["hit"] / v["n"] * 100, 1)}
+        "by_symbol": {k: {"n": v["n"], "hit_rate": round(v["hit"] / v["n"] * 100, 1),
+                          "ci": list(_wilson(v["hit"], v["n"]))}
                       for k, v in sorted(stats["by_symbol"].items(), key=lambda kv: -kv[1]["n"])},
         "by_dimension": {k: {"n": v["n"], "hit_rate": round(v["hit"] / v["n"] * 100, 1)}
                          for k, v in sorted(by_evidence.items(), key=lambda kv: -kv[1]["n"])
-                         if v["n"] >= 2},
-        "note": "口径：方向信号(置信≥50) → 次日开盘进/收盘出的方向化收益",
+                         if v["n"] >= 5},
+        "note": "口径：交易时段内的方向信号(置信≥50)，每品种每方向每交易日一条；"
+                "用信号所在交易日之后第一根完整日 K 的开→收判对错；ci 为命中率的 95% 区间",
     }
     return out
 
 
 @app.get("/api/behavior-regression")
 async def behavior_regression():
-    """周度行为回归：本周 vs 上周关键指标——你在变好吗？"""
+    """周度对照：本周 vs 上周的笔数 / 金额 / 胜率 / 持时。只摆事实。
+    旧版给 5 个指标各打"好/退"箭头再合成"改善 or 退步"——一周常常只有几笔交易，那是把噪声当趋势；
+    其中"快开仓变少=好"的箭头，金额数据也并不支持。"""
     from datetime import timedelta
     now = datetime.now()
-    # 本周一 00:00
     this_monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
     last_monday = this_monday - timedelta(days=7)
-    trades = _load_trades()
-    closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None and t.get("closed_ts")]
+    closed = [t for t in _load_trades() if t.get("status") == "closed"
+              and t.get("result_pts") is not None and t.get("closed_ts")]
 
     def week_metrics(start_ms, end_ms):
         w = [t for t in closed if start_ms <= t["closed_ts"] < end_ms]
         if not w:
             return {"n": 0}
-        pts = [float(t["result_pts"]) for t in w]
-        wins = [p for p in pts if p > 0]
-        yuan = sum(float(t.get("result_yuan") or 0) for t in w)
-        # fast reopen
-        ts_sorted = sorted([t for t in w if t.get("ts")], key=lambda t: t["ts"])
-        gaps = []
-        for c in sorted(w, key=lambda t: t["closed_ts"]):
-            nxt = next((x for x in ts_sorted if x["ts"] > c["closed_ts"]), None)
-            if nxt and 0 <= nxt["ts"] - c["closed_ts"] <= 600 * 60000:
-                gaps.append(round((nxt["ts"] - c["closed_ts"]) / 60000, 1))
-        avg_hold = None
-        timed = [t for t in w if t.get("ts") and t.get("closed_ts")]
-        if timed:
-            avg_hold = round(sum((t["closed_ts"] - t["ts"]) / 60000 for t in timed) / len(timed), 1)
+        ys = [y for y in (_t_yuan(t) for t in w) if y is not None]     # 跨品种只用金额
+        wins = sum(1 for y in ys if y > 0)
+        timed = [t for t in w if t.get("ts")]
         return {
-            "n": len(w), "total_pts": round(sum(pts), 1),
-            "win_rate": round(len(wins) / len(w) * 100, 1),
-            "avg_pts": round(sum(pts) / len(pts), 1),
-            "total_yuan": round(yuan, 0),
-            "plr": round(sum(wins) / abs(sum(p for p in pts if p < 0)), 2) if any(p < 0 for p in pts) else None,
-            "fast_reopens": sum(1 for g in gaps if g <= 10),
-            "avg_hold_min": avg_hold,
+            "n": len(w), "total_yuan": round(sum(ys), 1), "wins": wins, "losses": len(ys) - wins,
+            "win_rate": round(wins / len(ys) * 100, 1) if ys else None,
+            "avg_yuan": round(sum(ys) / len(ys), 1) if ys else None,
+            "avg_hold_min": (round(sum((t["closed_ts"] - t["ts"]) / 60000 for t in timed) / len(timed), 1)
+                             if timed else None),
         }
 
-    this_ms = int(this_monday.timestamp() * 1000)
-    last_ms = int(last_monday.timestamp() * 1000)
-    now_ms = int(now.timestamp() * 1000)
-    this_week = week_metrics(this_ms, now_ms)
-    last_week = week_metrics(last_ms, this_ms)
-
-    # 变化方向（好/坏/平）
-    def trend(cur, prev, good_up=True):
-        if cur is None or prev is None or prev == 0:
-            return ""
-        diff = cur - prev
-        if abs(diff) < 0.05:
-            return "→ 平"
-        if (diff > 0) == good_up:
-            return "↑ 好"
-        return "↓ 退"
-
-    deltas = {}
-    if this_week.get("n") and last_week.get("n"):
-        for key, good_up in [("total_pts", True), ("win_rate", True), ("plr", True),
-                              ("avg_hold_min", True), ("fast_reopens", False)]:
-            deltas[key] = trend(this_week.get(key), last_week.get(key), good_up)
-    verdict = "数据积累中（需两周各 ≥1 笔）"
-    if this_week.get("n", 0) >= 3 and last_week.get("n", 0) >= 3:
-        good = sum(1 for v in deltas.values() if "好" in v)
-        bad = sum(1 for v in deltas.values() if "退" in v)
-        verdict = f"{'📈 改善' if good > bad else '📉 退步' if bad > good else '➡️ 持平'}（{good}好/{bad}退/{len(deltas)-good-bad}平）"
-    return {"ok": True, "this_week": this_week, "last_week": last_week,
-            "deltas": deltas, "verdict": verdict}
+    return {"ok": True,
+            "this_week": week_metrics(int(this_monday.timestamp() * 1000), int(now.timestamp() * 1000)),
+            "last_week": week_metrics(int(last_monday.timestamp() * 1000), int(this_monday.timestamp() * 1000)),
+            "note": "一周往往只有几笔交易，样本不足以判断'变好或变坏'，这里只并列两周的事实"}
 
 
 def _position_advice(pos: dict, sig: dict) -> dict:
@@ -6163,25 +6616,28 @@ def _position_advice(pos: dict, sig: dict) -> dict:
 
     # 操作建议 + 点位
     sign = 1 if direction == "long" else -1
-    # 止损：入场价 ± 20 点（或波幅的 1.5 倍，取小值）
-    intraday = sig.get("intraday_range") or 30
-    stop_pts = min(20, intraday * 0.5)
+    # 止损距离：当天波幅的一半，下限入场价的 0.8%（取不到行情时退回 0.8%）；目标 = 2 倍止损。
+    # 旧版对所有品种一律用 15 个点（intraday_range 从来没人赋值，兜底的 30 再减半）——
+    # 在 PTA 5000 的价位上 15 点是噪声，在原油 500 的价位上是 3%，同一句话对不同品种是两回事。
+    _q = (_quote_cache.get(sym) or _quote_cache.get(_ths_pref(sym)) or (0, {}))[1] or {}
+    try:
+        day_range = float(_q.get("high") or 0) - float(_q.get("low") or 0)
+    except (TypeError, ValueError):
+        day_range = 0.0
+    stop_pts = max(day_range * 0.5, entry * 0.008) if entry else 15
     stop_price = round(entry - sign * stop_pts, 1)
     target_price = round(entry + sign * stop_pts * 2, 1)  # 2:1 盈亏比
 
-    if health == "healthy" and conf >= 65 and trap < 50:
-        action = "增仓"
-        add_price = round(entry + sign * 5, 1)  # 回踩加仓
-        action_detail = f"回调至 {add_price} 附近可加 1 手，止损 {stop_price}，目标 {target_price}"
-    elif health == "healthy":
+    if health == "healthy":
+        # 引擎信号的历史命中率区间还跨着 50%（见 _sig_record）——不作为加仓依据，只给持有方案
         action = "持有"
-        action_detail = f"止损 {stop_price}，目标 {target_price}，浮盈回撤 50% 离场"
+        action_detail = f"止损 {stop_price}，目标 {target_price}，浮盈回撤 50% 离场（信号同向，但引擎命中率尚不足以支持加仓）"
     elif health == "caution":
         action = "持有观察"
         action_detail = f"收紧止损至 {stop_price}，若跌破立即离场"
-    elif health == "danger" and pnl < -10:
+    elif health == "danger" and pnl <= -stop_pts:
         action = "平仓"
-        action_detail = f"建议立即平仓（信号{('多' if sig_dir=='long' else '空' if sig_dir=='short' else '观望')}，浮亏 {pnl:+.0f} 点）"
+        action_detail = f"已跌破 {stop_price}（信号{('多' if sig_dir=='long' else '空' if sig_dir=='short' else '观望')}，浮亏 {pnl:+.1f} 点），按止损执行"
     elif health == "danger":
         action = "减仓"
         action_detail = f"减半至 {lots/2 if lots >= 2 else '最少'} 手，止损收紧至 {stop_price}"
@@ -6206,24 +6662,21 @@ def _position_advice(pos: dict, sig: dict) -> dict:
         sv = rp.get("symbols", {}).get(pref, {})
         if sv.get("n"):
             side = "多" if direction == "long" else "空"
-            side_pts = sv.get(f"{'long' if direction=='long' else 'short'}_pts", 0)
+            side_n = sv.get(f"{'long' if direction == 'long' else 'short'}_n", 0)
+            side_y = sv.get(f"{'long' if direction == 'long' else 'short'}_yuan", 0)
             verdict_txt = {"停": "🚫 判停品种", "减": "⚠️ 手数减半", "留": ""}.get(sv.get("verdict", ""), "")
-            personal.append(f"你做{pref} {side} 历史共 {sv['n']} 笔累计 {side_pts:+.0f} 点"
+            personal.append(f"你做{pref} {side} 历史共 {side_n} 笔合计 {_fmt_yuan(side_y).replace(' 元', '')} 元"
                             + (f"，{verdict_txt}" if verdict_txt else ""))
     except Exception:
         pass
     try:
         now_h = datetime.now().hour
-        trades = _load_trades()
-        timed = [t for t in trades if t.get("ts") and t.get("status") == "closed"
-                 and t.get("result_pts") is not None]
-        hour_trades = [t for t in timed if datetime.fromtimestamp(t["ts"] / 1000).hour == now_h]
-        if hour_trades:
-            h_pts = sum(float(t["result_pts"]) for t in hour_trades)
-            h_wins = sum(1 for t in hour_trades if float(t["result_pts"]) > 0)
-            h_wr = round(h_wins / len(hour_trades) * 100)
-            personal.append(f"{now_h:02d} 时历史 {len(hour_trades)} 笔均 "
-                            f"{h_pts / len(hour_trades):+.1f} 点（胜率 {h_wr}%）")
+        # 按金额、用完整历史；样本不足 30 笔的钟点不提（几个点的均值说明不了什么）
+        h_stat = (_history_facts().get("hours") or {}).get(now_h) or {}
+        if h_stat.get("n", 0) >= 30:
+            personal.append(f"{now_h:02d} 时历史 {h_stat['n']} 笔均 {h_stat['avg']:+,.0f} 元"
+                            f"（胜率 {h_stat.get('win_rate', 0):.0f}%"
+                            + ("，统计上确实在亏" if (h_stat.get("t") or 0) <= -2 else "") + "）")
     except Exception:
         pass
     try:
@@ -6231,13 +6684,13 @@ def _position_advice(pos: dict, sig: dict) -> dict:
         today_log = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today]
         if len(today_log) >= 3:
             personal.append(f"今日已开 {len(today_log)} 笔")
-        # 最近一笔平仓到现在多久
+        # 最近一笔平仓到现在多久（只陈述；快开仓本身并不比别的单子更差，所以不加警示符号）
         recent_closes = sorted([l for l in today_log if l.get("closed_ts")],
                                key=lambda l: l["closed_ts"])
         if recent_closes:
             gap_min = (int(time.time() * 1000) - recent_closes[-1]["closed_ts"]) / 60000
             if gap_min < 10:
-                personal.append(f"⚠️ 上笔平仓仅 {gap_min:.0f} 分钟前")
+                personal.append(f"上笔平仓在 {gap_min:.0f} 分钟前")
     except Exception:
         pass
 
@@ -7391,11 +7844,12 @@ async def _diagnose_trade(t: dict, snap: Optional[dict], price: Optional[float])
     lots = float(t.get("lots") or 1)
     entry = float(t.get("entry") or 0)
 
-    # D01 无止损
-    if stop <= 0:
+    # D01 无止损——只对自己记的单（带计划字段）判定。成交回报 / 期货通镜像里没有"止损点"这一栏，
+    # 那是数据里没有，不是没设止损；旧版对这类单也报"开仓无止损"致命级，全是误报
+    if stop <= 0 and t.get("source") not in ("import", "ths-fill", "ths-sync"):
         out.append(_issue("D01", "fatal", "开仓无止损",
                           f"{sym} {'多' if side == 'long' else '空'}单 @ {entry} 未设止损点数",
-                          "无止损=把亏损的控制权交给了对手盘。立即补设止损（逻辑位，不是金额倒推位）。", sym, t.get("id", "")))
+                          "没有止损=把亏损的控制权交给了对手盘。立即补设止损（逻辑位，不是金额倒推位）。", sym, t.get("id", "")))
     # D02 扛单越损（实时，两级：越损=止损犹豫；超2倍=深度扛单）
     if price and stop > 0:
         flt = sign * (price - entry)
@@ -7480,7 +7934,7 @@ async def _diagnose_trade(t: dict, snap: Optional[dict], price: Optional[float])
 
 
 def _diagnose_global(trades: list) -> list[dict]:
-    """跨交易的群体问题：超频 / 报复交易 / 连亏未停 / 相关品种堆仓 / 日亏损停手线 / 持亏砍盈"""
+    """跨交易的群体问题：超频 / 亏损平仓后又开仓 / 连亏 / 同向叠加与相关品种堆仓 / 日亏损停手线 / 赚小赔大"""
     out = []
     cfg = load_config()["discipline"]
     now = datetime.now()
@@ -7493,31 +7947,38 @@ def _diagnose_global(trades: list) -> list[dict]:
     if len(today_trades) > daily_max:
         out.append(_issue("D05", "fatal", "日内开仓超限",
                           f"今日已开 {len(today_trades)} 笔（上限 {daily_max}）",
-                          "频繁交易=手续费+情绪双杀。今日停止开新仓。"))
+                          "超过的是你自己设的上限——按规则，今日停止开新仓。"))
 
-    # 报复性交易：亏损了结后 30 分钟内立刻开新仓（只看实时真实单——
-    # 导入的历史交割单是密集日内交易，拿来当"报复交易"证据是永久误报）
+    # 亏损了结后又开新仓（只看实时真实单——导入的历史交割单是密集日内交易，拿来当证据是永久误报）。
+    # 只是照用户的冷静期规则提醒：金额数据显示亏后再开的单子并不比赚后再开更差，所以是 info、不下因果结论
     live_trades = [t for t in trades if t.get("source") not in ("auto", "import")]
     closed_sorted = sorted(
         [t for t in live_trades if t.get("status") == "closed" and t.get("closed_ts")],
         key=lambda t: t["closed_ts"])
+    _cool_min = float(cfg.get("cooling_min", 30) or 0)
     for c in reversed(closed_sorted[-8:]):
         if (c.get("result_pts") or 0) >= 0:
             continue
         for t in live_trades:
             if t.get("ts") and t["ts"] > c["closed_ts"] and t["ts"] - c["closed_ts"] < 30 * 60 * 1000:
-                out.append(_issue("D06", "warn", "疑似报复性交易",
-                                  f"{c['symbol']} 亏损了结后 {((t['ts'] - c['closed_ts']) / 60000):.0f} 分钟即开新仓 {t['symbol']}",
-                                  "亏损后的第一冲动往往不是机会而是情绪。冷静期（默认 30 分钟）内不开仓。", "", t.get("id", "")))
+                out.append(_issue("D06", "info", "亏损平仓后又开了新仓",
+                                  f"{c['symbol']} 亏损了结后 {((t['ts'] - c['closed_ts']) / 60000):.0f} 分钟开了 {t['symbol']}"
+                                  f"（冷静期设的是 {_cool_min:.0f} 分钟）",
+                                  "按你的冷静期规则，这段时间不开新仓。（历史上亏后再开的单子并不比赚后再开更差，这条只是执行规则）",
+                                  "", t.get("id", "")))
                 break
         break
 
-    # 连续亏损
+    # 连续 3 笔亏损：历史上连亏之后的那一笔非常差——但它们绝大多数是亏的时候手里还叠着的同向仓位，不是"再开一笔"
     recent = [t for t in closed_sorted if t.get("result_pts") is not None][-3:]
-    if len(recent) == 3 and all((t.get("result_pts") or 0) < 0 for t in recent):
+    if len(recent) == 3 and all((_t_yuan(t) or 0) < 0 for t in recent):
+        sk = (_history_facts().get("streak") or {})
+        sa = sk.get("after") or {}
+        _hist = (f"历史上连亏 3 笔之后平掉的那一笔：{sa['n']} 笔均 {sa['yuan'] / sa['n']:+,.0f} 元、"
+                 f"胜率 {sa['wins'] / sa['n'] * 100:.0f}%。" if sa.get("n") else "")
         out.append(_issue("D11", "warn", "连续 3 笔亏损",
-                          "、".join(f"{t['symbol']} {t['result_pts']:+.0f}点" for t in recent),
-                          "连亏说明节奏或方向感出了问题（往往正值逆势期）。停手半日，用「品种博弈」页重看资金方向。"))
+                          "、".join(f"{t['symbol']} {_fmt_yuan(_t_yuan(t)).replace(' 元', '')} 元" for t in recent),
+                          _hist + "先看手里还拿着什么：别在同一个方向上继续加仓，已拿久的亏单按计划处理。"))
 
     # 相关品种组同向堆仓（隐形杠杆，只看实盘持仓——模拟与导入仓位不是当下的杠杆）
     group_hits: dict[str, list] = {}
@@ -7535,37 +7996,46 @@ def _diagnose_global(trades: list) -> list[dict]:
                               f"{g}：{'、'.join(sorted(set(syms)))} 同方向持仓",
                               "相关品种同向持仓=隐形杠杆（一个板块逻辑反转全线被套）。合并计算仓位上限。"))
 
-    # 日内已实现亏损 vs 停手线
-    acct = float(cfg.get("account_size") or 0)
+    # 日内亏损 vs 停手线：优先用真实权益变化（当日第一个采样 → 现在），没有采样才按今天已平的单子逐笔折元
+    acct = (float(cfg.get("account_size") or 0) or float((THS_SYNC.get("account") or {}).get("equity") or 0))
     if acct > 0:
-        realized = 0.0
-        for t in today_trades:
-            if t.get("status") == "closed" and t.get("result_pts") is not None:
-                m = CONTRACT_MULTIPLIER.get(_variety_prefix(t["symbol"]))
-                if m:
-                    realized += float(t["result_pts"]) * m * float(t.get("lots") or 1)
-        stop_line = -acct * float(cfg.get("daily_stop", 3.0)) / 100
+        eq_start = _equity_day_start(_trading_day())
+        if eq_start:
+            realized = acct - eq_start
+        else:
+            realized = 0.0
+            for t in today_trades:
+                if t.get("status") == "closed" and t.get("result_pts") is not None:
+                    m = CONTRACT_MULTIPLIER.get(_variety_prefix(t["symbol"]))
+                    if m:
+                        realized += float(t["result_pts"]) * m * float(t.get("lots") or 1)
+        stop_line = -(eq_start or acct) * float(cfg.get("daily_stop", 3.0)) / 100
         if realized < stop_line:
             out.append(_issue("D12", "fatal", "日亏损已达停手线",
-                              f"今日已实现约 ¥{realized:,.0f}，越过停手线 ¥{stop_line:,.0f}",
-                              "停手线是体系的最后防线。关掉软件，今天结束了。"))
+                              f"今日亏损约 ¥{-realized:,.0f}，越过停手线 ¥{-stop_line:,.0f}",
+                              "停手线是你定的最后防线。今天不再开新仓。"))
         elif realized < stop_line * 0.6 and realized < 0:
             out.append(_issue("D12", "info", "日亏损接近停手线",
-                              f"今日已实现约 ¥{realized:,.0f}（停手线 ¥{stop_line:,.0f}）",
+                              f"今日亏损约 ¥{-realized:,.0f}（停手线 ¥{-stop_line:,.0f}）",
                               "只剩最后的安全垫，只减不加。"))
 
-    # 持亏砍盈倾向（统计性，需要已了结样本）
-    closed_pts = [float(t["result_pts"]) for t in closed_sorted if t.get("result_pts") is not None]
-    if len(closed_pts) >= 6:
-        wins = [p for p in closed_pts if p > 0]
-        losses = [p for p in closed_pts if p < 0]
-        if wins and losses:
-            avg_w = sum(wins) / len(wins)
-            avg_l = abs(sum(losses) / len(losses))
-            if avg_w < avg_l * 0.7:
-                out.append(_issue("D13", "warn", "持亏砍盈倾向（赚小赔大）",
-                                  f"近 {len(closed_pts)} 笔：平均盈利 {avg_w:+.0f} 点 vs 平均亏损 -{avg_l:.0f} 点",
-                                  "盈亏比倒挂是散户统计特征：盈利单拿不住（怕回吐）、亏损单扛得住（怕认错）。让利润单按计划走到目标。"))
+    # 同品种同方向叠加（账本里的实盘持仓；期货通直读的那份由盯屏盾负责提醒）
+    sd_live: dict[tuple, float] = {}
+    for t in trades:
+        if _is_real_live(t) and t.get("status") == "open":
+            k = (_ths_pref(t["symbol"]), t.get("direction"))
+            sd_live[k] = sd_live.get(k, 0.0) + float(t.get("lots") or 1)
+    for (sym_k, dir_k), lots_k in sd_live.items():
+        if lots_k > STACK_LIMIT:
+            out.append(_issue("D10", "warn", "同品种同向叠加",
+                              f"{sym_k} {'多' if dir_k == 'long' else '空'}单合计 {lots_k:g} 手（上限 {STACK_LIMIT}）",
+                              "你亏损里最大的一块就是叠加的同向仓位：手里已有 3 笔以上时再开的单子，历史上 145 笔合计 −15,460 元。不再加，已拿久的亏单按计划处理。"))
+
+    # 赚小赔大：用完整历史、按金额（旧版拿主记录的跨品种点数比大小，几笔就能"诊断"出倒挂）
+    for f in _flaw_profile():
+        if f["name"] == "亏大赚小":
+            out.append(_issue("D13", "info", "赚小赔大", f["evidence"], f["antidote"]))
+            break
     return out
 
 
@@ -7722,7 +8192,7 @@ _GATE_BEAR_REGIMES = {"低位阴跌", "低位恐慌", "趋势下行", "高位回
 
 # 闸门命中 → 支配情绪推断（情绪是行为的根，拦截类型就是情绪证据）
 _GATE_MOOD = (
-    ("G7", "报复冲动"), ("G4", "FOMO 追涨"), ("G1b", "恐慌追空"),
+    ("G7", "冷静期内"), ("G4", "FOMO 追涨"), ("G1b", "恐慌追空"),
     ("G6", "摊平执念"), ("G2", "抄底贪婪"), ("G1", "接飞刀冲动"),
     ("G9", "手痒超频"), ("G3", "逆势执念"), ("G8", "失控硬扛"),
     ("G11", "翻本赌徒"), ("G12", "判停品种手痒"), ("G13", "送钱时段惯性"),
@@ -7751,97 +8221,115 @@ def _is_real_live(t: dict) -> bool:
     return t.get("status") == "open" and t.get("source") not in ("auto", "import")
 
 
+_RP_STOP_N, _RP_REDUCE_N, _RP_DIR_N, _RP_HOUR_N = 20, 10, 10, 30   # 各判定要求的最低笔数
+
+
+def _yuan_stats(items: list) -> dict:
+    """一组金额的统计：合计 / 均值 / 标准误 / t（均值÷标准误）/ 胜率 / 盈亏比（均赚÷均亏）。
+    t ≤ −2 才算"统计上确实在亏"——几十笔的均值差经常只是一个大亏单造成的。"""
+    n = len(items)
+    w = [y for y in items if y > 0]
+    l = [y for y in items if y < 0]
+    mean = sum(items) / n if n else 0.0
+    var = sum((y - mean) ** 2 for y in items) / n if n else 0.0
+    se = (var / n) ** 0.5 if n > 1 else None
+    aw = sum(w) / len(w) if w else 0.0
+    al = sum(l) / len(l) if l else 0.0
+    return {"n": n, "total": sum(items), "mean": mean, "se": se,
+            "t": (mean / se) if se else None, "wins": len(w),
+            "win_rate": len(w) / n * 100 if n else 0.0,
+            "plr": (aw / abs(al)) if al else None}
+
+
+def _rp_losing(st: dict, k: float) -> bool:
+    """平均每笔是否比 k 倍标准误更亏"""
+    return st["t"] is not None and st["t"] <= -k and st["total"] < 0
+
+
 def _risk_profile(trades: Optional[list] = None, max_age: float = 600.0) -> dict:
-    """真实历史战绩 → 风控画像：品种判停/减仓、方向禁令、失血时段、报复后实绩。
-    阈值全部透明（防小样本噪音）：停=≥20笔且累亏≤-400点且盈亏比<0.6；
-    减=≥10笔且累亏≤-100点；方向禁=单方向≥10笔且累亏≤-300点；
-    失血时段=该钟点≥15笔且均亏≤-1点。传入 trades 时只算不缓存。"""
+    """真实历史战绩 → 风控画像：品种判停/减仓、方向禁令、失血时段。一律按金额判定。
+    为什么是金额：各品种的点值不同（甲醇 10 元/点、PTA 5 元、纯碱/玻璃 20 元），按点数排名会排错——
+    纯碱累亏 374 点是 −7,480 元，比 PTA 累亏 250 点（−1,250 元）严重六倍，旧的点数口径却只给它"减仓"。
+    阈值（透明）：
+      停     = ≥20 笔 且 平均每笔亏损超出 2 倍标准误 且 盈亏比 < 0.6；
+      减     = ≥10 笔 且 平均每笔亏损超出 1 倍标准误；
+      方向禁 = 单方向 ≥10 笔 且 平均每笔亏损超出 2 倍标准误 且 盈亏比 < 0.6；
+      失血时段 = 该钟点 ≥30 笔 且 平均每笔亏损超出 2 倍标准误。
+    点数字段（total / long_pts / …）仅为兼容保留，判定不再用它们。传入 trades 时只算不缓存。"""
     if trades is None and _RISK_PROFILE_CACHE["data"] and time.time() - _RISK_PROFILE_CACHE["ts"] < max_age:
         return _RISK_PROFILE_CACHE["data"]
+    from_history = trades is None
     trades = trades if trades is not None else _load_full_trades()
     closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None
-              and t.get("source") != "auto"]
+              and t.get("source") != "auto" and _t_yuan(t) is not None]
     closed.sort(key=lambda t: t.get("closed_ts") or t.get("ts") or 0)
 
     agg: dict[str, dict] = {}
     for t in closed:
         s = (t.get("symbol") or "").upper()
-        d = agg.setdefault(s, {"n": 0, "total": 0.0, "wins": 0, "win_pts": 0.0,
-                               "loss_n": 0, "loss_pts": 0.0,
-                               "long_n": 0, "long_pts": 0.0, "short_n": 0, "short_pts": 0.0})
+        d = agg.setdefault(s, {"y": [], "pts": [], "long": [], "short": [], "long_pts": 0.0, "short_pts": 0.0})
+        y = _t_yuan(t)
         p = float(t["result_pts"])
-        d["n"] += 1
-        d["total"] += p
-        if p > 0:
-            d["wins"] += 1
-            d["win_pts"] += p
-        else:
-            d["loss_n"] += 1
-            d["loss_pts"] += p
+        d["y"].append(y)
+        d["pts"].append(p)
         if t.get("direction") == "short":
-            d["short_n"] += 1
+            d["short"].append(y)
             d["short_pts"] += p
         else:
-            d["long_n"] += 1
+            d["long"].append(y)
             d["long_pts"] += p
+
+    def _out(st: dict) -> dict:
+        return {"n": st["n"], "total_yuan": round(st["total"], 1), "avg_yuan": round(st["mean"], 1),
+                "se": round(st["se"], 1) if st["se"] is not None else None,
+                "t": round(st["t"], 2) if st["t"] is not None else None,
+                "win_rate": round(st["win_rate"], 1), "plr": round(st["plr"], 2) if st["plr"] is not None else None}
 
     symbols: dict[str, dict] = {}
     for s, d in agg.items():
-        avg_w = d["win_pts"] / (d["wins"] or 1)
-        avg_l = d["loss_pts"] / (d["loss_n"] or 1)
-        plr = round(avg_w / abs(avg_l), 2) if avg_l else None
+        st, lg, sh = _yuan_stats(d["y"]), _yuan_stats(d["long"]), _yuan_stats(d["short"])
         verdict = "留"
-        if d["n"] >= 20 and d["total"] <= -400 and (plr is None or plr < 0.6):
+        if st["n"] >= _RP_STOP_N and _rp_losing(st, 2) and st["plr"] is not None and st["plr"] < 0.6:
             verdict = "停"
-        elif d["n"] >= 10 and d["total"] <= -100:
+        elif st["n"] >= _RP_REDUCE_N and _rp_losing(st, 1):
             verdict = "减"
         dir_ban = ""
-        if d["long_n"] >= 10 and d["long_pts"] <= -300:
+        if lg["n"] >= _RP_DIR_N and _rp_losing(lg, 2) and lg["plr"] is not None and lg["plr"] < 0.6:
             dir_ban = "long"
-        elif d["short_n"] >= 10 and d["short_pts"] <= -300:
+        elif sh["n"] >= _RP_DIR_N and _rp_losing(sh, 2) and sh["plr"] is not None and sh["plr"] < 0.6:
             dir_ban = "short"
-        symbols[s] = {"n": d["n"], "total": round(d["total"], 1),
-                      "win_rate": round(d["wins"] / d["n"] * 100, 1) if d["n"] else 0.0,
-                      "plr": plr, "verdict": verdict, "dir_ban": dir_ban,
-                      "long_n": d["long_n"], "long_pts": round(d["long_pts"], 1),
-                      "short_n": d["short_n"], "short_pts": round(d["short_pts"], 1)}
+        symbols[s] = {**_out(st), "verdict": verdict, "dir_ban": dir_ban,
+                      "total": round(sum(d["pts"]), 1),
+                      "long_n": lg["n"], "long_pts": round(d["long_pts"], 1), "long_yuan": round(lg["total"], 1),
+                      "short_n": sh["n"], "short_pts": round(d["short_pts"], 1), "short_yuan": round(sh["total"], 1)}
 
-    # 失血时段：按开仓钟点聚合
+    # 失血时段：按开仓钟点聚合（金额；点数只作兼容字段）
     hours: dict[int, list] = {}
     for t in closed:
         ms = t.get("ts") or 0
-        if not ms:
-            continue
-        hours.setdefault(datetime.fromtimestamp(ms / 1000).hour, []).append(float(t["result_pts"]))
+        if ms:
+            hours.setdefault(datetime.fromtimestamp(ms / 1000).hour, []).append((_t_yuan(t), float(t["result_pts"])))
     hour_stats, bad_hours = [], []
     for h in sorted(hours):
-        pts = hours[h]
-        avg = sum(pts) / len(pts)
-        hour_stats.append({"hour": h, "n": len(pts), "total": round(sum(pts), 1), "avg": round(avg, 1)})
-        if len(pts) >= 15 and avg <= -1.0:
-            bad_hours.append({"hour": h, "n": len(pts), "avg": round(avg, 1), "total": round(sum(pts), 1)})
+        pairs = hours[h]
+        st = _yuan_stats([y for y, _ in pairs])
+        row = {"hour": h, **_out(st),
+               "avg": round(sum(p for _, p in pairs) / len(pairs), 1),
+               "total": round(sum(p for _, p in pairs), 1)}
+        hour_stats.append(row)
+        if st["n"] >= _RP_HOUR_N and _rp_losing(st, 2):
+            bad_hours.append(row)
 
-    # 报复交易实绩：亏损了结后 30 分钟内开的仓，最后赚了还是亏了
-    closes = [(t.get("closed_ts") or 0, float(t["result_pts"])) for t in closed if t.get("closed_ts")]
-    revenge_n, revenge_pts = 0, 0.0
-    for t in closed:
-        ts0 = t.get("ts") or 0
-        for cts, cps in reversed(closes):
-            if cts >= ts0:
-                continue
-            if ts0 - cts < 30 * 60 * 1000 and cps < 0:
-                revenge_n += 1
-                revenge_pts += float(t["result_pts"])
-            break
-
+    # 「亏后 30 分钟内再开」的实绩（金额）。它并不比「赚后再开」更差，所以不作为任何判定的依据
+    al = _history_facts()["reopen"]["after_loss"] if from_history else {"n": 0, "yuan": 0.0}
     profile = {"ok": True, "based_on": len(closed), "symbols": symbols,
                "bad_hours": bad_hours, "hour_stats": hour_stats,
-               "revenge": {"n": revenge_n, "total": round(revenge_pts, 1)},
-               "rules": {"stop": "≥20笔 且 累亏≤-400点 且 盈亏比<0.6 → 品种判停",
-                         "reduce": "≥10笔 且 累亏≤-100点 → 建议手数减半",
-                         "dir_ban": "单方向≥10笔 且 累亏≤-300点 → 该方向拦截",
-                         "bad_hour": "钟点≥15笔 且 均亏≤-1点 → 时段拦截"}}
-    if trades is None:
+               "revenge": {"n": al["n"], "total": round(al["yuan"], 1)},
+               "rules": {"stop": f"≥{_RP_STOP_N} 笔 且 平均每笔亏损超出 2 倍标准误 且 盈亏比 <0.6 → 品种判停",
+                         "reduce": f"≥{_RP_REDUCE_N} 笔 且 平均每笔亏损超出 1 倍标准误 → 建议手数减半",
+                         "dir_ban": f"单方向 ≥{_RP_DIR_N} 笔 且 平均每笔亏损超出 2 倍标准误 且 盈亏比 <0.6 → 该方向拦截",
+                         "bad_hour": f"钟点 ≥{_RP_HOUR_N} 笔 且 平均每笔亏损超出 2 倍标准误 → 时段拦截"}}
+    if from_history:
         _RISK_PROFILE_CACHE["data"] = profile
         _RISK_PROFILE_CACHE["ts"] = time.time()
     return profile
@@ -7897,21 +8385,15 @@ def _entry_gate(trade: dict, snap: Optional[dict], price: Optional[float], all_t
             remain = (cooling_min * 60 * 1000 - (now_ms - last_loss_ts)) / 60000
             block("G7", "⏳ 冷静期内（亏损后）",
                   f"{cooling_min - remain:.0f} 分钟前刚有亏损平仓，{cooling_min:.0f} 分钟冷静期还剩 {remain:.0f} 分钟",
-                  "亏损后的第一冲动是情绪不是机会。冷静期是给大脑的冷却时间——等它走完再评估")
+                  "这是你设的冷静期规则，等它走完再评估（历史上亏后再开的单子并不比赚后再开更差，所以只按规则提醒）")
 
-    acct = float(cfg.get("account_size") or 0)
+    realized, acct, _basis = _today_pnl_yuan(all_trades, today)
     if acct > 0:
-        realized = 0.0
-        for t in all_trades:
-            if t.get("date") == today and t.get("status") == "closed" and t.get("result_pts") is not None:
-                m = CONTRACT_MULTIPLIER.get(_variety_prefix(t["symbol"]))
-                if m:
-                    realized += float(t["result_pts"]) * m * float(t.get("lots") or 1)
         stop_line = -acct * float(cfg.get("daily_stop", 3.0)) / 100
-        if realized < stop_line:
+        if stop_line < 0 and realized < stop_line:
             block("G8", "🛑 日亏已达停手线",
-                  f"今日已实现约 ¥{realized:,.0f}，已越过停手线 ¥{stop_line:,.0f}",
-                  "停手线是体系的最后防线。今天结束了——关掉软件，亏损不会因为再看一眼而变少")
+                  f"今日亏损约 ¥{-realized:,.0f}（{_basis}），已越过停手线 ¥{-stop_line:,.0f}",
+                  "停手线是你定的最后防线。今天不再开新仓")
 
     daily_max = int(cfg.get("daily_max_trades", 3) or 0)
     if daily_max > 0:
@@ -7920,7 +8402,7 @@ def _entry_gate(trade: dict, snap: Optional[dict], price: Optional[float], all_t
         if today_n >= daily_max:
             block("G9", "🌀 日内开仓已达上限",
                   f"今日已开 {today_n} 笔（上限 {daily_max}），这是第 {today_n + 1} 笔",
-                  "频繁交易=手续费+情绪双杀。真有机会，明天它还在；没机会，今天开 10 笔也不会有")
+                  "超过的是你自己设的上限。按规则，今天到此为止")
 
     # G10 组合总风险：全部持仓满打亏损 + 本笔超上限 → 单笔合规但组合重仓的隐形杠杆
     max_total = float(cfg.get("max_total_risk", 3.0) or 0)
@@ -8007,29 +8489,43 @@ def _entry_gate(trade: dict, snap: Optional[dict], price: Optional[float], all_t
                   "摊平是让亏损集中爆发的最快路径：亏单只减不加；加仓等它转盈后按新信号执行")
 
     # ---- 实录风控：自己的历史战绩划出的红线（G12 品种/方向、G13 时段）。
-    # 模拟单（source=auto）豁免——判停品种的模拟试炼场是官方指定的解禁通道 ----
+    # 模拟单（source=auto）豁免——沙盒记录本来就允许在判停品种上跑 ----
     if trade.get("source") != "auto":
-        rp = _risk_profile(all_trades)
+        rp = _risk_profile(_load_full_trades())   # 判定要建立在完整历史上（主记录重记账后只剩新单）
         sv = rp["symbols"].get(sym)
         if sv:
             if sv["verdict"] == "停":
                 tr = next((x for x in _sim_trial_progress() if x["symbol"] == sym), None)
-                tr_txt = (f"｜模拟试炼 {tr['n']}/20 笔、累计 {tr['total_pts']:+.0f} 点"
-                          f"（解禁线：≥20 笔·正期望·盈亏比≥0.8）") if tr else ""
+                tr_txt = (f"｜规则信号在该品种的沙盒记录 {tr['n']}/30 笔、平均每笔收益率 "
+                          f"{(tr.get('ret_pct') or 0):+.2f}%") if tr else ""
                 block("G12", "🚫 品种判停（实录风控）",
-                      f"{sym} 历史实亏 {sv['total']:+.0f} 点 / {sv['n']} 笔、胜率 {sv['win_rate']:.0f}%、盈亏比 {sv['plr']}{tr_txt}",
-                      "数据不支持继续实盘这个品种：判停期间用模拟盘重建优势，连续 20 笔模拟正期望再谈解禁")
+                      f"{sym} 历史实盘 {sv['n']} 笔合计 {_fmt_yuan(sv['total_yuan'])}、均 {sv['avg_yuan']:+,.0f} 元/笔"
+                      f"（±{2 * (sv.get('se') or 0):,.0f}）、胜率 {sv['win_rate']:.0f}%、盈亏比 {sv['plr']}{tr_txt}",
+                      "数据不支持继续实盘这个品种。沙盒记录只是规则信号的表现，不等于你在这个品种上有优势")
             elif sv["dir_ban"] == ("long" if is_long else "short"):
-                dn, dp = (sv["long_n"], sv["long_pts"]) if is_long else (sv["short_n"], sv["short_pts"])
-                other = sv["short_pts"] if is_long else sv["long_pts"]
+                dn = sv["long_n"] if is_long else sv["short_n"]
+                dy = sv["long_yuan"] if is_long else sv["short_yuan"]
+                other = sv["short_yuan"] if is_long else sv["long_yuan"]
                 block("G12", "🚫 方向禁令（实录风控）",
-                      f"{sym} {'做多' if is_long else '做空'} {dn} 笔累计 {dp:+.0f} 点，反方向累计 {other:+.0f} 点",
-                      "你在这个品种的单方向上持续失血：禁该方向，要做只做统计上站得住的另一侧")
+                      f"{sym} {'做多' if is_long else '做空'} {dn} 笔累计 {_fmt_yuan(dy)}，反方向累计 {_fmt_yuan(other)}",
+                      "你在这个品种的这个方向上持续失血：禁该方向")
         for bh in rp["bad_hours"]:
             if bh["hour"] == datetime.now().hour:
                 block("G13", "⏰ 失血时段（实录风控）",
-                      f"历史 {bh['hour']:02d}:00 时段开仓 {bh['n']} 笔、平均 {bh['avg']:+.1f} 点、累计 {bh['total']:+.0f} 点",
-                      "这个钟点是你的统计送钱时段：错过不是损失，等下一个时段再评估")
+                      f"历史 {bh['hour']:02d}:00 时段开仓 {bh['n']} 笔、均 {_fmt_yuan(bh['avg_yuan'])}/笔、累计 {_fmt_yuan(bh['total_yuan'])}",
+                      "这个钟点是你历史上亏得最多的时段：错过不是损失，等下一个时段再评估")
+        # 同向叠加：同品种同方向已持有的合计手数，加上这一笔，超过 STACK_LIMIT
+        held_lots = sum(float(h.get("lots") or 1) for h in all_trades
+                        if h.get("status") == "open" and h["direction"] == trade["direction"]
+                        and _ths_pref(h["symbol"]) == _ths_pref(sym))
+        new_lots = float(trade.get("lots") or 1)
+        if held_lots + new_lots > STACK_LIMIT:
+            s3 = (_history_facts().get("stack") or {}).get("3") or {}
+            block("G14", "🧱 同向叠加（实录风控）",
+                  f"{sym} 这个方向已持有 {held_lots:g} 手，加上这一笔共 {held_lots + new_lots:g} 手（上限 {STACK_LIMIT}）"
+                  + (f"；历史上手里已有 {STACK_LIMIT} 笔以上同向仓时再开的单子 {s3['n']} 笔合计 {s3['yuan']:+,.0f} 元"
+                     if s3.get("n") else ""),
+                  "你亏损里最大的一块就是叠加的同向仓位：先把手里的处理掉，不在同一个方向上继续加")
     return out
 
 
@@ -8141,7 +8637,7 @@ async def add_trade(body: TradeIn):
     if today_n > daily_max:
         warnings_list.append(_issue("D05", "fatal", "日内开仓超限",
                                     f"今日已开 {today_n} 笔（上限 {daily_max}）",
-                                    "频繁交易=手续费+情绪双杀。这是今日最后一笔。", symbol, trade["id"]))
+                                    "超过的是你自己设的上限。按规则，这是今日最后一笔。", symbol, trade["id"]))
     asyncio.create_task(_diagnosis_scan(push=True))
     return {"ok": True, "item": trade, "warnings": warnings_list,
             "forced": bool(trade.get("violation")), "blockers": blockers,
@@ -8407,15 +8903,10 @@ async def shield_status():
 
     stop_used_pct = None
     realized_txt = None
-    if acct > 0:
-        realized = 0.0
-        for t in trades:
-            if t.get("date") == today and t.get("status") == "closed" and t.get("result_pts") is not None:
-                m = CONTRACT_MULTIPLIER.get(_variety_prefix(t["symbol"]))
-                if m:
-                    realized += float(t["result_pts"]) * m * float(t.get("lots") or 1)
-        line = acct * float(cfg.get("daily_stop", 3.0)) / 100
-        realized_txt = f"¥{realized:,.0f} / -¥{line:,.0f}"
+    realized, acct_now, _basis = _today_pnl_yuan(trades, today)
+    if acct_now > 0:
+        line = acct_now * float(cfg.get("daily_stop", 3.0)) / 100
+        realized_txt = f"¥{realized:+,.0f} / -¥{line:,.0f}"
         if line > 0:
             stop_used_pct = round(min(100.0, max(0.0, -realized / line * 100)), 0)
     # 连续纪律天数：从今日回溯，无强行违规开仓的日子都算干净（被闸门拦下不断链）
@@ -8571,10 +9062,16 @@ async def get_trades(source: str = ""):
     # live 快照挂在副本上（缓存 dict 是全服务共享的，直接写会把过时价格随下次保存落盘）
     out_items = []
     for t in items:
+        # 统一口径字段只加在响应副本上：yuan（官方金额，前端跨品种合计用它）、fee（兼容交割单的 fees）
+        t = dict(t)
+        y = _t_yuan(t)
+        if t.get("result_pts") is not None and y is not None:
+            t["yuan"] = round(y, 1)
+        if t.get("fee") is None and t.get("fees") is not None:
+            t["fee"] = t["fees"]
         if t.get("status") != "open":
             out_items.append(t)
             continue
-        t = dict(t)  # 浅拷贝：live 只存在于本次响应
         sym = t["symbol"]
         ts_, q = _quote_cache.get(sym, (0, {}))
         price = (q or {}).get("last")
@@ -8627,8 +9124,9 @@ async def trades_export():
 
 @app.post("/api/ai/shield-weekly")
 async def shield_weekly():
-    """盾周报：近 7 天防线战报（拦截/违规/情绪/连胜/盈亏/最佳最差执行）→ AI 教练周总结"""
-    trades = _load_trades()
+    """盾周报：近 7 天防线战报（拦截/违规/情绪/连胜/盈亏/最佳最差执行）→ AI 教练周总结。
+    盈亏一律按金额（跨品种的点不能相加）。"""
+    trades = [t for t in _load_full_trades() if t.get("source") != "auto"]
     since = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
     def _d_of(ts) -> str:
@@ -8646,22 +9144,21 @@ async def shield_weekly():
 
     from collections import Counter
     gate_moods = Counter(g.get("mood") for g in gate if g.get("mood"))
-    pts = [float(t["result_pts"]) for t in wk_closed]
-    wins = [p for p in pts if p > 0]
-    best = max(wk_closed, key=lambda t: float(t["result_pts"]))
-    worst = min(wk_closed, key=lambda t: float(t["result_pts"]))
+    yuans = [y for y in (_t_yuan(t) for t in wk_closed) if y is not None]
+    wins = [y for y in yuans if y > 0]
+    best = max(wk_closed, key=lambda t: _t_yuan(t) or 0)
+    worst = min(wk_closed, key=lambda t: _t_yuan(t) or 0)
     s = await shield_status()
     flaws = _flaw_profile()
 
     def _one(t: dict) -> str:
         return (f"{t.get('date')} {t['symbol']} {'多' if t['direction'] == 'long' else '空'} "
-                f"{t.get('lots', 1)}手 {t['entry']}→{t.get('exit')} {float(t['result_pts']):+.0f}点"
-                f"（{'、'.join(t.get('violation') or [])}）" if t.get("violation") else
-                f"{t.get('date')} {t['symbol']} {'多' if t['direction'] == 'long' else '空'} "
-                f"{t.get('lots', 1)}手 {t['entry']}→{t.get('exit')} {float(t['result_pts']):+.0f}点")
+                f"{t.get('lots', 1)}手 {t.get('entry')}→{t.get('exit')} "
+                f"{float(t['result_pts']):+.0f}点 / {_fmt_yuan(_t_yuan(t))}"
+                + (f"（{'、'.join(t.get('violation') or [])}）" if t.get("violation") else ""))
 
     lines = [
-        f"- 已平仓 {len(wk_closed)} 笔：胜率 {len(wins) / len(wk_closed) * 100:.0f}%，累计 {sum(pts):+.0f} 点",
+        f"- 已平仓 {len(wk_closed)} 笔：胜率 {len(wins) / len(wk_closed) * 100:.0f}%，合计 {_fmt_yuan(sum(yuans))}（手续费另计）",
         f"- 闸门拦截 {len(gate)} 次（{('、'.join(f'{k} {v} 次' for k, v in gate_moods.most_common(3))) or '无'}）",
         f"- 强行违规 {len(viol)} 笔；当前纪律连胜 {s.get('streak', 0)} 天",
         f"- 最佳：{_one(best)}；最差：{_one(worst)}",
@@ -8686,14 +9183,20 @@ async def shield_weekly():
 
 
 @app.get("/api/trades/stats")
-async def trades_stats(source: str = ""):
-    """复盘统计：总览 + 分品种 + 行为画像（散户病计数）。source 过滤同 /api/trades"""
-    trades = _load_trades()
-    if source == "real":
-        trades = [t for t in trades if t.get("source") != "auto"]
-    elif source == "auto":
+async def trades_stats(source: str = "", since: str = ""):
+    """复盘统计：总览 + 分品种 + 执行记录 + 日内盈亏钟 + 累计盈亏曲线。source 过滤同 /api/trades；
+    since=YYYY-MM-DD 只看这天起的（和模拟引擎同周期对照用）。
+    真实交易用完整历史（档案 + 主记录）——只拿主记录的话样本只有最近几笔，胜率/时段全是噪声；
+    跨品种一律按金额合计，点数只在"分品种"里给（同一品种的点才可比）。"""
+    if source == "auto":
         # 与 /api/trades?source=auto 同口径：手动模拟 + 引擎单合并
-        trades = [t for t in trades if t.get("source") == "auto"] + _load_auto_trades()
+        trades = [t for t in _load_trades() if t.get("source") == "auto"] + _load_auto_trades()
+    else:
+        trades = _load_full_trades()
+        if source == "real":
+            trades = [t for t in trades if t.get("source") != "auto"]
+    if since:
+        trades = [t for t in trades if (t.get("date") or "") >= since]
     closed = [t for t in trades if t["status"] == "closed" and t.get("result_pts") is not None]
 
     def _summary(items):
@@ -8703,9 +9206,12 @@ async def trades_stats(source: str = ""):
         wins = [p for p in pts if p > 0]
         losses = [p for p in pts if p < 0]
         plan_rr = [t["target_points"] / t["stop_points"] for t in items if t.get("stop_points") and t.get("target_points")]
-        # 金额口径（ths-fill 有 result_yuan/fee；老记录无则跳过）
-        yuans = [float(t["result_yuan"]) for t in items if t.get("result_yuan") is not None]
-        fees = [float(t["fee"]) for t in items if t.get("fee") is not None]
+        # 金额口径：官方金额优先（成交回报 / 交割单），没有才按 点×乘数×手数 折算
+        yuans = [y for y in (_t_yuan(t) for t in items) if y is not None]
+        fee_vals = [f for f in (_t_fee(t) for t in items) if f is not None]
+        y_win = [y for y in yuans if y > 0]
+        y_loss = [y for y in yuans if y < 0]
+        has_fee = any(t.get("fee") is not None or t.get("fees") is not None for t in items)
         return {
             "count": len(items),
             "win_rate": round(len(wins) / len(items) * 100, 1),
@@ -8714,16 +9220,20 @@ async def trades_stats(source: str = ""):
             "avg_loss": round(sum(losses) / len(losses), 1) if losses else 0,
             "avg_plan_rr": round(sum(plan_rr) / len(plan_rr), 2) if plan_rr else None,
             "total_yuan": round(sum(yuans), 1) if yuans else None,
-            "total_fee": round(sum(fees), 2) if fees else None,
-            "net_yuan": round(sum(yuans) - sum(fees), 1) if (yuans and fees) else (round(sum(yuans), 1) if yuans else None),
+            "total_fee": round(sum(fee_vals), 2) if has_fee else None,
+            "net_yuan": round(sum(yuans) - sum(fee_vals), 1) if yuans else None,
             "yuan_n": len(yuans),
+            "avg_win_yuan": round(sum(y_win) / len(y_win), 1) if y_win else 0,
+            "avg_loss_yuan": round(sum(y_loss) / len(y_loss), 1) if y_loss else 0,
         }
 
     by_symbol = {}
     for t in closed:
         by_symbol.setdefault(t["symbol"], []).append(t)
-    # 行为画像：无止损 / 扛单（穿损后才了结）/ 报复交易 计数
-    no_stop = sum(1 for t in trades if not t.get("stop_points"))
+    # 执行记录：只看"自己记的单"（带计划字段的手动记录）。成交回报和交割单本来就没有止损点这一栏，
+    # 把它们算成"无止损"是给数据贴标签，不是给交易贴标签
+    planned = [t for t in trades if t.get("source") not in ("import", "ths-fill", "ths-sync", "auto")]
+    no_stop = sum(1 for t in planned if not t.get("stop_points"))
     hold_loss = 0
     for t in closed:
         if t.get("stop_points") and t.get("exit"):
@@ -8731,16 +9241,7 @@ async def trades_stats(source: str = ""):
             flt_at_exit = sign * (float(t["exit"]) - float(t["entry"]))
             if flt_at_exit < -float(t["stop_points"]) * 1.1:
                 hold_loss += 1
-    revenge = 0
     closed_sorted = sorted([t for t in closed if t.get("closed_ts")], key=lambda t: t["closed_ts"])
-    for c in reversed(closed_sorted[-10:]):
-        if (c.get("result_pts") or 0) >= 0:
-            continue
-        hit = next((t for t in trades if t.get("ts") and t["ts"] > c["closed_ts"]
-                    and t["ts"] - c["closed_ts"] < 30 * 60 * 1000), None)
-        if hit:
-            revenge += 1
-        break
     # ★ 时间维度洞察（成交回报精确时间戳才有的口径）
     timed = [t for t in closed_sorted if t.get("ts") and t.get("closed_ts")]
     holds_min = [round((t["closed_ts"] - t["ts"]) / 60000, 1) for t in timed]
@@ -8772,66 +9273,105 @@ async def trades_stats(source: str = ""):
         "fastest_reopen_min": min(gaps_after) if gaps_after else None,
         "n_reopens_within_10min": sum(1 for g in gaps_after if g <= 10),
     }
-    # ★ 日内盈亏钟（按开仓小时聚合）
+    # 日内盈亏钟（按开仓钟点聚合）。跨品种只用金额——各品种的点不能相加
     hour_agg: dict[int, list] = {}
     for t in timed:
-        h = datetime.fromtimestamp(t["ts"] / 1000).hour
-        hour_agg.setdefault(h, []).append(float(t["result_pts"]))
+        y = _t_yuan(t)
+        if y is None:
+            continue
+        hour_agg.setdefault(datetime.fromtimestamp(t["ts"] / 1000).hour, []).append(y)
     clock = []
     for h in sorted(hour_agg):
-        pts = hour_agg[h]
-        wins = sum(1 for p in pts if p > 0)
-        clock.append({"hour": h, "n": len(pts), "total": round(sum(pts), 1),
-                      "avg": round(sum(pts) / len(pts), 1),
-                      "win_rate": round(wins / len(pts) * 100, 1)})
+        ys = hour_agg[h]
+        wins = sum(1 for y in ys if y > 0)
+        st = _yuan_stats(ys)
+        clock.append({"hour": h, "n": len(ys), "total": round(st["total"], 1), "avg": round(st["mean"], 1),
+                      "se": round(st["se"], 1) if st["se"] is not None else None,
+                      "t": round(st["t"], 2) if st["t"] is not None else None,     # 均值离 0 有几倍标准误
+                      "win_rate": round(wins / len(ys) * 100, 1)})
     best_hour = max(clock, key=lambda c: c["total"]) if clock else None
     worst_hour = min(clock, key=lambda c: c["total"]) if clock else None
-    # ★ 连胜/连亏 streak
+    # 连胜/连亏 streak（按单笔正负，与单位无关）
     streaks = []
-    cur_type, cur_len, cur_pts = None, 0, 0.0
+    cur_type, cur_len = None, 0
     for c in closed_sorted:
-        p = float(c["result_pts"])
-        typ = "W" if p > 0 else "L"
+        typ = "W" if float(c["result_pts"]) > 0 else "L"
         if typ == cur_type:
-            cur_len += 1; cur_pts += p
+            cur_len += 1
         else:
             if cur_type:
-                streaks.append({"type": cur_type, "len": cur_len, "pts": round(cur_pts, 1)})
-            cur_type, cur_len, cur_pts = typ, 1, p
+                streaks.append({"type": cur_type, "len": cur_len})
+            cur_type, cur_len = typ, 1
     if cur_type:
-        streaks.append({"type": cur_type, "len": cur_len, "pts": round(cur_pts, 1)})
-    after_loss_pnl = []
-    after_loss_gap = []
-    for c in closed_sorted:
-        if float(c["result_pts"]) < 0:
-            nxt = next((x for x in all_ts if x["ts"] > c["closed_ts"]), None)
-            if nxt and nxt.get("result_pts") is not None:
-                after_loss_pnl.append(float(nxt["result_pts"]))
-                gap = (nxt["ts"] - c["closed_ts"]) / 60000
-                if 0 <= gap <= 1440:
-                    after_loss_gap.append(round(gap, 1))
+        streaks.append({"type": cur_type, "len": cur_len})
+
     return {
         "clock": clock, "best": best_hour, "worst": worst_hour,
         "total_timed": len(timed),
         "streaks": streaks[-20:],
         "max_win_streak": max((s["len"] for s in streaks if s["type"] == "W"), default=0),
         "max_loss_streak": max((s["len"] for s in streaks if s["type"] == "L"), default=0),
-        "after_loss": {
-            "n": len(after_loss_pnl),
-            "next_avg_pts": round(sum(after_loss_pnl) / len(after_loss_pnl), 1) if after_loss_pnl else None,
-            "next_win_rate": round(sum(1 for p in after_loss_pnl if p > 0) / len(after_loss_pnl) * 100, 1) if after_loss_pnl else None,
-            "avg_gap_min": round(sum(after_loss_gap) / len(after_loss_gap), 1) if after_loss_gap else None,
-        },
         "ok": True,
         "overview": _summary(closed),
         "open_count": sum(1 for t in trades if t["status"] == "open"),
         "abandoned_count": sum(1 for t in trades if t["status"] == "abandoned"),
         "by_symbol": {s: _summary(v) for s, v in sorted(by_symbol.items())},
         "timing": timing,
-        "behavior": {"no_stop": no_stop, "held_thru_stop": hold_loss, "revenge": revenge,
+        "behavior": {"no_stop": no_stop, "planned_n": len(planned), "held_thru_stop": hold_loss,
                      "forced": sum(1 for t in trades if t.get("violation")),
                      "blocked": len(_load_gate_log())},
+        # 累计盈亏曲线（金额，按平仓先后；最多 400 个点）
+        "equity": _equity_series(closed_sorted),
+        "scope": _trade_scope(trades),
+        **_stats_facts(source, since),
     }
+
+
+def _stats_facts(source: str, since: str) -> dict:
+    """行为统计附带的两组历史事实（持时、叠加仓位）。只对"全部真实历史"给——带了起始日期就和这两组对不上。"""
+    if since or source == "auto":
+        return {}
+    facts = _history_facts()
+
+    def _b(d: dict) -> dict:
+        return {"n": d["n"], "total_yuan": round(d["yuan"], 1),
+                "avg_yuan": round(d["yuan"] / d["n"], 1) if d["n"] else None,
+                "win_rate": round(d["wins"] / d["n"] * 100, 1) if d["n"] else None}
+
+    def _t(a: dict, b: dict) -> Optional[float]:
+        v = _bucket_t(a, b)
+        return round(v, 2) if v is not None else None
+
+    return {"hold": {k: _b(v) for k, v in facts["hold"].items()},
+            "hold_t": _t(facts["hold"]["short"], facts["hold"]["long"]),
+            "hold_cut_min": HOLD_CUT_MIN,
+            "stack": {k: _b(v) for k, v in facts["stack"].items()},
+            "stack_t": _t(facts["stack"]["0"], facts["stack"]["3"]),
+            "stack_limit": STACK_LIMIT}
+
+
+def _equity_series(closed_sorted: list, cap: int = 400) -> list:
+    """已平仓单按平仓先后的累计金额 [[closed_ts, 累计元], ...]。跨品种只能用金额——各品种的点不能相加。"""
+    out = []
+    cum = 0.0
+    step = max(1, len(closed_sorted) // cap)
+    last = len(closed_sorted) - 1
+    for i, t in enumerate(closed_sorted):
+        y = _t_yuan(t)
+        if y is None:
+            continue
+        cum += y
+        if i % step == 0 or i == last:
+            out.append([t["closed_ts"], round(cum, 1)])
+    return out
+
+
+def _trade_scope(trades: list) -> dict:
+    """这批统计覆盖了多少笔、从哪天到哪天——样本范围要摆在数字旁边，不然 5 笔的 80% 胜率也像结论"""
+    ts = sorted(t["ts"] for t in trades if t.get("ts"))
+    return {"n": len(trades),
+            "first": datetime.fromtimestamp(ts[0] / 1000).strftime("%Y-%m-%d") if ts else None,
+            "last": datetime.fromtimestamp(ts[-1] / 1000).strftime("%Y-%m-%d") if ts else None}
 
 
 @app.get("/api/discipline/config")
@@ -8849,158 +9389,187 @@ async def multipliers():
             "fee_ref": fee_ref}
 
 
-# ---------------------------------------------------------------- 散户缺陷画像（真实交易数据驱动）
+# ---------------------------------------------------------------- 行为画像（真实交易数据驱动，按金额）
+
+_FLAW_MIN_N = 5   # 一项模式至少涉及 5 笔才列——一两笔说明不了习惯
+
 
 def _flaw_profile() -> list[dict]:
-    """从真实交易记录检测该交易者的散户缺陷：每项含证据与解药（纪律规则），按严重度排序。
-    只用已存字段（不需要行情回放），随时可算。样本 <3 笔时返回空——不拿两笔交易给人贴标签。"""
-    trades = _load_full_trades()  # 完整历史：重记账后主记录只有伤疤馆，画像挖掘需要全量
-    closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None]
-    if len(closed) < 3 and len(trades) < 3:
+    """从真实交易的完整历史里检出、且金额数据站得住的行为模式。每项：name / tag / evidence / antidote。
+    规矩：
+    ① 跨品种一律按金额（_t_yuan）——各品种的点不能相加；
+    ② 涉及笔数 < _FLAW_MIN_N 的不列；
+    ③ 证据写清样本量，结论不超过数据能支持的范围（两组差距在统计误差内就不算模式）；
+    ④ 数据里看不到的事不贴标签——成交回报、交割单没有"止损点"这一栏，不能算作"无止损"。
+    不打分：以前那个 0-100 的"严重度"是占比乘系数凑出来的，看着像测量，其实不是。"""
+    from collections import Counter
+    trades = [t for t in _load_full_trades() if t.get("source") != "auto"]
+    closed = sorted([t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None
+                     and t.get("ts") and t.get("closed_ts") and _t_yuan(t) is not None], key=lambda t: t["ts"])
+    if len(closed) < 3:
         return []
     cfg = load_config()["discipline"]
     flaws: list[dict] = []
 
-    def add(name: str, count: int, total: int, evidence: str, antidote: str, weight: float = 1.0):
-        if count <= 0 or total <= 0:
-            return
-        rate = count / total
-        flaws.append({
-            "name": name, "count": count, "rate": round(rate * 100),
-            "severity": min(100, int(rate * 100 * weight)),
-            "evidence": evidence, "antidote": antidote,
-        })
+    def add(name: str, tag: str, evidence: str, antidote: str):
+        flaws.append({"name": name, "tag": tag, "evidence": evidence, "antidote": antidote})
 
-    # 1 无止损：把亏损控制权交给对手盘
-    # 口径修正：结算月报导入记录天然无止损字段（交割单不含止损列），
-    # 只统计手动记录（非 import）；导入数据的无止损风险改由"扛单深度"间接体现
-    manual_trades = [t for t in trades if t.get("source") != "import"]
-    no_stop = sum(1 for t in manual_trades if not t.get("stop_points"))
-    imported_n = len(trades) - len(manual_trades)
-    if no_stop or not imported_n:
-        add("无止损开仓", no_stop, len(manual_trades) or len(trades),
-            f"{no_stop}/{len(manual_trades) or len(trades)} 笔未设止损"
-            + (f"（另 {imported_n} 笔导入记录无止损字段，不计入）" if imported_n else ""),
-            "开仓即挂硬止损（结构位之外），单笔风险 ≤ 账户 1%")
+    ys = [_t_yuan(t) for t in closed]
+    n = len(closed)
+    y_win = [y for y in ys if y > 0]
+    y_loss = [y for y in ys if y < 0]
+    avg_w = sum(y_win) / len(y_win) if y_win else 0.0
+    avg_l = sum(y_loss) / len(y_loss) if y_loss else 0.0
 
-    # 2 穿损扛单：止损形同虚设
-    held = sum(
-        1 for t in closed if t.get("stop_points") and t.get("exit")
-        and (1 if t["direction"] == "long" else -1) * (float(t["exit"]) - float(t["entry"]))
-        < -float(t["stop_points"]) * 1.1
-    )
-    add("穿损扛单", held, len(closed), f"{held}/{len(closed)} 笔超过止损 10% 才离场",
-        "止损是保险不是建议：触发即离场，「等回本」的代价是主动权持续流失", weight=1.2)
+    # 0 叠加同向仓位：开仓时手里已有的同品种同向仓位越多，这一笔越差（空手 vs 已有 3 笔以上，差距要过 2 倍标准误）
+    stk = _history_facts().get("stack") or {}
+    s0, s3 = stk.get("0", {}), stk.get("3", {})
+    stack_t = _bucket_t(s0, s3) if s0 and s3 else None
+    if stack_t is not None and stack_t >= 2:
+        def _stxt(k: str) -> str:
+            b = stk[k]
+            return f"{b['n']} 笔合计 {b['yuan']:+,.0f} 元（均 {b['yuan'] / b['n']:+,.0f} 元）" if b["n"] else "—"
 
-    # 3 持亏砍盈（处置效应）：亏损单比盈利单拿得久
-    wins_h = [t["hold_min"] for t in closed if float(t["result_pts"]) > 0 and t.get("hold_min") is not None]
-    loss_h = [t["hold_min"] for t in closed if float(t["result_pts"]) < 0 and t.get("hold_min") is not None]
-    if wins_h and loss_h and sum(loss_h) / len(loss_h) > sum(wins_h) / len(wins_h) * 1.3:
-        add("持亏砍盈（处置效应）", len(loss_h), len(closed),
-            f"亏损单平均持 {sum(loss_h) / len(loss_h):.0f} 分钟 vs 盈利单 {sum(wins_h) / len(wins_h):.0f} 分钟",
-            "规则对调：盈利单按计划走到目标（浮盈回撤过半才走），亏损单到止损无条件走")
+        add("叠加同向仓位", f"空手时开的 {s0['yuan']:+,.0f} 元 / 已持 3 笔以上再开的 {s3['yuan']:+,.0f} 元",
+            f"开仓时手里没有同品种同向仓位的：{_stxt('0')}；已有 1 笔的：{_stxt('1')}；已有 2 笔的：{_stxt('2')}；"
+            f"已有 3 笔以上的：{_stxt('3')}——越叠越亏",
+            f"同一品种同一方向，手里已有 {STACK_LIMIT} 笔就不再加第 {STACK_LIMIT + 1} 笔；要加仓只在浮盈的一侧加，并按总手数算风险。"
+            "先照这条做，再用之后的实盘对账看它是不是真的省钱")
 
-    # 4 盈亏比倒挂：赚小赔大
-    wins = [float(t["result_pts"]) for t in closed if float(t["result_pts"]) > 0]
-    losses = [float(t["result_pts"]) for t in closed if float(t["result_pts"]) < 0]
-    if wins and losses and sum(wins) / len(wins) < abs(sum(losses) / len(losses)) * 0.7:
-        add("盈亏比倒挂", len(losses), len(closed),
-            f"平均盈利 {sum(wins) / len(wins):+.0f} 点 vs 平均亏损 {sum(losses) / len(losses):+.0f} 点",
-            "截断亏损、让利润奔跑——两者规则不能对称")
+    # 1 亏大赚小：均亏远大于均赚——胜率再高也补不回来
+    if len(y_win) >= _FLAW_MIN_N and len(y_loss) >= _FLAW_MIN_N and avg_l and avg_w / abs(avg_l) < 0.7:
+        need = abs(avg_l) / avg_w if avg_w else None
+        gross_loss = abs(sum(y_loss))
+        big = sorted(closed, key=lambda t: _t_yuan(t))[:max(_FLAW_MIN_N, n // 10)]
+        big_y = sum(_t_yuan(t) for t in big)
+        n_long = sum(1 for t in big if t.get("direction") == "long")
+        top_hour, top_n = Counter(datetime.fromtimestamp(t["ts"] / 1000).hour for t in big).most_common(1)[0]
+        hold_med = sorted((t["closed_ts"] - t["ts"]) / 60000 for t in big)[len(big) // 2]
+        ev = (f"均赚 {avg_w:+,.0f} 元（{len(y_win)} 笔）／均亏 {avg_l:+,.0f} 元（{len(y_loss)} 笔）"
+              + (f"，一笔亏损要 {need:.1f} 笔盈利才补回来" if need else "")
+              + f"。最亏的 {len(big)} 笔合计 {_fmt_yuan(big_y)}，占全部亏损的 {abs(big_y) / gross_loss * 100:.0f}%"
+              f"：{n_long}/{len(big)} 笔是多单，中位持时约 {hold_med / 60:.0f} 小时"
+              + (f"，{top_hour} 点开仓的最多（{top_n} 笔）" if top_n * 3 >= len(big) else ""))
+        add("亏大赚小", f"最亏 {len(big)} 笔占 {abs(big_y) / gross_loss * 100:.0f}% 亏损", ev,
+            "给单笔亏损定金额上限（按账户比例折成元，不是点数），到线无条件离场；盈利单按计划走，别为了「落袋」早跑")
 
-    # 5 报复性交易：亏损了结后 30 分钟内再开仓
-    seq = sorted(closed, key=lambda t: t.get("closed_ts") or 0)
-    revenge = sum(
-        1 for i, t in enumerate(seq[:-1])
-        if float(t["result_pts"]) < 0 and t.get("closed_ts")
-        and (seq[i + 1].get("ts") or 0) and 0 < seq[i + 1]["ts"] - t["closed_ts"] < 30 * 60 * 1000
-    )
-    add("报复性交易", revenge, len(seq), f"{revenge} 次亏损平仓后 30 分钟内立即开新仓",
-        "亏损后的第一冲动是情绪不是机会：强制冷静期 30 分钟内不开仓", weight=1.2)
+    # 2 拿得越久越亏：按持时切成两段比金额（两组差距要过 2 倍标准误才列；t = 短持时均值 − 长持时均值）
+    h = _history_facts().get("hold") or {}
+    hs, hl = h.get("short", {}), h.get("long", {})
+    hold_t = _bucket_t(hs, hl) if hs and hl else None
+    if hold_t is not None and abs(hold_t) >= 2:
+        longer_is_worse = hold_t > 0
+        add("拿得越久越亏" if longer_is_worse else "拿得越久越赚",
+            f"{HOLD_CUT_MIN} 分钟内 {hs['yuan'] / hs['n']:+,.0f} 元 / 以上 {hl['yuan'] / hl['n']:+,.0f} 元",
+            f"持仓不到 {HOLD_CUT_MIN} 分钟就平掉的 {_bucket_txt(hs)}，合计 {hs['yuan']:+,.0f} 元；"
+            f"拿过 {HOLD_CUT_MIN} 分钟的 {_bucket_txt(hl)}，合计 {hl['yuan']:+,.0f} 元"
+            + ("——你全部的亏损都在后一段里" if longer_is_worse and hs["yuan"] > 0 > hl["yuan"] else ""),
+            (f"给持仓定时间上限：{HOLD_CUT_MIN} 分钟内没按预期走出来就离场。这是从过去的相关性里得出的做法，"
+             "照做之后到底省不省钱，要用之后的实盘对账") if longer_is_worse else
+            "拿住单子：别在 30 分钟内为了落袋早跑")
 
-    # 6 频繁交易：超过日内开仓上限的天数
-    from collections import Counter
+    # 3 超量交易：超过你自己定的日内上限的天数（按交易日分组）
     daily_max = int(cfg.get("daily_max_trades", 3))
-    by_day = Counter(t.get("date") for t in trades if t.get("date"))
-    over_days = {d: c for d, c in by_day.items() if c > daily_max}
-    add("频繁交易", len(over_days), max(len(by_day), 1),
-        (f"{len(over_days)}/{len(by_day)} 个交易日超过 {daily_max} 笔上限"
-         + (f"（最猛的一天 {max(over_days.values())} 笔）" if over_days else "")),
-        "频率是手续费+情绪双杀：当日达到上限即停止开新仓")
+    by_day: dict[str, list] = {}
+    for t in closed:
+        by_day.setdefault(_trading_day(datetime.fromtimestamp(t["ts"] / 1000)), []).append(t)
+    over_days = [d for d, v in by_day.items() if len(v) > daily_max]
+    if len(over_days) >= _FLAW_MIN_N:
+        early, later = [], []
+        for v in by_day.values():
+            for i, t in enumerate(sorted(v, key=lambda x: x["ts"])):
+                (later if i >= daily_max else early).append(_t_yuan(t))
+        add("超量交易", f"{len(over_days)}/{len(by_day)} 天超 {daily_max} 笔",
+            f"{len(over_days)}/{len(by_day)} 个交易日超过你定的 {daily_max} 笔上限（最多一天 {max(len(v) for v in by_day.values())} 笔）；"
+            f"超出的 {len(later)} 笔合计 {_fmt_yuan(sum(later))}，各天前 {daily_max} 笔合计 {_fmt_yuan(sum(early))}",
+            "上限是你自己定的规则，到了就停。后面的单子并不比前面的更亏——停手省的是手续费和精力")
 
-    # 7 连胜后加仓（过度自信）
-    streak_add = sum(
-        1 for i in range(2, len(seq))
-        if all(float(seq[j]["result_pts"]) > 0 for j in range(i - 2, i))
-        and float(seq[i].get("lots") or 1) > float(seq[i - 1].get("lots") or 1)
-    )
-    add("连胜后加仓（过度自信）", streak_add, max(len(seq) - 2, 1),
-        f"{streak_add} 次两连胜后立即加大手数",
-        "仓位由风险预算决定，与连胜次数和心情无关")
-
-    # 8 无视拦截强行开仓：闸门拦下仍 force 通过——最硬的纪律失效证据
+    # 4 只对「自己记的单」成立的几项（成交回报 / 交割单没有计划字段，不参与）
+    planned = [t for t in trades if t.get("source") not in ("import", "ths-fill", "ths-sync")]
+    no_stop = sum(1 for t in planned if not t.get("stop_points"))
+    if no_stop >= _FLAW_MIN_N:
+        add("没写止损就开仓", f"{no_stop}/{len(planned)} 笔",
+            f"自己记录的 {len(planned)} 笔里有 {no_stop} 笔没填止损点",
+            "开仓即挂硬止损（结构位之外），单笔风险 ≤ 账户 1%")
     forced = [t for t in trades if t.get("violation")]
-    add("无视拦截强行开仓", len(forced), len(trades),
-        f"{len(forced)}/{len(trades)} 笔在风险闸门警告后仍强行开仓"
-        + (f"（最近：{'、'.join(t['violation'][0] for t in forced[-2:])}）" if forced else ""),
-        "闸门拦的是统计上最亏钱的入场模式；每次强行通过都是在为「我知道我在干什么」的幻觉付费",
-        weight=1.3)
-
-    # 9 听消息开仓：理由含消息类关键词——中国散户头号亏钱路径
-    msg_n = sum(1 for t in trades if t.get("note") and any(k in t["note"] for k in _MSG_KW))
-    add("听消息开仓", msg_n, len(trades),
-        f"{msg_n} 笔开仓理由含「朋友说/群里/老师带/听说」类关键词",
-        "消息传到你耳朵里时，先建仓的人早已等好了对手盘——你收到的是接力邀请，不是机会", weight=1.2)
-
-    # 10 翻身单：亏损了结后下一笔手数 ≥1.5 倍——赌徒加倍
+    if forced:
+        forced_y = [_t_yuan(t) for t in forced if _t_yuan(t) is not None]
+        add("被闸门拦下仍强行开仓", f"{len(forced)} 笔",
+            f"{len(forced)} 笔在风险闸门警告后仍强行通过，合计 {_fmt_yuan(sum(forced_y)) if forced_y else '—'}",
+            "闸门提示的是你自己的历史里亏得最多的做法；每次强行通过都先写下理由，复盘时对账")
     by_ts = sorted(trades, key=lambda t: t.get("ts") or 0)
-    double_up = sum(
-        1 for i in range(1, len(by_ts))
-        if by_ts[i - 1].get("status") == "closed" and float(by_ts[i - 1].get("result_pts") or 0) < 0
-        and float(by_ts[i].get("lots") or 1) >= float(by_ts[i - 1].get("lots") or 1) * 1.5
-    )
-    add("翻身单（亏损后加倍）", double_up, max(len(by_ts) - 1, 1),
-        f"{double_up} 次亏损了结后立即加大手数（≥1.5 倍）",
-        "加大手数想一把翻本：赢了是运气、输了是灾难。手数只由风险预算决定", weight=1.2)
-
-    # 11 深夜疲劳单：凌晨 3-8 点开仓（无任何交易时段，纯睡眠剥夺决策）
-    late_n = 0
-    for t in trades:
-        try:
-            h = datetime.fromtimestamp((t.get("ts") or 0) / 1000).hour
-            if 3 <= h < 8:
-                late_n += 1
-        except (TypeError, ValueError, OSError, OverflowError):
-            pass
-    add("深夜疲劳开仓", late_n, len(trades),
-        f"{late_n} 笔在凌晨 3-8 点开出（该时段无交易，纯是白天情绪没消化完）",
-        "深夜的冲动睡一觉就散了：凌晨想开的仓，九成到了早上看起来根本不是机会")
-
-    flaws.sort(key=lambda f: -f["severity"])
+    double_up = [i for i in range(1, len(by_ts)) if by_ts[i - 1].get("status") == "closed"
+                 and _t_yuan(by_ts[i - 1]) is not None and _t_yuan(by_ts[i - 1]) < 0
+                 and float(by_ts[i].get("lots") or 1) >= float(by_ts[i - 1].get("lots") or 1) * 1.5]
+    if len(double_up) >= _FLAW_MIN_N:
+        add("亏损后加倍手数", f"{len(double_up)} 次",
+            f"{len(double_up)} 次亏损了结后下一笔手数 ≥1.5 倍",
+            "手数只由风险预算决定，和上一笔亏了多少无关")
+    msg_n = sum(1 for t in trades if t.get("note") and any(k in t["note"] for k in _MSG_KW))
+    if msg_n >= _FLAW_MIN_N:
+        add("听消息开仓", f"{msg_n} 笔",
+            f"{msg_n} 笔开仓理由含「朋友说/群里/老师带/听说」类关键词",
+            "消息传到你耳朵里时，先建仓的人早已等好了对手盘")
+    # 按对亏损的解释力排：叠加仓位是最大的一块，其次持时，再次盈亏结构，最后频率
+    order = {"叠加同向仓位": 0, "拿得越久越亏": 1, "亏大赚小": 2, "超量交易": 3}
+    flaws.sort(key=lambda f: order.get(f["name"], 9))
     return flaws[:11]
 
 
+def _flaw_not_supported() -> list[dict]:
+    """核对过、数据不支持的常见说法（列出来，免得以后又被当成结论）。
+    每条都带样本量和均值；哪天差距超出统计误差（|t| ≥ 2），它就自动从这张表里消失。"""
+    facts = _history_facts()
+    out: list[dict] = []
+
+    def _ns(claim: str, a: dict, b: dict, la: str, lb: str):
+        t = _bucket_t(a, b)
+        if t is not None and abs(t) < 2:
+            out.append({"claim": claim,
+                        "finding": f"{la}{_bucket_txt(a)}，{lb}{_bucket_txt(b)}——差距在统计误差内，不成立"})
+
+    rp = facts["reopen"]
+    _ns("亏了马上再开（报复性交易）更伤钱", rp["after_loss"], rp["after_win"], "亏后 30 分钟内再开的 ", "赚后再开的 ")
+    _ns("平仓后 10 分钟内再开（手停不下来）更伤钱", rp["fast10"], rp["rest"], "10 分钟内再开的 ", "其余 ")
+    _ns("每个交易日开盘第一笔最差", facts["day"]["first"], facts["day"]["rest"], "当天第一笔 ", "当天其余 ")
+    # 做多 vs 做空
+    trades = [t for t in _load_full_trades() if t.get("source") != "auto" and t.get("status") == "closed"
+              and _t_yuan(t) is not None]
+    lg = _yuan_stats([_t_yuan(t) for t in trades if t.get("direction") != "short"])
+    sh = _yuan_stats([_t_yuan(t) for t in trades if t.get("direction") == "short"])
+    if lg["se"] and sh["se"]:
+        t = (lg["mean"] - sh["mean"]) / (lg["se"] ** 2 + sh["se"] ** 2) ** 0.5
+        if abs(t) < 2:
+            out.append({"claim": "只适合做空（做多明显更差）",
+                        "finding": (f"做多 {lg['n']} 笔均 {lg['mean']:+,.0f} 元（胜率 {lg['win_rate']:.0f}%），"
+                                    f"做空 {sh['n']} 笔均 {sh['mean']:+,.0f} 元（胜率 {sh['win_rate']:.0f}%）"
+                                    "——差距在统计误差内，不成立")})
+    return out
+
+
 def _flaw_context() -> str:
-    """缺陷画像注入块（AI 上下文用）"""
+    """行为画像注入块（AI 上下文用）：只给数据支持的模式，并要求教练照着数字说。"""
     flaws = _flaw_profile()
     blocked = len(_load_gate_log())
-    if not flaws and not blocked:
+    ns = _flaw_not_supported()
+    if not flaws and not blocked and not ns:
         return ""
-    lines = [f"- {f['name']}（严重度 {f['severity']}/100）：{f['evidence']}；解药：{f['antidote']}" for f in flaws]
-    head = "【该交易者的散户缺陷画像（由其真实交易记录判定；分析与建议必须优先针对这些缺陷）】"
+    lines = [f"- {f['name']}：{f['evidence']}；对策：{f['antidote']}" for f in flaws]
+    head = ("【该交易者的行为画像（由真实成交按金额算出，每条都带样本量。分析与建议优先针对这些模式；"
+            "只能引用这里给出的数字，不要引申出数据里没有的原因）】")
+    if ns:
+        lines.append("- 以下说法已用他的成交核对过、不成立（不要再当成他的问题提出来）：" +
+                     "；".join(f"{x['claim']}——{x['finding']}" for x in ns))
     if blocked:
-        from collections import Counter as _Cnt
-        moods = _Cnt(g.get("mood") for g in _load_gate_log() if g.get("mood"))
-        mood_txt = "、".join(f"{k} {v} 次" for k, v in moods.most_common(3))
-        lines.append(f"- 🛡️ 闸门拦截战果：{blocked} 次（{mood_txt}）——正面信号：拦下的都是统计上最亏钱的模式，值得肯定")
-    if not flaws:
-        return head + "\n" + lines[-1]
+        lines.append(f"- 🛡️ 风险闸门累计拦下 {blocked} 次开仓")
     return head + "\n" + "\n".join(lines)
 
 
 @app.get("/api/flaw-profile")
 async def flaw_profile_api():
-    return {"ok": True, "flaws": _flaw_profile(), "blocked_count": len(_load_gate_log())}
+    return {"ok": True, "flaws": _flaw_profile(), "not_supported": _flaw_not_supported(),
+            "scope": _trade_scope([t for t in _load_full_trades() if t.get("source") != "auto"]),
+            "blocked_count": len(_load_gate_log())}
 
 
 @app.get("/api/risk-profile")
@@ -9012,15 +9581,16 @@ async def risk_profile_api():
 
 @app.get("/api/trades/monthly")
 async def trades_monthly():
-    """月度进步曲线（完整历史=档案+主记录）：每月 笔数/累计点/胜率/盈亏比/违规次数——回答"我在变好吗\""""
+    """月度曲线（完整历史=档案+主记录）：每月 笔数/盈亏金额/胜率/盈亏比/违规次数。
+    跨品种只按金额合计；盈亏比（均赚÷均亏）同样按金额算。total_pts 仅为兼容保留。"""
     trades = _load_full_trades()
     closed = [t for t in trades if t.get("status") == "closed"
               and t.get("result_pts") is not None and t.get("source") != "auto"]
     months: dict[str, list] = {}
     for t in closed:
         m = (t.get("date") or "")[:7]
-        if len(m) == 7:
-            months.setdefault(m, []).append(float(t["result_pts"]))
+        if len(m) == 7 and _t_yuan(t) is not None:
+            months.setdefault(m, []).append(t)
     viol: dict[str, int] = {}
     for t in trades:
         v = t.get("violation") or []
@@ -9030,14 +9600,20 @@ async def trades_monthly():
                 viol[m] = viol.get(m, 0) + 1
     out = []
     for m in sorted(months):
-        pts = months[m]
-        wins = [p for p in pts if p > 0]
-        losses = [p for p in pts if p < 0]
+        items = months[m]
+        ys = [_t_yuan(t) for t in items]
+        pts = [float(t["result_pts"]) for t in items]
+        wins = [y for y in ys if y > 0]
+        losses = [y for y in ys if y < 0]
         avg_w = sum(wins) / len(wins) if wins else 0.0
         avg_l = sum(losses) / len(losses) if losses else 0.0
+        fees = [f for f in (_t_fee(t) for t in items) if f is not None]
         out.append({
-            "month": m, "n": len(pts), "total_pts": round(sum(pts), 1),
-            "win_rate": round(len(wins) / len(pts) * 100, 1) if pts else 0.0,
+            "month": m, "n": len(ys), "total_pts": round(sum(pts), 1),
+            "total_yuan": round(sum(ys), 1),
+            "total_fee": round(sum(fees), 2) if fees else None,
+            "net_yuan": round(sum(ys) - sum(fees), 1) if fees else None,
+            "win_rate": round(len(wins) / len(ys) * 100, 1) if ys else 0.0,
             "plr": round(avg_w / abs(avg_l), 2) if avg_l else None,
             "violations": viol.get(m, 0),
         })
@@ -9151,13 +9727,18 @@ async def ai_review(body: AiReviewIn):
         lines = []
         for t in trades[-40:]:
             note_txt = f" 备注：{t.get('note', '')[:40]}" if t.get("note") else ""
-            res = f"{float(t['result_pts']):+.0f}点" if t.get("result_pts") is not None else "持仓中"
+            if t.get("result_pts") is not None:
+                res = f"{float(t['result_pts']):+.0f} 点 / {_fmt_yuan(_t_yuan(t))}"
+            else:
+                res = "持仓中"
+            # 成交回报 / 交割单没有计划字段，不写"止损无"（那不是"没设止损"，是数据里没有这一栏）
+            plan = ("" if t.get("source") in ("import", "ths-fill", "ths-sync")
+                    else f" 止损{t.get('stop_points') or '未设'} 目标{t.get('target_points') or '未设'}")
             lines.append(
                 f"- [{t.get('date', '')}] {t['symbol']} {'多' if t['direction'] == 'long' else '空'} "
-                f"{t.get('lots', 1)}手 @ {t['entry']} 止损{t.get('stop_points') or '无'} 目标{t.get('target_points') or '无'}"
-                f" → {res}{note_txt}"
+                f"{t.get('lots', 1)}手 @ {t.get('entry')}{plan} → {res}{note_txt}"
             )
-        parts.append(f"【交易记录 {len(trades)} 笔】（客观行为，最硬的证据）\n" + "\n".join(lines))
+        parts.append(f"【交易记录 {len(trades)} 笔】（客观记录，盈亏为金额）\n" + "\n".join(lines))
     if notes:
         lines = [
             f"- [{n.get('date', '')}]{('[' + str(n['symbol']) + ']') if n.get('symbol') else ''}"
@@ -9181,14 +9762,14 @@ async def ai_review(body: AiReviewIn):
                          f"{_clip_txt(c.get('content', ''), 100 if ask else 300)}")
         parts.append(f"【AI 对话 {len(chats)} 条】\n" + "\n".join(lines))
 
-    prompt = f"""以下是这位期货交易者的存档{scope}。请基于且仅基于这些内容，从「散户心理与行为模式」角度生成复盘报告：
+    prompt = f"""以下是这位期货交易者的存档{scope}。请基于且仅基于这些内容归纳：
 
-一、行为模式画像：交易记录体现的典型散户行为（追涨杀跌/抄底扛单/频繁交易/报复性交易/无止损），逐条用记录举证
-二、幻想清单：心得与提问中暴露的幻想（抄底幻想/回本幻想/重仓暴富/预测执念），它们各付出了什么代价
-三、做对的事：存档中值得保留的行为，明确肯定
-四、重复性问题：反复出现的错误
-五、改进建议：3~5 条可执行建议，逐条对应上述发现
+一、记录里能确认的事实：交易记录体现的做单习惯（品种、方向、持时、仓位），逐条用记录举证，盈亏只用金额
+二、心得与提问里反复出现的主题：引用原句
+三、值得保留的做法：存档里明确有效的行为
+四、改进建议：3~5 条可执行建议，逐条对应上面的事实，给出可对账的标准
 
+不要套用"报复性交易""无止损"这类现成标签——成交记录里看不到动机和计划；没有记录支撑的不要写。
 用中文输出 Markdown（## 分节），关键论断引用存档原句；信息不足时如实说明，不编造。
 
 """ + "\n\n".join(parts)
@@ -9355,6 +9936,8 @@ def _replay_tag(t: dict, bars: list[dict], mbars: Optional[list] = None) -> tupl
                 mae = entry - max(b["high"] for b in seg)
         flags["mfe_capture"] = None
         flags["mae"] = mae
+        flags["mae_pct"] = round(mae / entry * 100, 2) if entry else None     # 占入场价的 %，跨品种可比
+        flags["yuan"] = _t_yuan(t)
         res = float(t["result_pts"]) if t.get("result_pts") is not None else 0.0
         if mfe > 1e-9:
             flags["mfe_capture"] = res / mfe
@@ -9371,25 +9954,37 @@ def _replay_tag(t: dict, bars: list[dict], mbars: Optional[list] = None) -> tupl
 
 
 def _replay_summary(flag_list: list[dict]) -> list[str]:
-    """回放标签聚合 → 统计行"""
+    """回放标签聚合 → 统计行。标签只是入场位置的客观描述；它和盈亏有没有关系，要用金额比过才说。"""
     if not flag_list:
         return []
     n = len(flag_list)
     chase = sum(1 for f in flag_list if f["chase"])
     counter = sum(1 for f in flag_list if f["counter_trend"])
     caps = [f["mfe_capture"] for f in flag_list if f["mfe_capture"] is not None and f["mfe_capture"] > 0]
-    maes = [f["mae"] for f in flag_list if f["mae"] is not None and f["mae"] < 0]
+    maes = [f["mae_pct"] for f in flag_list if f.get("mae_pct") is not None and f["mae_pct"] < 0]
     early = sum(1 for f in flag_list if f["exit_early"])
     lines = []
+
+    def _cmp(name: str, sel) -> str:
+        a = _yuan_stats([f["yuan"] for f in flag_list if sel(f) and f.get("yuan") is not None])
+        b = _yuan_stats([f["yuan"] for f in flag_list if not sel(f) and f.get("yuan") is not None])
+        if a["n"] < 10 or b["n"] < 10 or not a["se"] or not b["se"]:
+            return f"{name} {a['n']}/{n} 笔（样本不足，不比较盈亏）"
+        d = a["mean"] - b["mean"]
+        se = (a["se"] ** 2 + b["se"] ** 2) ** 0.5
+        verdict = "这类单子明显更差" if d <= -2 * se else "这类单子明显更好" if d >= 2 * se else "与其余单子的盈亏差距在统计误差内"
+        return (f"{name} {a['n']}/{n} 笔，均 {_fmt_yuan(a['mean'])}（其余 {b['n']} 笔均 {_fmt_yuan(b['mean'])}）——{verdict}")
+
     if chase or counter:
-        lines.append(f"- 入场质量：追涨杀跌位 {chase}/{n} 笔、逆势抄底摸顶 {counter}/{n} 笔（对照当日区间位置与 5 日趋势自动判定）")
+        lines.append("- 入场位置（对照当日区间位置与 5 日趋势的客观描述）：" + "；".join(filter(None, [
+            _cmp("追涨杀跌位", lambda f: f["chase"]) if chase else "",
+            _cmp("逆势抄底摸顶位", lambda f: f["counter_trend"]) if counter else ""])))
     if caps:
-        lines.append(f"- 盈利单浮盈兑现率平均 {sum(caps) / len(caps) * 100:.0f}%（实际结果 ÷ 持有期最大浮盈；低=该赚的没赚到）")
+        lines.append(f"- 盈利单浮盈兑现率平均 {sum(caps) / len(caps) * 100:.0f}%（实际结果 ÷ 持有期最大浮盈）")
     if maes:
-        avg_mae = sum(maes) / len(maes)
-        lines.append(f"- 持有期最大浮亏平均 {avg_mae:+.0f} 点（入场到出场承受过的最深浮亏=实际扛单深度）")
+        lines.append(f"- 持有期最大浮亏平均占入场价 {abs(sum(maes) / len(maes)):.2f}%")
     if early:
-        lines.append(f"- 疑似拿早 {early} 笔（盈利单兑现不足一半且出场后继续朝有利方向走）")
+        lines.append(f"- 盈利单兑现不足一半、且出场后继续朝有利方向走：{early} 笔")
     return lines
 
 
@@ -9400,9 +9995,11 @@ class TradeReviewIn(BaseModel):
 
 @app.post("/api/ai/trade-review")
 async def ai_trade_review(body: TradeReviewIn):
-    """真实交易历史复盘：聚合统计 + 逐笔明细 → 反幻想教练视角的行为模式报告"""
-    trades = _load_trades()
-    closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None]
+    """真实交易历史复盘：聚合统计 + 逐笔明细 → 教练视角的复盘报告。
+    用完整历史、一律按金额（跨品种的点不能相加）；只陈述过了统计检验的东西，不引导模型去套"报复性交易"那类说法。"""
+    trades = [t for t in _load_full_trades() if t.get("source") != "auto"]
+    closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None
+              and _t_yuan(t) is not None]
     if body.days > 0:
         cutoff = (datetime.now() - timedelta(days=body.days)).strftime("%Y-%m-%d")
         closed = [t for t in closed if (t.get("date") or "") >= cutoff]
@@ -9410,110 +10007,65 @@ async def ai_trade_review(body: TradeReviewIn):
         want = {s.upper() for s in body.symbols}
         closed = [t for t in closed if t["symbol"].upper() in want]
     if len(closed) < 3:
-        raise HTTPException(status_code=400, detail=f"样本太少（{len(closed)} 笔已平仓，至少 3 笔才能复盘）——先在「📥 导入交割单」里导入历史数据")
+        raise HTTPException(status_code=400, detail=f"样本太少（{len(closed)} 笔已平仓，至少 3 笔才能复盘）")
     closed.sort(key=lambda t: (t.get("closed_ts") or t.get("ts") or 0))
 
-    pts = [float(t["result_pts"]) for t in closed]
-    wins = [p for p in pts if p > 0]
-    losses = [p for p in pts if p < 0]
-    gross_win, gross_loss = sum(wins), abs(sum(losses))
-    # 最长连亏
+    ys = [_t_yuan(t) for t in closed]
+    ov = _yuan_stats(ys)
+    y_win = [y for y in ys if y > 0]
+    y_loss = [y for y in ys if y < 0]
     max_lose_streak = cur = 0
-    for p in pts:
-        cur = cur + 1 if p < 0 else 0
+    for y in ys:
+        cur = cur + 1 if y < 0 else 0
         max_lose_streak = max(max_lose_streak, cur)
-    # 方向偏好
-    longs = [t for t in closed if t["direction"] == "long"]
-    shorts = [t for t in closed if t["direction"] == "short"]
-    # 品种分布
+    lg = _yuan_stats([_t_yuan(t) for t in closed if t["direction"] == "long"])
+    sh = _yuan_stats([_t_yuan(t) for t in closed if t["direction"] == "short"])
     by_sym: dict[str, list] = {}
     for t in closed:
-        by_sym.setdefault(t["symbol"], []).append(float(t["result_pts"]))
-    sym_rows = sorted(by_sym.items(), key=lambda kv: -abs(sum(kv[1])))[:8]
-    # 持仓时长（仅导入数据有 hold_min）：盈利单 vs 亏损单平均持时（持亏砍盈的硬证据）
-    hw = [t["hold_min"] for t in closed if t.get("hold_min") is not None and t["result_pts"] > 0]
-    hl = [t["hold_min"] for t in closed if t.get("hold_min") is not None and t["result_pts"] < 0]
-    # 报复交易 proxy：亏损平仓后 30 分钟内再开仓
-    revenge = 0
-    for i, t in enumerate(closed[:-1]):
-        if float(t["result_pts"]) >= 0 or not t.get("closed_ts"):
-            continue
-        nxt = closed[i + 1]
-        if (nxt.get("ts") or 0) and 0 < nxt["ts"] - t["closed_ts"] < 30 * 60 * 1000:
-            revenge += 1
-    fees_total = round(sum(float(t.get("fees") or 0) for t in closed), 2)
-
-    avg_win_s = f"{sum(wins) / len(wins):+.0f}" if wins else "无"
-    avg_loss_s = f"{sum(losses) / len(losses):+.0f}" if losses else "无"
+        by_sym.setdefault(t["symbol"], []).append(_t_yuan(t))
+    sym_rows = sorted(by_sym.items(), key=lambda kv: sum(kv[1]))[:10]
+    h_win = sorted(h for h in (_hold_min_of(t) for t in closed if _t_yuan(t) > 0) if h is not None)
+    h_loss = sorted(h for h in (_hold_min_of(t) for t in closed if _t_yuan(t) < 0) if h is not None)
+    fees_total = round(sum(f for f in (_t_fee(t) for t in closed) if f is not None), 2)
+    worst_t = min(closed, key=lambda t: _t_yuan(t))
+    best_t = max(closed, key=lambda t: _t_yuan(t))
+    need = (abs(sum(y_loss) / len(y_loss)) / (sum(y_win) / len(y_win))) if y_win and y_loss else None
     stat_lines = [
-        f"- 已平仓 {len(closed)} 笔：胜率 {len(wins) / len(closed) * 100:.0f}%"
-        f"（盈 {len(wins)} / 亏 {len(losses)}），累计 {sum(pts):+.0f} 点，手续费 ¥{fees_total:,.0f}",
-        f"- 平均盈利 {avg_win_s} 点 vs 平均亏损 {avg_loss_s} 点"
-        f"（盈亏比 {(gross_win / gross_loss) if gross_loss else float('inf'):.2f}）",
-        f"- 最大单笔亏损 {min(pts):+.0f} 点；最长连亏 {max_lose_streak} 笔；最大单笔盈利 {max(pts):+.0f} 点",
-        f"- 方向偏好：多单 {len(longs)} 笔 {sum(float(t['result_pts']) for t in longs):+.0f} 点 / "
-        f"空单 {len(shorts)} 笔 {sum(float(t['result_pts']) for t in shorts):+.0f} 点",
+        f"- 已平仓 {len(closed)} 笔：胜率 {ov['win_rate']:.0f}%（盈 {len(y_win)} / 亏 {len(y_loss)}），"
+        f"合计 {_fmt_yuan(ov['total'])}（毛），手续费 ¥{fees_total:,.0f}",
+        f"- 平均盈利 {sum(y_win) / len(y_win):+,.0f} 元 vs 平均亏损 {sum(y_loss) / len(y_loss):+,.0f} 元"
+        + (f"（盈亏比 {ov['plr']:.2f}；一笔亏损要 {need:.1f} 笔盈利才补回来）" if need and ov["plr"] is not None else ""),
+        f"- 最大单笔亏损 {_fmt_yuan(_t_yuan(worst_t))}（{worst_t.get('date')} {worst_t['symbol']} "
+        f"{'多' if worst_t['direction'] == 'long' else '空'}）；最大单笔盈利 {_fmt_yuan(_t_yuan(best_t))}；最长连亏 {max_lose_streak} 笔",
+        f"- 方向：多单 {lg['n']} 笔合计 {_fmt_yuan(lg['total'])}（均 {_fmt_yuan(lg['mean'])}）/ "
+        f"空单 {sh['n']} 笔合计 {_fmt_yuan(sh['total'])}"
+        + (f"——两组差距{'超出' if abs(lg['mean'] - sh['mean']) > 2 * ((lg['se'] or 0) ** 2 + (sh['se'] or 0) ** 2) ** 0.5 else '在'}统计误差内"
+           if lg["se"] and sh["se"] else ""),
     ]
-    if hw and hl:
+    if h_win and h_loss:
+        stat_lines.append(f"- 持仓时长（中位数）：盈利单 {h_win[len(h_win) // 2]:.0f} 分钟 vs "
+                          f"亏损单 {h_loss[len(h_loss) // 2]:.0f} 分钟")
+    hs = _yuan_stats([_t_yuan(t) for t in closed if (_hold_min_of(t) or 0) < HOLD_CUT_MIN])
+    hl = _yuan_stats([_t_yuan(t) for t in closed if (_hold_min_of(t) or 0) >= HOLD_CUT_MIN])
+    if hs["n"] and hl["n"]:
         stat_lines.append(
-            f"- 持仓时长：盈利单平均 {sum(hw) / len(hw):.0f} 分钟 vs 亏损单平均 {sum(hl) / len(hl):.0f} 分钟"
-            f"（亏损单拿得比盈利单久 = 处置效应实锤）" if sum(hl) / len(hl) > sum(hw) / len(hw) else
-            f"- 持仓时长：盈利单平均 {sum(hw) / len(hw):.0f} 分钟 vs 亏损单平均 {sum(hl) / len(hl):.0f} 分钟")
-    if revenge:
-        stat_lines.append(f"- 亏损平仓后 30 分钟内再开仓：{revenge} 次（报复性交易嫌疑）")
+            f"- 持时分组：不到 {HOLD_CUT_MIN} 分钟平掉的 {hs['n']} 笔合计 {_fmt_yuan(hs['total'])}（均 {_fmt_yuan(hs['mean'])}）；"
+            f"拿过 {HOLD_CUT_MIN} 分钟的 {hl['n']} 笔合计 {_fmt_yuan(hl['total'])}（均 {_fmt_yuan(hl['mean'])}）")
+    stk = {k: _yuan_stats(v) for k, v in _stack_split(closed).items()}
+    if stk["3"]["n"]:
+        stat_lines.append("- 叠加仓位（开仓时手里已有的同品种同向仓位数 → 这一笔的结果）：" + "；".join(
+            f"{'空手' if k == '0' else '已有 ' + k + (' 笔及以上' if k == '3' else ' 笔')}"
+            f" {st['n']} 笔均 {_fmt_yuan(st['mean'])}（合计 {_fmt_yuan(st['total'])}）"
+            for k, st in stk.items() if st["n"]))
     if sym_rows:
-        stat_lines.append("分品种（累计点数）："
-                          + "、".join(f"{s} {sum(v):+.0f}点/{len(v)}笔" for s, v in sym_rows))
+        stat_lines.append("分品种（金额）：" + "、".join(f"{s} {_fmt_yuan(sum(v))}/{len(v)} 笔" for s, v in sym_rows))
 
-    # 盈亏比审计：你的系统实际在怎么赚钱/亏钱
-    if wins and losses:
-        avg_w = sum(wins) / len(wins)
-        avg_l = abs(sum(losses) / len(losses))
-        ratio = avg_w / avg_l if avg_l else float("inf")
-        if ratio < 0.8:
-            stat_lines.append(f"- ⚠ 盈亏比严重倒挂：平均赚 {avg_w:.0f} vs 平均亏 {avg_l:.0f}（比值 {ratio:.2f}）"
-                            f"——你需要胜率 >{1 / (1 + ratio) * 100:.0f}% 才打平，当前 {len(wins) / len(pts) * 100:.0f}%"
-                            "——系统性的赚小赔大")
-        elif ratio >= 1.5:
-            stat_lines.append(f"- ✅ 盈亏比健康：{ratio:.2f}（赚 {avg_w:.0f} vs 亏 {avg_l:.0f}）——保持")
-
-    # 违规单 vs 正常单绩效对比（强行通过闸门的单，成绩单不会说谎）
-    forced_closed = [t for t in closed if t.get("violation")]
-    if forced_closed:
-        def _mini(items: list) -> str:
-            if not items:
-                return "0 笔"
-            pts_ = [float(t["result_pts"]) for t in items]
-            wins_ = [p for p in pts_ if p > 0]
-            return f"{len(items)} 笔、胜率 {len(wins_) / len(items) * 100:.0f}%、累计 {sum(pts_):+.0f} 点"
-        stat_lines.append(f"- 🚫 违规对比：强行通过闸门的单 {_mini(forced_closed)} vs 听劝的正常单 "
-                          f"{_mini([t for t in closed if not t.get('violation')])}")
-
-    # 情绪画像（闸门推断）：什么心情下最亏钱
-    mood_groups: dict[str, list[float]] = {}
-    for t in closed:
-        if t.get("mood"):
-            mood_groups.setdefault(t["mood"], []).append(float(t["result_pts"]))
-    if len(mood_groups) >= 1:
-        parts = []
-        for mo, pts_ in sorted(mood_groups.items(), key=lambda kv: sum(kv[1])):
-            wins_ = [p for p in pts_ if p > 0]
-            parts.append(f"{mo} {sum(pts_):+.0f}点/{len(pts_)}笔（胜率 {len(wins_) / len(pts_) * 100:.0f}%）")
-        stat_lines.append("- 情绪画像（开仓时闸门推断的主导情绪，按累计点数升序=最伤钱的在前）：" + "、".join(parts))
-
-    # 个人规则挖掘（从真实交易提取的个性化模式）
-    mined = _mine_rules()
-    for r in mined:
-        stat_lines.append(f"- 📋 个性化发现：{r['rule']}")
-
-    # 出场质量分布
-    eq = _exit_quality()
-    if eq:
-        q_counts: dict[str, int] = {}
-        for q in eq:
-            q_counts[q["quality"]] = q_counts.get(q["quality"], 0) + 1
-        q_txt = "、".join(f"{k} {v} 笔" for k, v in sorted(q_counts.items(), key=lambda x: -x[1]))
-        stat_lines.append(f"- 出场质量分布：{q_txt}")
+    # 个性化发现（只含过了统计检验的）+ 已核对不成立的说法——两者都基于全部历史
+    for r in _mine_rules():
+        stat_lines.append(f"- 📋 个性化发现（过了统计检验，基于全部历史）：{r['rule']} → {r['action']}")
+    ns = _flaw_not_supported()
+    if ns:
+        stat_lines.append("- 已用成交核对、不成立的说法（不要再写成他的问题）：" + "；".join(x["claim"] for x in ns))
 
     # 盘面回放：预载涉及品种的日线（V8 队列串行，但每品种 30 分钟缓存，只拉一次）
     # 与 15 分钟线（约 2 个月覆盖——持有窗口在其内的交易 MFE/MAE 用日内精度）
@@ -9548,15 +10100,16 @@ async def ai_trade_review(body: TradeReviewIn):
         detail.append(
             f"- {t.get('date', '')} {t['symbol']}{contract} "
             f"{'多' if t['direction'] == 'long' else '空'} {t.get('lots', 1)}手 "
-            f"{t['entry']}→{t.get('exit')}{hold} {float(t['result_pts']):+.0f}点{viol}{tag}"
+            f"{t.get('entry')}→{t.get('exit')}{hold} {_fmt_yuan(_t_yuan(t))}（{float(t['result_pts']):+.0f} 点）{viol}{tag}"
         )
     stat_lines.extend(_replay_summary(flag_list))
 
     holds_open = [t for t in _load_trades() if t.get("status") == "open"]
     hold_lines = [
         f"- {t.get('date', '')} {t['symbol']} {'多' if t['direction'] == 'long' else '空'} "
-        f"{t.get('lots', 1)}手 @ {t['entry']}"
-        + (f"（止损 {'未设 ⚠' if not t.get('stop_points') else t['stop_points'] + ' 点'}）")
+        f"{t.get('lots', 1)}手 @ {t.get('entry')}"
+        + ("" if t.get("source") in ("import", "ths-fill", "ths-sync")
+           else f"（止损 {'未设' if not t.get('stop_points') else str(t['stop_points']) + ' 点'}）")
         for t in holds_open[:8]
     ]
 
@@ -9564,32 +10117,31 @@ async def ai_trade_review(body: TradeReviewIn):
     if body.symbols:
         scope += f"·品种 {'、'.join(body.symbols)}"
 
-    prompt = f"""以下是这位期货散户交易者的真实交割数据复盘范围（{scope}）。数据来自期货公司结算单导入，是客观事实（手记记录可能混入，标注里带「交割单导入」的为真实成交）。
+    prompt = f"""以下是这位期货交易者的真实成交复盘范围（{scope}）。数据来自期货公司结算单和期货通成交回报，是客观事实。所有盈亏都是金额（元）——不同品种的点值不同，点数不能相加。
 
 【汇总统计】
 {chr(10).join(stat_lines)}
 
-【逐笔明细】（最多最近 40 笔。每笔末尾 [ ] 内为**入场时刻盘面回放**：60 日分位/距 MA20/5 日资金状态/当日区间位置（⚠行为标签：追涨杀跌位/逆势抄底摸顶/逆5日资金），以及持有期最大浮盈/浮亏与浮盈兑现率——日线粒度近似，夜盘成交归属下一交易日）
+【逐笔明细】（最多最近 40 笔。每笔末尾 [ ] 内为入场时刻的盘面位置：60 日分位/距 MA20/5 日资金状态/当日区间位置，以及持有期最大浮盈/浮亏与浮盈兑现率——日线粒度近似，夜盘成交归属下一交易日。其中的"行为标签"只是对入场位置的客观描述，它和盈亏有没有关系要看数字，不要直接当成错误）
 {chr(10).join(detail)}
 
 【当前持仓】
 {chr(10).join(hold_lines) if hold_lines else "无持仓"}
 
-请以反幻想交易教练视角生成历史交易复盘报告（Markdown，## 分节，1200 字内）：
+请以交易教练视角生成历史交易复盘报告（Markdown，## 分节，1200 字内）：
 
-一、行为模式画像：用具体交易举证——追涨杀跌/抄底扛单/频繁交易/报复性交易/持亏砍盈；哪个品种、哪个方向在反复送钱（用分品种统计说话）。盈亏比与持仓时长对比（盈利单 vs 亏损单）是处置效应的硬证据，有数据必须引用。
-二、个性化规则清算：若上下文带「📋 个性化发现」，逐条展开——哪条是最大的出血点、对应的 action 是否可立即执行。这是你独有的数据，比任何通用建议都值钱。
-三、出场质量审计：出场质量分布——过早离场（恐惧兑现）占多少、让利润奔跑占多少、严重亏损（扛单）占多少；这是执行纪律的温度计。
-四、人性定律归因：每条行为模式点名支配它的人性定律（损失厌恶/处置效应/锚定/近因外推/踏空焦虑/公平世界幻觉/确认偏误/控制幻觉）。
-五、改进建议：3~5 条可执行建议，逐条对应上述发现，给具体数字标准（如"只顺 5 日资金方向开仓"、"浮盈回撤过半即离场"）。
+一、钱是怎么亏的：只根据上面的汇总，指出亏损集中在哪几处（品种 / 方向 / 钟点 / 持时 / 叠加仓位），用数字和占比说明每一处的大小。
+二、个性化发现：逐条展开「📋 个性化发现」——它说明了什么、对应的做法是什么、怎么在之后的实盘里对账验证。
+三、核对过不成立的说法：照实写出「已用成交核对、不成立」里的条目，说明这些不是他的问题，以后不要再当成毛病提。
+四、改进建议：3~5 条，每条对应上面一条有统计支撑的发现，给出可执行、可对账的标准。注明这些建议是从历史相关性里得出的，是否真的省钱要用之后的实盘验证。
 
-要求：所有论断引用具体数值与日期；数据缺失明说；不编造。结尾注明不构成投资建议。"""
+要求：只引用上面给出的数字；两组差距在统计误差内的、或样本不足 10 笔的，不要写成结论；不做人性定律归因，不贴情绪标签；数据缺失明说；不编造。结尾注明不构成投资建议。"""
 
     report = await _llm_text_retry(prompt, max_tokens=2800)
     return {
         "ok": True, "report": report,
         "stats": {"trades": len(closed), "days": body.days, "symbols": body.symbols,
-                  "win_rate": round(len(wins) / len(closed) * 100, 1), "total_pts": round(sum(pts), 1)},
+                  "win_rate": round(ov["win_rate"], 1), "total_yuan": round(ov["total"], 1)},
     }
 
 
@@ -9604,11 +10156,13 @@ _symbol_review_cache: dict[tuple, tuple[float, dict]] = {}
 
 @app.get("/api/symbol-review/{symbol}")
 async def symbol_review(symbol: str, days: int = 0):
-    """分品种深度复盘：该品种全部真实交易 + 盘面回放 + 情绪/出场质量 → AI 个性化报告"""
+    """分品种深度复盘：该品种全部真实交易（完整历史）+ 盘面回放 → AI 个性化报告。
+    单品种内点数可比，所以点和元都给；跨品种的结论一律以金额为准。"""
     sym = symbol.strip().upper()
-    trades = _load_trades()
+    trades = [t for t in _load_full_trades() if t.get("source") != "auto"]
     closed = [t for t in trades if t.get("status") == "closed"
-              and t.get("result_pts") is not None and t["symbol"].upper() == sym]
+              and t.get("result_pts") is not None
+              and (t["symbol"].upper() == sym or _ths_pref(t["symbol"]) == sym)]
     if days > 0:
         cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
         closed = [t for t in closed if (t.get("date") or "") >= cutoff]
@@ -9636,14 +10190,20 @@ async def symbol_review(symbol: str, days: int = 0):
         return f"{len(items)} 笔、胜率 {wr:.0f}%、累计 {sum(p_):+.0f} 点、均值 {sum(p_) / len(p_):+.0f}"
 
     stat_lines = [
-        f"- 已平仓 {len(closed)} 笔：胜率 {len(wins) / len(closed) * 100:.0f}%，累计 {sum(pts):+.0f} 点，"
-        f"手续费 {sum(t.get('fees') or 0 for t in closed):.0f} 元",
+        f"- 已平仓 {len(closed)} 笔：胜率 {len(wins) / len(closed) * 100:.0f}%，累计 {sum(pts):+.0f} 点 / "
+        f"{sum(y for y in (_t_yuan(t) for t in closed) if y is not None):+,.0f} 元，"
+        f"手续费 {sum(t.get('fees') or t.get('fee') or 0 for t in closed):.0f} 元",
         f"- 做多：{_grp(longs)} ｜ 做空：{_grp(shorts)}",
         f"- 最大单笔亏损 {min(pts):+.0f} 点 / 最大单笔盈利 {max(pts):+.0f} 点",
     ]
     if wins and losses:
         aw, al = sum(wins) / len(wins), abs(sum(losses) / len(losses))
-        stat_lines.append(f"- 平均盈利 {aw:+.0f} vs 平均亏损 -{al:.0f}（盈亏比 {aw / al if al else 999:.2f}）")
+        stat_lines.append(f"- 平均盈利 {aw:+.0f} vs 平均亏损 -{al:.0f} 点（盈亏比 {aw / al if al else 999:.2f}）")
+    rp_sym = _risk_profile()["symbols"].get(sym) or {}
+    if rp_sym.get("n"):
+        stat_lines.append(f"- 实录风控判定：{rp_sym.get('verdict')}（{rp_sym['n']} 笔合计 {rp_sym.get('total_yuan', 0):+,.0f} 元，"
+                          f"均 {rp_sym.get('avg_yuan', 0):+,.0f} 元/笔，±{2 * (rp_sym.get('se') or 0):,.0f}）"
+                          + (f"，{'做多' if rp_sym.get('dir_ban') == 'long' else '做空'}方向禁令" if rp_sym.get("dir_ban") else ""))
     # 结算单官方盈亏校验（元）
     official = [t.get("official_pnl") for t in closed if t.get("official_pnl") is not None]
     if official:
@@ -9693,30 +10253,32 @@ async def symbol_review(symbol: str, days: int = 0):
         f"{mo} {sum(v):+.0f}点/{len(v)}笔" for mo, v in sorted(mood_groups.items(), key=lambda kv: sum(kv[1]))
     ) or "无标记"
 
-    prompt = f"""你是反幻想交易教练。以下是用户在 **{sym}** 这一个品种上的全部真实交易（{scope_txt(days)}），请做单品种深度复盘：
+    prompt = f"""以下是用户在 **{sym}** 这一个品种上的全部真实交易（{scope_txt(days)}），请做单品种复盘：
 
 【汇总】
 {chr(10).join(stat_lines)}
 {chr(10).join(replay_sum)}
 
-【逐笔明细】（末尾 [ ] 为入场时刻盘面回放与持有期浮盈/浮亏极值）
+【逐笔明细】（末尾 [ ] 为入场时刻的盘面位置与持有期浮盈/浮亏极值；其中的位置标签是客观描述，不是对错判断）
 {chr(10).join(detail)}
 
-【出场质量分布】{json.dumps(q_counts, ensure_ascii=False)}
-【开仓情绪】{mood_txt}
+【出场分档】（按每笔自己的收益率分档）{json.dumps(q_counts, ensure_ascii=False)}
+【开仓情绪标记】{mood_txt}
 
 输出（Markdown，## 分节，900 字内）：
-一、在这个品种上你整体是亏是赚、亏/赚在什么结构（方向/时段/持仓时长）
-二、回放清算：⚠ 标签逐类点名——追涨杀跌/逆势/逆资金入场各几笔、结果如何、付出什么代价
-三、出场质量：拿早/扛单/按计划各占比，最可惜的一笔和最该止损的一笔具体点评
-四、这个品种的"正确玩法"：基于以上数据给出 3 条该品种专属纪律（含具体数字）
-五、去留建议：数据是否支持继续交易这个品种（给出明确的"留/减/停"判断）
+一、在这个品种上你整体是亏是赚、亏/赚在什么结构（方向/时段/持仓时长）——用汇总里的数字
+二、入场位置：各类标签各几笔；只有当汇总里写明了"明显更差/更好"的金额比较时才下结论，否则只报笔数
+三、出场：各分档占比，点出金额上最重的一两笔（用逐笔明细里的日期和数字）
+四、这个品种的做法建议：3 条，每条对应上面一条有数字支撑的发现，给出可对账的标准
+五、去留：结合"实录风控判定"那一行说明依据；判定是"停"就照实说停
 
-要求：每句结论引用具体数值；样本不足的维度明说；不编造。结尾注明不构成投资建议。"""
+要求：每句结论引用具体数值；样本不足的维度明说；不套用现成的行为标签；不编造。结尾注明不构成投资建议。"""
 
     report = await _llm_text_retry(prompt, max_tokens=2800)
     result = {"ok": True, "symbol": sym, "trades": len(closed),
-              "total_pts": round(sum(pts), 1), "report": report}
+              "total_pts": round(sum(pts), 1),
+              "total_yuan": round(sum(y for y in (_t_yuan(t) for t in closed) if y is not None), 1),
+              "report": report}
     _symbol_review_cache[ck] = (time.time(), result)
     return result
 
@@ -10021,15 +10583,22 @@ async def feishu_push_test():
 # ---------------------------------------------------------------- 交易者画像
 
 PROFILE_FILE = BASE_DIR / "trader_profile.json"
-_profile_cache: dict = {"data": None}
+_profile_cache: dict = {"data": None, "mt": None}
 
 
 def _load_profile() -> dict:
-    if _profile_cache["data"] is not None:
+    """带 mtime 缓存：文件在进程外被改过（比如纠正旧系统自动生成的画像）也要能读到新内容。
+    旧版只在进程内读一次、永不失效——文件改了界面照旧显示旧的，下一次保存还会把旧内容写回去。"""
+    try:
+        mt = PROFILE_FILE.stat().st_mtime
+    except OSError:
+        mt = None
+    if _profile_cache["data"] is not None and _profile_cache.get("mt") == mt:
         return _profile_cache["data"]
-    if PROFILE_FILE.exists():
+    if mt is not None:
         try:
             _profile_cache["data"] = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+            _profile_cache["mt"] = mt
             return _profile_cache["data"]
         except Exception:
             pass
@@ -10039,6 +10608,10 @@ def _load_profile() -> dict:
 def _save_profile(p: dict) -> None:
     p["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     _atomic_write(PROFILE_FILE, json.dumps(p, ensure_ascii=False, indent=2))
+    try:
+        _profile_cache["mt"] = PROFILE_FILE.stat().st_mtime
+    except OSError:
+        _profile_cache["mt"] = None
     _profile_cache["data"] = p
 
 
@@ -10080,17 +10653,35 @@ def _position_context() -> str:
                 f"止损 {t.get('stop_points') or '未设'}点 目标 {t.get('target_points') or '未设'}点（{t['date']}开仓）"
             )
     if recent_closed:
-        pts = [float(t["result_pts"]) for t in recent_closed]
-        wins = sum(1 for x in pts if x > 0)
-        lines.append(f"近5笔盈亏：{'/'.join(f'{x:+.0f}' for x in pts)}（胜率{wins}/{len(pts)}）")
-    # ★ 系统自检块：信号引擎战绩 + 资金曲线 + 今日盾状态（教练要对自己的信号 accountable）
+        ys = [_t_yuan(t) for t in recent_closed]
+        wins = sum(1 for y in ys if y is not None and y > 0)
+        lines.append("近5笔盈亏（元）：" + "/".join(f"{t['symbol']} {(_t_yuan(t) or 0):+,.0f}" for t in recent_closed)
+                     + f"（胜率{wins}/{len(ys)}）")
+    # 同向叠加：手里同一品种同一方向的合计手数（期货通直读的持仓优先，没有就用账本）
     try:
-        _sig_track_load()
-        settled = [e for e in _SIG_TRACK["events"] if e.get("settled") and e.get("hit") is not None]
-        if len(settled) >= 10:
-            hits = sum(1 for e in settled if e["hit"])
-            lines.append(f"系统信号战绩（次日开收口径）：{len(settled)}次命中{hits}"
-                         f"（{hits / len(settled) * 100:.0f}%）——低于50%时你必须提示用户连系统信号也别信")
+        sd: dict[tuple, float] = {}
+        src = THS_SYNC.get("positions") or [
+            {"symbol": t["symbol"], "direction": t["direction"], "lots": t.get("lots", 1)} for t in open_trades]
+        for p_ in src:
+            k = (_ths_pref(p_.get("symbol", "")), p_.get("direction", "long"))
+            sd[k] = sd.get(k, 0.0) + float(p_.get("lots") or 1)
+        over = [(k, v) for k, v in sd.items() if v > STACK_LIMIT]
+        if over:
+            s3 = (_history_facts().get("stack") or {}).get("3") or {}
+            lines.append("同向叠加：" + "；".join(f"{k[0]} {'多' if k[1] == 'long' else '空'}单合计 {v:g} 手" for k, v in over)
+                         + (f"（上限 {STACK_LIMIT}；历史上手里已有 {STACK_LIMIT} 笔以上同向仓时再开的单子 {s3['n']} 笔合计 "
+                            f"{s3['yuan']:+,.0f} 元——分析时优先谈这一点）" if s3.get("n") else ""))
+    except Exception:
+        pass
+    # 系统自检块：信号引擎战绩（带区间）+ 资金曲线 + 今日账 + 历史亏损事实。
+    # 教练要对自己的信号如实：区间跨过 50% 就不能把信号说成有预测力。
+    try:
+        rec = _sig_record()
+        if rec["n"]:
+            lines.append(
+                f"系统信号战绩：{rec['n']} 次命中 {rec['hits']}（{rec['hit_rate']}%，95% 区间 {rec['lo']}–{rec['hi']}%；"
+                f"口径=信号所在交易日之后一根日 K 的开→收方向对错）。"
+                f"区间下沿高于 50% 才算有已被证实的参考价值；区间跨过 50% 时引用信号必须说明它并不比抛硬币强")
     except Exception:
         pass
     try:
@@ -10099,27 +10690,50 @@ def _position_context() -> str:
             hist = json.loads(_eq_file.read_text(encoding="utf-8"))
             if len(hist) >= 5:
                 first, last = hist[0]["equity"], hist[-1]["equity"]
-                lines.append(f"账户权益曲线：{first:,.0f} → {last:,.0f}（{len(hist)}个采样点，"
+                asof = datetime.fromtimestamp(hist[-1]["ts"] / 1000).strftime("%m-%d %H:%M")
+                lines.append(f"账户权益曲线：{first:,.0f} → {last:,.0f}（{len(hist)}个采样点，数据截至 {asof}，"
                              f"区间{'+' if last >= first else ''}{last - first:,.0f}）")
     except Exception:
         pass
     today = _trading_day()
     today_log = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today]
     if today_log:
-        closed = sum(l.get("final_pnl") or 0 for l in today_log if "closed_ts" in l)
-        lines.append(f"今日自动日志：{len(today_log)}笔，已平累计{closed:+.0f}点")
-        # ★ 今日节奏画像（成交回报精确计时）：用户问"今天怎么样"时教练必须引用
-        timed = [l for l in today_log if l.get("first_seen") and l.get("closed_ts")]
-        opens_ts = sorted(l["first_seen"] for l in today_log)
+        closed_y = 0.0
+        for l in today_log:
+            if "closed_ts" in l:
+                mult = CONTRACT_MULTIPLIER.get(_variety_prefix(_ths_pref(l.get("symbol", ""))), 10)
+                closed_y += (l.get("final_pnl") or 0) * mult * float(l.get("lots") or 1)
+        lines.append(f"今日自动日志：{len(today_log)}笔，已平仓合计 {closed_y:+,.0f} 元")
+        # 今日节奏（成交回报的精确计时）——只给事实，不下"这是负期望行为"的结论，金额数据不支持那个说法
+        opens_ts = sorted(l["first_seen"] for l in today_log if l.get("first_seen"))
         gaps = []
         for c in sorted((l for l in today_log if l.get("closed_ts")), key=lambda l: l["closed_ts"]):
             nxt = next((ts for ts in opens_ts if ts > c["closed_ts"]), None)
             if nxt and 0 <= nxt - c["closed_ts"] <= 600 * 60000:
                 gaps.append(round((nxt - c["closed_ts"]) / 60000, 1))
         if gaps:
-            fast = sum(1 for g in gaps if g <= 10)
-            lines.append(f"今日节奏：平仓→再开间隔 {gaps} 分钟（≤10分钟 {fast}/{len(gaps)} 次）"
-                         f"——高频再开是统计上的负期望行为，点评时必须点破")
+            lines.append(f"今日节奏：平仓→再开间隔 {gaps} 分钟（≤10分钟 {sum(1 for g in gaps if g <= 10)}/{len(gaps)} 次）")
+    try:
+        facts = _history_facts()
+        if facts.get("worst_hour") is not None and facts.get("worst_hour_share"):
+            w_h = (facts.get("hours") or {}).get(facts["worst_hour"]) or {}
+            sig = ("（均值低于 0 达 2 倍标准误以上，统计上确实在亏）" if (w_h.get("t") or 0) <= -2
+                   else "（差距未超出统计误差，引用时说明这一点）")
+            lines.append(
+                f"历史亏损集中点：{facts['worst_hour']:02d}:00 这一小时开的仓共 {facts['worst_hour_n']} 笔，"
+                f"合计 {facts['worst_hour_yuan']:+,.0f} 元，占全部历史亏损的 {facts['worst_hour_share']}%{sig}")
+        hs, hl = (facts.get("hold") or {}).get("short", {}), (facts.get("hold") or {}).get("long", {})
+        hold_t = _bucket_t(hs, hl) if hs and hl else None
+        if hold_t is not None and abs(hold_t) >= 2:
+            lines.append(
+                f"持时与盈亏：持仓不到 {HOLD_CUT_MIN} 分钟就平的 {hs['n']} 笔，合计 {hs['yuan']:+,.0f} 元；"
+                f"拿过 {HOLD_CUT_MIN} 分钟的 {hl['n']} 笔，合计 {hl['yuan']:+,.0f} 元（两组差距是标准误的 {abs(hold_t):.1f} 倍）。"
+                "这是相关性：可以据此建议给持仓设时间上限，但不要说成「拿得久导致亏损」已被证明")
+        ns = _flaw_not_supported()
+        if ns:
+            lines.append("已核对、不成立的说法（不要再当成用户的问题）：" + "；".join(x["claim"] for x in ns))
+    except Exception:
+        pass
     return "\n【仓位状态（AI 上下文）】\n" + "\n".join(lines)
 
 
@@ -10138,10 +10752,12 @@ async def get_profile():
 
 @app.post("/api/profile/synthesize")
 async def synthesize_profile():
-    """AI 综合画像：从真实记录（交易+缺陷画像+拦截情绪+心得）推导交易风格/风险偏好/教训——
-    手填是自我认知，AI 综合是数据认知；两者都进上下文，教练两头对照"""
-    trades = _load_trades()
-    closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None]
+    """AI 综合画像：从真实记录（交易+行为画像+拦截情绪+心得）推导交易风格/风险偏好/教训——
+    手填是自我认知，AI 综合是数据认知；两者都进上下文，教练两头对照。
+    用完整历史、按金额（跨品种的点不能相加）。"""
+    trades = [t for t in _load_full_trades() if t.get("source") != "auto"]
+    closed = [t for t in trades if t.get("status") == "closed" and t.get("result_pts") is not None
+              and _t_yuan(t) is not None]
     if len(trades) < 3:
         raise HTTPException(status_code=400, detail="记录不足 3 笔——先记几笔真实交易或导入交割单，画像才有据可依")
     flaws = _flaw_profile()
@@ -10151,22 +10767,23 @@ async def synthesize_profile():
     gate_moods = Counter(g.get("mood") for g in gate if g.get("mood"))
     open_moods = Counter(t.get("mood") for t in trades if t.get("mood"))
     exit_moods = Counter(t.get("exit_mood") for t in closed if t.get("exit_mood"))
-    wins = [float(t["result_pts"]) for t in closed if float(t["result_pts"]) > 0]
-    losses = [float(t["result_pts"]) for t in closed if float(t["result_pts"]) < 0]
+    wins = [_t_yuan(t) for t in closed if _t_yuan(t) > 0]
+    losses = [_t_yuan(t) for t in closed if _t_yuan(t) < 0]
     by_sym: dict[str, list] = {}
     for t in closed:
-        by_sym.setdefault(t["symbol"], []).append(float(t["result_pts"]))
+        by_sym.setdefault(t["symbol"], []).append(_t_yuan(t))
     notes = _load_notes()[-20:]
+    sc = _trade_scope(trades)
 
     lines = [
-        f"- 交易 {len(trades)} 笔（已平 {len(closed)}）：胜率 {len(wins) / len(closed) * 100:.0f}%"
+        f"- 交易 {len(trades)} 笔（已平 {len(closed)}，{sc['first']} ～ {sc['last']}）：胜率 {len(wins) / len(closed) * 100:.0f}%"
         if closed else f"- 交易 {len(trades)} 笔（已平 0）",
-        (f"- 平均盈利 {sum(wins) / len(wins):+.0f} vs 平均亏损 {sum(losses) / len(losses):+.0f} 点"
+        (f"- 平均盈利 {sum(wins) / len(wins):+.0f} vs 平均亏损 {sum(losses) / len(losses):+.0f} 元"
          if wins and losses else ""),
         f"- 开仓情绪分布：{dict(open_moods) if open_moods else '无违规情绪样本'}",
         f"- 平仓定性分布：{dict(exit_moods) if exit_moods else '无'}",
         f"- 闸门拦截 {len(gate)} 次（{dict(gate_moods) if gate_moods else '无'}），纪律连胜 {shield.get('streak', 0)} 天",
-        f"- 品种盈亏：{'；'.join(f'{s} {sum(v):+.0f}点/{len(v)}笔' for s, v in sorted(by_sym.items(), key=lambda kv: sum(kv[1]))[:6])}",
+        f"- 品种盈亏（元）：{'；'.join(f'{s} {sum(v):+,.0f}元/{len(v)}笔' for s, v in sorted(by_sym.items(), key=lambda kv: sum(kv[1]))[:6])}",
     ]
     if flaws:
         lines.append("- 缺陷画像：" + "；".join(f"{f['name']}（{f['evidence']}）" for f in flaws[:5]))
@@ -10178,7 +10795,7 @@ async def synthesize_profile():
 
 输出（Markdown，400 字内）：
 **交易风格**：一句话（基于数据的行为模式，如"化工品种短线情绪交易者，追涨FOMO主导"）
-**风险偏好**：一句话（由仓位/止损/扛单数据推断的实际风险倾向，不是自以为的）
+**风险偏好**：一句话（由成交数据里的仓位、持时、盈亏结构推断的实际做法，不是自以为的）
 **核心教训**：3-5 条（每条对应一条数据证据，可执行）
 **教练总评**：两三句——他最大的敌人是谁，最先该改的一件事是什么
 
@@ -10368,9 +10985,9 @@ async def _generate_report() -> str:
         rp = _risk_profile()
         stops = [s for s, v in rp["symbols"].items() if v["verdict"] == "停"]
         reduces = [s for s, v in rp["symbols"].items() if v["verdict"] == "减"]
-        bh = "、".join(f"{h['hour']:02d}:00（均{h['avg']:+.0f}点）" for h in rp.get("bad_hours", []))
+        bh = "、".join(f"{h['hour']:02d}:00（{h['n']} 笔均 {_fmt_yuan(h['avg_yuan'])}）" for h in rp.get("bad_hours", []))
         tr = _sim_trial_progress()
-        tr_txt = "；".join(f"{t['symbol']} 试炼{t['n']}/20笔 累计{t['total_pts']:+.0f}点" for t in tr) or "当前无判停品种"
+        tr_txt = "；".join(f"{t['symbol']} 沙盒记录 {t['n']}/30 笔、平均每笔收益率 {(t.get('ret_pct') or 0):+.2f}%" for t in tr) or "当前无判停品种"
         seg = []
         if stops:
             seg.append(f"- 判停品种（开仓即被 G12 拦截）：{'、'.join(stops)}")
@@ -10378,50 +10995,57 @@ async def _generate_report() -> str:
             seg.append(f"- 手数减半品种：{'、'.join(reduces)}")
         if bh:
             seg.append(f"- 失血时段（G13 拦截）：{bh}")
-        seg.append(f"- 解禁试炼：{tr_txt}")
+        seg.append(f"- 判停品种的沙盒记录（规则信号的表现，不是你的优势）：{tr_txt}")
         parts.append("【实录风控红线（你的战绩划定的）】\n" + "\n".join(seg))
     except Exception:
         pass
 
-    # ★ 系统自检：信号引擎战绩 + 资金曲线 + 今日盾动态（系统对自己同样 accountable）
+    # 系统自检：信号引擎战绩（带区间）+ 资金曲线 + 今日账 + 历史体检。结论只在统计上站得住时才下。
     try:
-        _sig_track_load()
-        settled = [e for e in _SIG_TRACK["events"] if e.get("settled") and e.get("hit") is not None]
         seg2 = []
-        if len(settled) >= 10:
-            hits = sum(1 for e in settled if e["hit"])
-            rets = [e["ret_pct"] if e["direction"] == "long" else -e["ret_pct"] for e in settled]
-            verdict = "可用作参考" if hits / len(settled) >= 0.5 else "低于抛硬币——连系统信号也别信"
-            seg2.append(f"- 信号引擎战绩：{len(settled)}次命中{hits}（{hits / len(settled) * 100:.0f}%），"
-                        f"方向化累计{sum(rets):+.1f}%——{verdict}")
-        elif settled:
-            seg2.append(f"- 信号引擎战绩：样本 {len(settled)} 次（满 10 次开始汇报）")
+        rec = _sig_record()
+        if rec["n"]:
+            rets = [e["ret_pct"] if e["direction"] == "long" else -e["ret_pct"] for e in _sig_valid_settled()]
+            if rec["lo"] is not None and rec["lo"] > 50:
+                verdict = "区间下沿高于 50%，有已被证实的参考价值"
+            elif rec["hi"] is not None and rec["hi"] < 50:
+                verdict = "区间上沿不到 50%，确实比抛硬币差"
+            else:
+                verdict = "区间跨过 50%，还不能说明它比抛硬币强或弱"
+            seg2.append(f"- 信号引擎战绩：{rec['n']} 次命中 {rec['hits']}（{rec['hit_rate']}%，95% 区间 "
+                        f"{rec['lo']}–{rec['hi']}%），方向化累计 {sum(rets):+.1f}%——{verdict}")
         _eq_file2 = BASE_DIR / "equity_history.json"
         if _eq_file2.exists():
             hist = json.loads(_eq_file2.read_text(encoding="utf-8"))
             if len(hist) >= 2:
-                today_str2 = _trading_day()
-                day_pts = [h for h in hist if _trading_day(datetime.fromtimestamp(h["ts"] / 1000)) == today_str2]
+                asof = datetime.fromtimestamp(hist[-1]["ts"] / 1000).strftime("%m-%d %H:%M")
+                day_pts = [h for h in hist if _trading_day(datetime.fromtimestamp(h["ts"] / 1000)) == _trading_day()]
                 seg2.append(f"- 资金曲线：{hist[0]['equity']:,.0f} → {hist[-1]['equity']:,.0f}"
-                            f"（{len(hist)}点，区间{hist[-1]['equity'] - hist[0]['equity']:+,.0f}）"
-                            + (f"，今日{day_pts[-1]['equity'] - day_pts[0]['equity']:+,.0f}" if len(day_pts) >= 2 else ""))
-        today_str3 = _trading_day()
-        tlog = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == today_str3]
+                            f"（{len(hist)} 点，数据截至 {asof}，区间 {hist[-1]['equity'] - hist[0]['equity']:+,.0f}）"
+                            + (f"，今日 {day_pts[-1]['equity'] - day_pts[0]['equity']:+,.0f}" if len(day_pts) >= 2 else ""))
+        tlog = [l for l in _SHIELD_STATE["trade_log"] if l.get("date") == _trading_day()]
         if tlog:
-            closed_pnl2 = sum(l.get("final_pnl") or 0 for l in tlog if "closed_ts" in l)
-            seg2.append(f"- 今日盾日志：{len(tlog)} 笔开仓（自动记录），已平累计 {closed_pnl2:+.0f} 点")
-        if seg2:
-            parts.append("【系统自检（引擎战绩 / 资金 / 盾动态）】\n" + "\n".join(seg2))
-        # ★ 盾价值证明：历史反事实——每天看一遍这两个数字
+            closed_y = 0.0
+            for l in tlog:
+                if "closed_ts" in l:
+                    closed_y += (l.get("final_pnl") or 0) * CONTRACT_MULTIPLIER.get(
+                        _variety_prefix(_ths_pref(l.get("symbol", ""))), 10) * float(l.get("lots") or 1)
+            seg2.append(f"- 今日盾日志：{len(tlog)} 笔开仓（自动记录），已平仓合计 {closed_y:+,.0f} 元")
+        # 历史体检（金额口径）。如实说明它的局限：红线本身就是从这些亏损里总结出来的（样本内），
+        # 所以它只说明"红线覆盖了你过去的亏损"，不等于"照做以后就会赚"。旧版把它写成"价值证明…少做=多赚"，是夸大。
         try:
             cf = await shield_counterfactual()
-            if cf.get("ok") and cf.get("total_trades", 0) >= 50:
-                seg2.append(f"- 盾价值证明：{cf['total_trades']} 笔历史中 {cf['blocked_n']} 笔会被拦"
-                            f"（{cf['blocked_pct']}%），战绩从 {cf['actual_pnl']:+.0f} 变成 {cf['would_have_been']:+.0f} 点"
-                            f"（省 {cf['improvement']:.0f} 点）——少做 = 多赚")
-                parts[-1] = "【系统自检（引擎战绩 / 资金 / 盾动态）】\n" + "\n".join(seg2)
+            if cf.get("ok") and cf.get("total_trades", 0) >= 50 and cf.get("actual_yuan") is not None:
+                seg2.append(
+                    f"- 历史体检：{cf['total_trades']} 笔真实交易合计 {cf['actual_yuan']:+,.0f} 元；"
+                    f"其中落在当前红线内（判停品种 / 方向禁令 / 失血时段）的 {cf['blocked_n']} 笔为 "
+                    f"{cf['blocked_yuan']:+,.0f} 元，其余 {cf['total_trades'] - cf['blocked_n']} 笔为 "
+                    f"{cf['would_yuan']:+,.0f} 元。红线是从这些亏损里总结出来的，"
+                    f"这只说明它覆盖了你过去的亏损，不等于以后照做就会赚")
         except Exception:
             pass
+        if seg2:
+            parts.append("【系统自检（引擎战绩 / 资金 / 今日账 / 历史体检）】\n" + "\n".join(seg2))
     except Exception:
         pass
 
@@ -10446,12 +11070,12 @@ async def _generate_report() -> str:
         if sim_today.get("count"):
             my_closed = [t for t in _load_trades() if t.get("status") == "closed"
                          and t.get("date") == yd and t.get("result_pts") is not None]
-            my_pts = sum(float(t["result_pts"]) for t in my_closed) if my_closed else None
+            my_y = [y for y in (_t_yuan(t) for t in my_closed) if y is not None]
+            # 两组口径不同（模拟跨品种只能比收益率，实盘报金额），只并列事实，不下"纪律的价格"这种结论
             parts.append(
-                f"【昨日纪律对照（模拟为纪律参照而非盈利策略）】🤖 系统模拟：{sim_today['count']} 笔、胜率 {sim_today.get('win_rate', 0)}%、"
-                f"{sim_today['total_pts']:+.1f} 点"
-                + (f" vs 👤 手动操作：{len(my_closed)} 笔、{my_pts:+.1f} 点" if my_closed else "（手动无平仓）")
-                + ("——差距就是纪律的价格" if my_closed and my_pts is not None and my_pts < sim_today["total_pts"] else "")
+                f"【昨日模拟与实盘（并列事实）】🤖 系统模拟：{sim_today['count']} 笔、胜率 {sim_today.get('win_rate', 0)}%、"
+                f"平均每笔 {sim_today.get('avg_ret_pct'):+.2f}%"
+                + (f"；👤 你的实盘：{len(my_closed)} 笔、合计 {sum(my_y):+,.0f} 元" if my_y else "；你的实盘当日无平仓")
             )
     except Exception:
         pass
@@ -10472,13 +11096,12 @@ async def _generate_report() -> str:
         for t in y_closed:
             exit_moods[t.get("exit_mood") or "未定性"] = exit_moods.get(t.get("exit_mood") or "未定性", 0) + 1
         y_blocked = sum(1 for g in _load_gate_log() if _d_of(g.get("ts")) == yd)
-        y_pts = sum(float(t["result_pts"]) for t in y_closed if t.get("result_pts") is not None)
+        y_yuan = [y for y in (_t_yuan(t) for t in y_closed) if y is not None]
         if y_open or y_closed or y_blocked:
             mood_txt = "、".join(f"{k} {v} 笔" for k, v in exit_moods.items()) or "无"
             parts.append(
                 f"【昨日执行回顾】开仓 {len(y_open)} 笔（强行违规 {y_forced}）；闸门拦截 {y_blocked} 次；"
-                f"平仓 {len(y_closed)} 笔（{mood_txt}），当日已实现 {y_pts:+.0f} 点"
-                + ("——拦截全部放弃，纪律连胜保持 ✅" if (y_blocked and not y_forced) else "")
+                f"平仓 {len(y_closed)} 笔（{mood_txt}），当日已实现 {sum(y_yuan):+,.0f} 元"
             )
     except Exception:
         pass
@@ -10512,7 +11135,7 @@ async def _generate_report() -> str:
         + f"你是反幻想交易教练。基于以下数据生成{kind}，Markdown 格式：\n"
         f"## 一、市场情绪概览（3-4 句：各品种散户情绪处于什么阶段，外盘与宏观要闻给的情绪基调——要闻只解释情绪来源与跳空风险，不作方向依据）\n"
         f"## 二、分品种博弈要点（每品种 1-2 句：资金方向+散户陷阱+关键价位）\n"
-        f"## 三、实录风控红线（把数据区【实录风控红线】的判定逐条照列——判停品种/减半/失血时段/解禁试炼进度，这是硬规则不是建议，不许改判不许省略）\n"
+        f"## 三、实录风控红线（把数据区【实录风控红线】的判定逐条照列——判停品种/减半/失血时段/沙盒记录进度，这是硬规则不是建议，不许改判不许省略）\n"
         f"## 四、今日纪律（3-5 条：结合持仓、诊断问题与缺陷画像，给出「不做清单」——今天最不该做的是什么；若上下文带缺陷画像，逐条点名对应缺陷）\n"
         f"要求：客观精炼、全文 600 字以内、全部引用具体数值；结尾注明仅供参考。\n\n"
         + "\n\n".join(parts)

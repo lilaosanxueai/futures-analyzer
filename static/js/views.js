@@ -15,7 +15,7 @@
       if (v === "work") { loadDesk(); loadSignalsCard(); }
       if (v === "real") { loadTrades(); loadStats(); fillSymbolReviewOptions(); loadThsSrc(); }
       if (v === "sim") { loadSimTrades(); loadSimStats(); loadVersus(); loadTrial(); }
-      if (v === "persona") { loadFlaws(); loadMineRules(); loadProfileSummary(); loadMoodAndViolation(); loadRiskProfile(); loadMonthly(); loadNotes(); }
+      if (v === "persona") { loadFlaws(); loadMineRules(); loadProfileSummary(); loadNotSupported(); loadRiskProfile(); loadMonthly(); loadNotes(); }
       if (v === "notes") loadNotes(); // 兼容旧入口
     });
   });
@@ -468,93 +468,124 @@ ${(() => {
       ]);
       if (reg && reg.ok) d.regression = reg;
       const o = d.overview || {}, b = d.behavior || {};
+      const sc = d.scope || {};
+      const money = (v) => (v == null ? "--" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString() + " 元");
+      const money1 = (v) => (v == null ? "--" : (v > 0 ? "+" : "") + (+v).toFixed(1) + " 元");
+      const sig = (t) => (t == null ? "" : (Math.abs(t) >= 2 ? "（差距超出统计误差）" : "（差距在统计误差内）"));
+      // 累计盈亏只能用金额：各品种的点值不同（甲醇 10 元/点、PTA 5 元、纯碱 20 元），点数不能相加
       el.innerHTML =
+        '<div class="mini-note" style="margin:0 0 6px">全部真实历史 ' + (sc.n || 0) + " 笔" +
+        (sc.first ? "（" + sc.first + " ～ " + sc.last + "）" : "") + " · 跨品种只按金额合计</div>" +
         '<div class="stat-grid">' +
         '<div class="stat-cell"><div class="sc-v">' + (o.count || 0) + '</div><div class="sc-k">已了结</div></div>' +
         '<div class="stat-cell"><div class="sc-v">' + (o.win_rate == null ? "--" : o.win_rate + "%") + '</div><div class="sc-k">胜率</div></div>' +
-        '<div class="stat-cell"><div class="sc-v ' + pctCls(o.total_pts) + '">' + (o.total_pts == null ? "--" : (o.total_pts > 0 ? "+" : "") + o.total_pts) + '</div><div class="sc-k">累计点数</div></div>' +
-        '<div class="stat-cell"><div class="sc-v">' + (d.open_count || 0) + '</div><div class="sc-k">持仓中</div></div>' +
+        '<div class="stat-cell"><div class="sc-v ' + pctCls(o.total_yuan) + '">' + money(o.total_yuan) + '</div><div class="sc-k">累计盈亏（毛）</div></div>' +
+        '<div class="stat-cell"><div class="sc-v ' + pctCls(o.net_yuan) + '">' + money(o.net_yuan) + '</div><div class="sc-k">扣手续费后</div></div>' +
         "</div>" +
-        (o.total_yuan != null
-          ? '<div class="mini-note" style="margin:6px 0 2px">💰 金额口径（' + (o.yuan_n || 0) + " 笔回报直读）：毛利 <b class=\"" + pctCls(o.total_yuan) + "\">" +
-            (o.total_yuan > 0 ? "+" : "") + o.total_yuan + " 元</b> · 手续费 " + (o.total_fee || 0) + " 元 · <b>净 " +
-            (o.net_yuan == null ? "--" : (o.net_yuan > 0 ? "+" : "") + o.net_yuan) + " 元</b></div>"
-          : "") +
         '<div class="kv-list">' +
-        '<div class="kv"><span class="k">平均盈利 / 平均亏损</span><span class="v">' + fmtNum(o.avg_win, 1) + " / " + fmtNum(o.avg_loss, 1) + " 点</span></div>" +
+        '<div class="kv"><span class="k">均赚 / 均亏</span><span class="v">' + money1(o.avg_win_yuan) + " / " + money1(o.avg_loss_yuan) +
+          (o.avg_win_yuan > 0 && o.avg_loss_yuan < 0
+            ? ' <span class="muted small">（一笔亏损要 ' + (Math.abs(o.avg_loss_yuan) / o.avg_win_yuan).toFixed(1) + " 笔盈利才补回来）</span>" : "") +
+          " · 手续费 " + (o.total_fee == null ? "--" : Math.round(o.total_fee).toLocaleString()) + " 元</span></div>" +
+        (() => {
+          // 持时：不足 30 分钟平掉的 vs 拿过 30 分钟的
+          const h = d.hold;
+          if (!h || !h.short || !h.short.n) return "";
+          const cut = d.hold_cut_min;
+          return '<div class="kv"><span class="k">⌛ 持时</span><span class="v">' +
+            "不到 " + cut + " 分钟平掉的 " + h.short.n + " 笔，均 " + money1(h.short.avg_yuan) + "（合计 " + money(h.short.total_yuan) + "）；" +
+            "拿过 " + cut + " 分钟的 " + h.long.n + " 笔，均 " + money1(h.long.avg_yuan) + "（合计 " + money(h.long.total_yuan) + "）" +
+            sig(d.hold_t) + "</span></div>";
+        })() +
+        (() => {
+          // 同向叠加：开仓那一刻手里已有的同品种同向仓位数 → 这一笔的结果
+          const s = d.stack;
+          if (!s || !s["0"] || !s["0"].n) return "";
+          const lbl = { "0": "空手时开的", "1": "已持 1 笔时开的", "2": "已持 2 笔时开的", "3": "已持 3 笔以上时开的" };
+          return '<div class="kv"><span class="k">🧱 同向叠加</span><span class="v">' +
+            Object.keys(lbl).filter((k) => s[k] && s[k].n).map((k) =>
+              lbl[k] + " " + s[k].n + " 笔，均 " + money1(s[k].avg_yuan) + "（合计 " + money(s[k].total_yuan) + "）").join("；") +
+            sig(d.stack_t) + "</span></div>";
+        })() +
         (() => {
           const tm = d.timing || {};
           if (!tm.n_timed) return "";
+          // 节奏数据只作描述、不标红：按金额算，平仓后快开仓的交易并不比平均更差
           const gapLoss = tm.median_gap_after_loss_min != null
-            ? ' · 亏后再开中位 <b style="' + (tm.median_gap_after_loss_min < 30 ? "color:var(--up)" : "") + '">' + tm.median_gap_after_loss_min + "分</b>" : "";
+            ? " · 亏后再开中位 " + tm.median_gap_after_loss_min + "分" : "";
           return '<div class="kv"><span class="k">⏱ 时间洞察（' + tm.n_timed + ' 笔精确计时）</span><span class="v">' +
             "持时均 " + tm.avg_hold_min + "分（最短 " + tm.min_hold_min + "～最长 " + tm.max_hold_min + "分）" +
             " · 平→再开中位 " + (tm.median_gap_min == null ? "--" : tm.median_gap_min + "分") + gapLoss +
-            (tm.n_reopens_within_10min ? ' · <b style="color:var(--up)">10分钟内再开 ' + tm.n_reopens_within_10min + " 次</b>" : "") +
+            (tm.n_reopens_within_10min ? " · ≤10分钟再开 " + tm.n_reopens_within_10min + " 次" : "") +
             "</span></div>";
         })() +
         (() => {
           // ⏰ 日内盈亏热力钟
           if (!d.clock || !d.clock.length) return "";
-          const best = d.best || {};
-          const worst = d.worst || {};
           const cells = d.clock.map(c => {
             const cls = c.total > 0 ? "num-up" : c.total < 0 ? "num-down" : "muted";
             const wr = c.win_rate || 0;
             const wrBar = '<span style="display:inline-block;width:26px;height:6px;border-radius:2px;background:var(--line-soft);vertical-align:middle;margin-left:3px"><i style="display:block;height:100%;border-radius:2px;width:' + wr + '%;background:' + (c.total > 0 ? "var(--up)" : "var(--down)") + '"></i></span>';
+            // ◆ = 这个钟点的均值离 0 超过 2 倍标准误；没有 ◆ 的钟点，正负都在统计误差内
+            const mark = c.t != null && Math.abs(c.t) >= 2
+              ? '<b title="均值离 0 超过 2 倍标准误：统计上确实在' + (c.total < 0 ? "亏" : "赚") + '">◆</b>' : "";
             return '<span style="margin-right:10px;white-space:nowrap"><b>' + String(c.hour).padStart(2, "0") + "</b>时 " +
-              '<span class="' + cls + '">' + (c.total > 0 ? "+" : "") + c.total + "点</span>" +
+              '<span class="' + cls + '">' + money(c.total) + "</span>" + mark +
               '<span class="muted small">/' + c.n + "笔</span>" + wrBar + "</span>";
           }).join("");
-          return '<div class="kv"><span class="k">⏰ 日内盈亏钟（' + d.total_timed + ' 笔精确计时）</span><span class="v" style="line-height:1.8">' + cells +
-            (best.hour != null ? '<br><b style="color:var(--down)">最赚 ' + String(best.hour).padStart(2, "0") + "时（" + (best.total > 0 ? "+" : "") + best.total + "点）</b>" : "") +
-            (worst.hour != null && worst.hour !== best.hour ? ' · <b style="color:var(--up)">最亏 ' + String(worst.hour).padStart(2, "0") + "时（" + worst.total + "点）</b>" : "") +
+          const marked = (d.clock || []).filter((c) => c.t != null && Math.abs(c.t) >= 2);
+          return '<div class="kv"><span class="k">⏰ 盈亏钟（' + d.total_timed + ' 笔）</span><span class="v" style="line-height:1.9">' + cells +
+            '<br><span class="muted small">' + (marked.length
+              ? "过了检验的钟点：" + marked.map((c) => String(c.hour).padStart(2, "0") + "时 " + money(c.total)).join("、") + "。"
+              : "没有哪个钟点的盈亏超出统计误差。") +
+            "其余钟点的正负都在误差内，别当规律</span></span></div>";
+        })() +
+        (() => {
+          // 📊 连胜/连亏 streak（只报长短；"亏后下一笔"的说法已被成交数据否定，不再列）
+          if (!d.streaks || d.streaks.length < 2) return "";
+          return '<div class="kv"><span class="k">📊 连胜/连亏</span><span class="v">最长连胜 <b style="color:var(--down)">' + d.max_win_streak + '</b> / 连亏 <b style="color:var(--up)">' + d.max_loss_streak + "</b>" +
             "</span></div>";
         })() +
         (() => {
-          // 📊 连胜/连亏 streak
-          if (!d.streaks || d.streaks.length < 2) return "";
-          const al = d.after_loss || {};
-          const alTxt = al.n
-            ? "亏后下一笔均 " + (al.next_avg_pts > 0 ? "+" : "") + al.next_avg_pts + "点 · 胜率 " + al.next_win_rate + "% · 间隔均 " + al.avg_gap_min + "分"
-            : "";
-          return '<div class="kv"><span class="k">📊 连胜/连亏</span><span class="v">最长连胜 <b style="color:var(--down)">' + d.max_win_streak + '</b> / 连亏 <b style="color:var(--up)">' + d.max_loss_streak + "</b>" +
-            (alTxt ? '<br><span class="muted small">' + alTxt + "</span>" : "") +
-            "</span></div>";
+          // 分品种（金额，从亏到赚）
+          const rows = Object.entries(d.by_symbol || {}).sort((a, b) => a[1].total_yuan - b[1].total_yuan);
+          if (!rows.length) return "";
+          return '<div class="kv"><span class="k">🏷 分品种</span><span class="v" style="line-height:1.9">' +
+            rows.map(([s, v]) => esc(s) + ' <span class="' + pctCls(v.total_yuan) + '">' + money(v.total_yuan) + "</span>" +
+              '<span class="muted small">/' + v.count + "笔</span>").join(" · ") + "</span></div>";
         })() +
-        '<div class="kv"><span class="k">散户病计数</span><span class="v">无止损 ' + (b.no_stop || 0) + " · 扛单 " + (b.held_thru_stop || 0) + " · 报复交易 " + (b.revenge || 0) +
-        " · 强行开仓 " + (b.forced || 0) + ' <span style="color:var(--up)">· 闸门拦下 ' + (b.blocked || 0) + "</span></span></div>" +
+        (() => {
+          // 执行记录：只统计"自己记的单"（带计划字段）。成交回报、交割单里没有止损栏，不算"无止损"
+          if (!(b.planned_n || 0) && !(b.blocked || 0)) return "";
+          return '<div class="kv"><span class="k">执行记录</span><span class="v">' +
+            (b.planned_n ? "自己记的单 " + b.planned_n + " 笔：未设止损 " + (b.no_stop || 0) + " · 超过止损才离场 " + (b.held_thru_stop || 0) : "") +
+            " · 强行通过闸门 " + (b.forced || 0) + ' <span style="color:var(--up)">· 闸门累计拦下 ' + (b.blocked || 0) + " 次</span>" +
+            '<br><span class="muted small">期货通成交记录和交割单里没有"止损"这一栏，不参与这几项统计</span></span></div>';
+        })() +
         "</div>" +
         (d.regression && d.regression.this_week && d.regression.this_week.n > 0
           ? (() => {
+              // 周对比只摆事实：一周往往只有几笔，"改善/退步"的箭头是把噪声当趋势；
+              // 跨品种合计用金额（各品种的点不能相加）
               const r = d.regression;
               const tw = r.this_week, lw = r.last_week;
-              const dl = r.deltas || {};
-              const arrow = (v) => v.includes("好") ? '<span style="color:var(--down)">↑</span>'
-                : v.includes("退") ? '<span style="color:var(--up)">↓</span>'
-                : '<span class="muted">→</span>';
-              const rows = [];
-              if (tw.n) rows.push('<div class="kv"><span class="k">📅 本周 vs 上周</span><span class="v">' +
-                tw.n + "笔 " + (tw.total_pts > 0 ? "+" : "") + tw.total_pts + "点" +
-                (lw.n ? ' <span class="muted">vs</span> ' + lw.n + "笔 " + (lw.total_pts > 0 ? "+" : "") + lw.total_pts + "点" : "（上周无）") +
-                (dl.total_pts ? " " + arrow(dl.total_pts) : "") + "</span></div>");
-              if (tw.win_rate != null && lw.win_rate != null) {
-                rows.push('<div class="kv"><span class="k">胜率</span><span class="v">' +
-                  tw.win_rate + "% <span class=\"muted\">vs</span> " + lw.win_rate + "%" +
-                  (dl.win_rate ? " " + arrow(dl.win_rate) : "") + "</span></div>");
-              }
-              if (tw.fast_reopens != null && lw.fast_reopens != null) {
-                rows.push('<div class="kv"><span class="k">快开仓(≤10分)</span><span class="v">' +
-                  tw.fast_reopens + " <span class=\"muted\">vs</span> " + lw.fast_reopens +
-                  (dl.fast_reopens ? " " + arrow(dl.fast_reopens) : "") + "</span></div>");
-              }
-              if (r.verdict) rows.push('<div class="kv"><span class="k">📊 判定</span><span class="v"><b>' + esc(r.verdict) + "</b></span></div>");
-              return rows.join("");
+              const money = (v) => (v > 0 ? "+" : "") + Math.round(v).toLocaleString() + " 元";
+              const body = tw.n + " 笔 " + money(tw.total_yuan || 0) +
+                (tw.win_rate != null ? "，胜率 " + tw.win_rate + "%" : "");
+              const prev = lw.n ? "上周 " + lw.n + " 笔 " + money(lw.total_yuan || 0) +
+                (lw.win_rate != null ? "，胜率 " + lw.win_rate + "%" : "") : "上周无交易";
+              return '<div class="kv"><span class="k">📅 本周 vs 上周</span><span class="v">' + body +
+                '<br><span class="muted small">' + prev + "</span></div>";
             })()
           : "");
+      FA._equitySeries = d.equity || [];
+      FA._equityN = o.count || 0;
     } catch (e) {
       el.innerHTML = '<div class="empty">统计失败：' + esc(e.message) + "</div>";
+      return;
     }
+    // 累计盈亏曲线用统计接口给的序列（完整历史、金额），不用日志列表（只有最近几笔）
+    drawEquity(FA._equitySeries || [], FA._equityN);
     loadFlaws();
   }
 
@@ -565,48 +596,33 @@ ${(() => {
       const d = await api("/api/flaw-profile");
       const flaws = d.flaws || [];
       const saved = d.blocked_count || 0;
-      const savedLine = saved
-        ? '<div class="mini-note" style="margin-bottom:6px;color:var(--up)">🛡️ 闸门已拦下 ' + saved + " 次危险开仓</div>"
-        : "";
+      const sc = d.scope || {};
       if (!flaws.length && !saved) {
-        el.innerHTML = '<div class="empty">暂无交易数据（至少 3 笔）——记录几笔后自动画像</div>';
+        el.innerHTML = '<div class="empty">暂无交易数据（至少 3 笔）——有成交后自动画像</div>';
         return;
       }
-      const fullItem = (f) => {
-        const cls = f.severity >= 70 ? "high" : f.severity >= 45 ? "mid" : "low";
-        return '<div class="flaw-item">' +
-          '<div class="f-head"><b>' + esc(f.name) + "</b>" +
-          '<span class="trap ' + cls + '"><span class="trap-bar"><i style="width:' + Math.min(100, f.severity) + '%"></i></span><span class="trap-num">' + f.severity + "</span></span></div>" +
-          '<div class="f-evi">' + esc(f.evidence) + '</div>' +
-          '<div class="f-anti">💡 ' + esc(f.antidote) + "</div></div>";
-      };
-      // ★ 首屏只留 Top3 紧凑行（名称+严重度），其余折叠
-      const top = flaws.slice(0, 3), rest = flaws.slice(3);
-      const compactRow = (f) => {
-        const cls = f.severity >= 70 ? "high" : f.severity >= 45 ? "mid" : "low";
-        return '<div style="display:flex;align-items:center;gap:8px;padding:3px 0">' +
-          '<b style="flex:1;font-size:13px">' + esc(f.name) + "</b>" +
-          '<span class="trap ' + cls + '"><span class="trap-bar"><i style="width:' + Math.min(100, f.severity) + '%"></i></span><span class="trap-num">' + f.severity + "</span></span></div>";
-      };
-      el.innerHTML = savedLine +
-        top.map(compactRow).join("") +
-        (rest.length ? '<details class="fold"><summary>其余 ' + rest.length + " 维缺陷（点开看证据与解药）</summary>" + rest.map(fullItem).join("") + "</details>" : "");
+      // 不打分：旧版那个 0-100 的"严重度"是占比乘系数凑出来的，看着像测量，其实不是。现在每条都写清样本量。
+      const item = (f) => '<div class="flaw-item">' +
+        '<div class="f-head"><b>' + esc(f.name) + '</b><span class="muted small">' + esc(f.tag) + "</span></div>" +
+        '<div class="f-evi">' + esc(f.evidence) + '</div>' +
+        '<div class="f-anti">💡 ' + esc(f.antidote) + "</div></div>";
+      el.innerHTML =
+        '<div class="mini-note" style="margin-bottom:6px">按 ' + (sc.n || 0) + " 笔真实成交的金额算出" +
+        (sc.first ? "（" + sc.first + " ～ " + sc.last + "）" : "") + "，每条都带样本量，只列过了统计检验的</div>" +
+        (saved ? '<div class="mini-note" style="margin-bottom:6px;color:var(--up)">🛡️ 风险闸门累计拦下 ' + saved + " 次开仓</div>" : "") +
+        flaws.map(item).join("");
     } catch (e) {
       el.innerHTML = '<div class="empty">画像加载失败：' + esc(e.message) + "</div>";
     }
   }
 
-  // 累计点数权益曲线（已平仓单按时间累积——盈亏轨迹一眼看清）
-  function drawEquity(items) {
+  // 累计盈亏曲线（已平仓单按平仓先后累积，单位元——跨品种的点不能相加）
+  function drawEquity(series, nTrades) {
     const cv = $("#equityChart");
     if (!cv) return;
-    const closed = items
-      .filter((t) => t.status === "closed" && t.result_pts != null && t.closed_ts)
-      .sort((a, b) => a.closed_ts - b.closed_ts);
-    if (closed.length < 2) { cv.style.display = "none"; return; }
+    const cums = (series || []).map((p) => p[1]);
+    if (cums.length < 2) { cv.style.display = "none"; return; }
     cv.style.display = "";
-    let cum = 0;
-    const cums = closed.map((t) => (cum += t.result_pts));
     const dpr = window.devicePixelRatio || 1;
     const w = cv.clientWidth || 400, h = 120;
     cv.width = w * dpr; cv.height = h * dpr;
@@ -626,7 +642,7 @@ ${(() => {
     ctx.beginPath(); ctx.moveTo(0, y(0)); ctx.lineTo(w, y(0)); ctx.stroke();
     ctx.fillStyle = mut; ctx.font = "10px sans-serif";
     ctx.fillText("0", 2, y(0) - 3);
-    ctx.fillText(String(Math.round(cums[cums.length - 1])), 2, 10);
+    ctx.fillText(Math.round(cums[cums.length - 1]).toLocaleString(), 2, 10);
     ctx.strokeStyle = cums[cums.length - 1] >= 0 ? up : down;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
@@ -635,7 +651,7 @@ ${(() => {
     ctx.fillStyle = ctx.strokeStyle;
     ctx.beginPath(); ctx.arc(x(cums.length - 1), y(cums[cums.length - 1]), 3, 0, 7); ctx.fill();
     ctx.fillStyle = mut;
-    ctx.fillText("累计点数（" + closed.length + " 笔已平）", 34, h - 4);
+    ctx.fillText("累计盈亏（元，" + (nTrades || cums.length) + " 笔已平）", 34, h - 4);
   }
 
   // 真实/模拟交易拆分：各自独立加载
@@ -671,11 +687,15 @@ ${(() => {
         if (t.date && t.date !== curDay) {
           curDay = t.date;
           const dayItems = shown.filter((x) => x.date === t.date && x.status !== "open");
-          const p = dayItems.reduce((s, x) => s + (x.result_pts || 0), 0);
-          const y = dayItems.reduce((s, x) => s + (x.result_yuan || 0), 0);
+          // 当日小结合计用金额（接口给每笔统一了 yuan / fee；跨品种的点不能相加）
+          const y = dayItems.reduce((s, x) => s + (x.yuan != null ? x.yuan : (x.result_yuan || 0)), 0);
           const f = dayItems.reduce((s, x) => s + (x.fee || 0), 0);
+          const multiSym = new Set(dayItems.map((x) => x.symbol)).size > 1;
+          const p = dayItems.reduce((s, x) => s + (x.result_pts || 0), 0);
           const sumHtml = dayItems.length
-            ? " · " + dayItems.length + " 笔 · <span class='" + cls(p) + "'>" + sgn(p) + " 点</span> · <span class='" + cls(y) + "'>" + sgn(y, 0) + " 元</span> · 费 " + f.toFixed(1) + " 元"
+            ? " · " + dayItems.length + " 笔 · <span class='" + cls(y) + "'>" + sgn(y, 0) + " 元</span>" +
+              (!multiSym ? " <span class='" + cls(p) + "'>（" + sgn(p) + " 点）</span>" : "") +
+              (f ? " · 费 " + f.toFixed(1) + " 元" : "")
             : "";
           rows.push('<tr class="day-sep"><td colspan="8"><b>' + esc(t.date) + "</b>" + sumHtml + "</td></tr>");
         }
@@ -694,9 +714,10 @@ ${(() => {
             (y != null ? '<br><span class="' + cls(y) + ' small">' + sgn(y, 0) + "元</span>" : "") +
             '<br><span class="muted small">@' + fmtNum(t.live.price) + "</span>";
         } else {
+          const y = t.yuan != null ? t.yuan : (t.result_yuan != null ? t.result_yuan : null);
           resHtml = t.result_pts != null
             ? '<span class="' + cls(t.result_pts) + '"><b>' + sgn(t.result_pts) + "点</b></span>" +
-              (t.result_yuan != null ? '<br><span class="' + cls(t.result_yuan) + ' small">' + sgn(t.result_yuan, 0) + "元</span>" : "")
+              (y != null ? '<br><span class="' + cls(y) + ' small">' + sgn(y, 0) + "元</span>" : "")
             : '<span class="muted">--</span>';
         }
         // 持时
@@ -731,7 +752,7 @@ ${(() => {
         (ordered.length > shown.length
           ? '<tr><td colspan="8" style="text-align:center"><button class="link-btn" id="btnTradesMore">📊 加载更多（已显 ' + shown.length + " / " + ordered.length + " 笔）</button></td></tr>"
           : "");
-      drawEquity(d.items || []);
+      drawEquity(FA._equitySeries || [], FA._equityN);
       $$("#tradesBody .link-btn").forEach((b) => {
         if (b.id === "btnTradesMore") return;
         b.addEventListener("click", async () => {
@@ -1083,39 +1104,43 @@ ${(() => {
     } catch (e) { alert("保存失败：" + e.message); }
   });
 
-  // 模拟页：纪律对照（系统 vs 手动，同周期）
+  // 模拟页：模拟引擎与你的实盘并列（同一时间段起）。两边口径不同，不做高低结论：
+  // 模拟跨品种只能比"平均每笔收益率"（点不能加、金额会被原油这类大合约带偏），实盘报金额
   async function loadVersus() {
     const el = $("#versusBody");
     if (!el) return;
     try {
-      const [sim, stats, risk] = await Promise.all([
-        api("/api/auto-sim"),
-        api("/api/trades/stats?source=real"),
+      const sim = await api("/api/auto-sim");
+      const range = (sim.stats || {}).range || {};
+      const since = range.first ? "&since=" + encodeURIComponent(range.first) : "";
+      const [stats, risk] = await Promise.all([
+        api("/api/trades/stats?source=real" + since),
         api("/api/risk-profile"),
       ]);
-      const simToday = (sim.stats || {}).today || {};
+      const tot = (sim.stats || {}).total || {};
       const ov = (stats || {}).overview || {};
-      // 实盘战绩加持③：失血时段人机对照——同一钟点你亏，规则信号亏不亏
+      const money = (v) => (v == null ? "--" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString() + " 元");
+      const pct = (v) => (v == null ? "--" : (v > 0 ? "+" : "") + (+v).toFixed(2) + "%");
+      // 失血时段对照：同一钟点，你的实录（金额）和规则信号（收益率）各自的结果。样本不足 10 笔就只报笔数
       const simHours = {};
       (sim.hour_stats || []).forEach((h) => { simHours[h.hour] = h; });
       const hourRows = (risk.bad_hours || []).map((bh) => {
         const sh = simHours[bh.hour];
-        const simTxt = sh
-          ? '规则信号 ' + sh.n + ' 笔 · 均 <span class="' + (sh.avg > 0 ? "num-up" : "num-down") + '">' + (sh.avg > 0 ? "+" : "") + sh.avg + '点</span>'
-          : "规则信号未在此时段开过仓";
-        const verdict = !sh ? "无样本" : sh.avg > 0 ? "时段没问题，是你的做法有问题" : sh.avg > bh.avg ? "时段偏难，但你亏得更多" : "这个时段本身就是毒";
+        const simTxt = !sh ? "规则信号未在这个钟点开过仓"
+          : sh.n < 10 ? "规则信号 " + sh.n + " 笔（样本不足，不比较）"
+          : "规则信号 " + sh.n + " 笔 · 平均每笔 " + pct(sh.avg_ret_pct);
         return '<div class="flaw-item"><div class="f-head"><b>' + String(bh.hour).padStart(2, "0") + ":00</b> 你的实录 " +
-          bh.n + ' 笔 · 均 <span class="num-down">' + bh.avg + '点</span></div>' +
-          '<div class="f-evi">' + simTxt + '</div>' +
-          '<div class="f-anti">⚖ ' + verdict + "</div></div>";
+          bh.n + " 笔 · 均 " + money(bh.avg_yuan) + "（±" + Math.round(2 * (bh.se || 0)).toLocaleString() + "）</div>" +
+          '<div class="f-evi">' + simTxt + "</div></div>";
       }).join("");
       el.innerHTML =
+        '<div class="mini-note" style="margin-bottom:6px">' + (range.first ? range.first + " 起。" : "") +
+        "模拟和实盘口径不同，只并列、不下高低结论：模拟跨品种只能比平均每笔收益率，实盘报金额</div>" +
         '<div class="kv"><span class="k">🤖 系统模拟</span><span class="v">' +
-        (simToday.count ? simToday.count + ' 笔 · 胜率 ' + simToday.win_rate + '% · <b class="' + (simToday.total_pts > 0 ? "num-up" : "num-down") + '">' + (simToday.total_pts > 0 ? "+" : "") + simToday.total_pts + '点</b>' : "今日无平仓") + "</span></div>" +
-        '<div class="kv"><span class="k">👤 你的操作（真实）</span><span class="v">' +
-        (ov.count ? ov.count + ' 笔 · 胜率 ' + (ov.win_rate != null ? ov.win_rate : "--") + '% · <b class="' + ((ov.total_pts || 0) > 0 ? "num-up" : "num-down") + '">' + ((ov.total_pts || 0) > 0 ? "+" : "") + ov.total_pts + '点</b>' : "无平仓记录") + "</span></div>" +
-        (simToday.count && ov.count ? '<div class="mini-note">差距就是纪律的价格——系统每单必设止损、尾盘强平、从不报复交易</div>' : "") +
-        (hourRows ? '<div style="margin-top:8px"><b>⏰ 失血时段人机对照</b>' + hourRows + "</div>" : "");
+        (tot.count ? tot.count + " 笔 · 胜率 " + tot.win_rate + "% · 平均每笔 " + pct(tot.avg_ret_pct) : "暂无平仓") + "</span></div>" +
+        '<div class="kv"><span class="k">👤 你的实盘（同期）</span><span class="v">' +
+        (ov.count ? ov.count + " 笔 · 胜率 " + (ov.win_rate != null ? ov.win_rate : "--") + "% · 合计 " + money(ov.total_yuan) : "同期无平仓") + "</span></div>" +
+        (hourRows ? '<div style="margin-top:8px"><b>⏰ 失血时段对照</b>' + hourRows + "</div>" : "");
     } catch (e) { /* ignore */ }
   }
 
@@ -1129,15 +1154,17 @@ ${(() => {
       if (!trials.length) { card.classList.add("hidden"); return; }
       card.classList.remove("hidden");
       body.innerHTML =
-        '<div class="mini-note" style="margin-bottom:8px">实盘被 G12 判停的品种，模拟引擎自动纳入试炼（1 手沙盒）。<b>解禁线：≥20 笔闭环 · 累计正期望 · 盈亏比≥0.8</b>——达标后在实盘开仓时的拦截提示会显示"已达解禁标准"。</div>' +
+        '<div class="mini-note" style="margin-bottom:8px">实盘被实录风控判停的品种，规则信号会在模拟沙盒里继续记录（1 手）。<b>这只是规则信号在该品种上的沙盒记录，不是你在这个品种上的优势</b>；记录满 30 笔、且平均每笔收益率高出 0 达 2 倍标准误，才算有统计上的说法。</div>' +
         trials.map((t) => {
-          const pct = Math.min(100, Math.round(t.n / 20 * 100));
+          const pct = Math.min(100, Math.round(t.n / 30 * 100));
           const bar = '<div style="background:var(--panel-2);border-radius:4px;height:10px;margin:6px 0"><div style="width:' + pct + '%;height:100%;border-radius:4px;background:var(--' + (t.total_pts > 0 ? "up" : "warn") + ')"></div></div>';
           return '<div class="flaw-item"><div class="f-head"><b>' + esc(t.symbol) + '</b> ' +
-            (t.ready ? '<span class="badge fatal" style="background:var(--up);border-color:var(--up)">✅ 已达解禁标准</span>'
-              : '还需 ' + t.need + " 笔") + "</div>" + bar +
-            '<div class="f-evi">试炼 ' + t.n + '/20 笔 · 胜率 ' + t.win_rate + '% · 盈亏比 ' + (t.plr == null ? "—" : t.plr) +
-            ' · 累计 <span class="' + (t.total_pts > 0 ? "num-up" : "num-down") + '">' + (t.total_pts > 0 ? "+" : "") + t.total_pts + '点</span></div></div>';
+            (t.ready ? '<span class="badge fatal" style="background:var(--up);border-color:var(--up)">✅ 沙盒记录已达统计标准</span>'
+              : "记录还差 " + t.need + " 笔") + "</div>" + bar +
+            '<div class="f-evi">沙盒 ' + t.n + '/30 笔 · 胜率 ' + t.win_rate + '% · 盈亏比 ' + (t.plr == null ? "—" : t.plr) +
+            " · 平均每笔收益率 " + (t.ret_pct == null ? "—" : (t.ret_pct > 0 ? "+" : "") + (+t.ret_pct).toFixed(2) + "%") +
+            ' · 累计 <span class="' + (t.total_pts > 0 ? "num-up" : "num-down") + '">' + (t.total_pts > 0 ? "+" : "") + t.total_pts + " 点 / " +
+            (t.total_yuan > 0 ? "+" : "") + Math.round(t.total_yuan || 0).toLocaleString() + " 元</span></div></div>";
         }).join("");
     } catch (e) { card.classList.add("hidden"); }
   }
@@ -1152,11 +1179,21 @@ ${(() => {
       body.innerHTML = d.items.map((t) => {
         const isLong = t.direction === "long";
         let pnlHtml;
+        // 单笔的点数只在该品种内有意义，旁边带上折算金额（原油 1 点 1,000 元、甲醇 1 点 10 元）
+        ensureMults();
+        const yuanOf = (pts, sym, lots) => {
+          const m = _mults && _mults[String(sym || "").replace(/0$/, "")];
+          return m ? pts * m * (lots || 1) : null;
+        };
         if (t.status === "open" && t.live) {
           const p = t.live.pnl_pts;
-          pnlHtml = '<span class="' + pctCls(p) + '">' + (p > 0 ? "+" : "") + p + '点</span><br><span class="muted small">@' + fmtNum(t.live.price) + "</span>";
+          const y = yuanOf(p, t.symbol, t.lots);
+          pnlHtml = '<span class="' + pctCls(p) + '">' + (p > 0 ? "+" : "") + p + "点</span>" +
+            (y != null ? '<br><span class="' + pctCls(y) + ' small">' + (y > 0 ? "+" : "") + Math.round(y).toLocaleString() + "元</span>" : "") +
+            '<br><span class="muted small">@' + fmtNum(t.live.price) + "</span>";
         } else if (t.result_pts != null) {
-          pnlHtml = '<span class="' + pctCls(t.result_pts) + '">' + (t.result_pts > 0 ? "+" : "") + t.result_pts + "点</span>";
+          pnlHtml = '<span class="' + pctCls(t.result_pts) + '">' + (t.result_pts > 0 ? "+" : "") + t.result_pts + "点</span>" +
+            (t.yuan != null ? '<br><span class="' + pctCls(t.yuan) + ' small">' + (t.yuan > 0 ? "+" : "") + Math.round(t.yuan).toLocaleString() + "元</span>" : "");
         } else {
           pnlHtml = '<span class="muted">--</span>';
         }
@@ -1215,9 +1252,13 @@ ${(() => {
       const t = st.today || {};
       const tot = st.total || {};
       const fn = st.funnel || {};
+      // 模拟引擎跨品种开单：只能比"平均每笔收益率"（点不能加，金额会被原油这类大合约一个品种带偏）
+      const pct = (v) => (v == null ? "--" : (v > 0 ? "+" : "") + (+v).toFixed(2) + "%");
+      const money = (v) => (v == null ? "--" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString() + " 元");
       el.innerHTML = '<div class="kv-list">' +
-        '<div class="kv"><span class="k">今日战绩</span><span class="v">' + (t.count ? t.count + ' 笔 · 胜率 ' + t.win_rate + '% · <b class="' + (t.total_pts > 0 ? "num-up" : "num-down") + '">' + (t.total_pts > 0 ? "+" : "") + t.total_pts + '点</b>' : "暂无平仓") + "</span></div>" +
-        '<div class="kv"><span class="k">累计战绩</span><span class="v">' + (tot.count ? tot.count + ' 笔 · 胜率 ' + tot.win_rate + '% · <b class="' + (tot.total_pts > 0 ? "num-up" : "num-down") + '">' + (tot.total_pts > 0 ? "+" : "") + tot.total_pts + '点</b>' : "尚无闭环") + "</span></div>" +
+        '<div class="kv"><span class="k">今日战绩</span><span class="v">' + (t.count ? t.count + " 笔 · 胜率 " + t.win_rate + "% · 平均每笔 " + pct(t.avg_ret_pct) : "暂无平仓") + "</span></div>" +
+        '<div class="kv"><span class="k">累计战绩</span><span class="v">' + (tot.count ? tot.count + " 笔 · 胜率 " + tot.win_rate + "% · 平均每笔 " + pct(tot.avg_ret_pct) +
+          ' <span class="muted small">（按 1 手折成金额 ' + money(tot.total_yuan) + "）</span>" : "尚无闭环") + "</span></div>" +
         '<div class="kv"><span class="k">持仓中</span><span class="v">' + (st.open_count || 0) + " 笔</span></div>" +
         (fn.scans ? '<div class="kv"><span class="k">信号漏斗</span><span class="v">' + fn.scans + "扫→" + (fn.resonance || 0) + "共振→" + (fn.opened || 0) + "开</span></div>" : "") +
         '<div class="kv"><span class="k">引擎状态</span><span class="v">' + (d.enabled ? "✅ 运行中" : "⛔ 未启用") + '</span></div></div>';
@@ -1470,7 +1511,7 @@ ${(() => {
   });
 
   // 交易人格分析页
-  // 月度进步曲线：真实记录按月聚合，环比看进退
+  // 月度盈亏（金额）：只并列各月数字，不做环比箭头——月与月之间差几笔大单就会翻转，箭头是把噪声当趋势
   async function loadMonthly() {
     const el = $("#monthlyBody");
     if (!el) return;
@@ -1478,73 +1519,75 @@ ${(() => {
       const d = await api("/api/trades/monthly");
       const ms = d.months || [];
       if (!ms.length) { el.innerHTML = '<div class="empty">暂无已平仓记录</div>'; return; }
-      const maxAbs = Math.max(1, ...ms.map((m) => Math.abs(m.total_pts)));
-      const rows = ms.slice().reverse().map((m, i, arr) => {
-        const prev = arr[i + 1]; // 展示倒序，上一行=上一月
-        const w = Math.max(4, Math.round(Math.abs(m.total_pts) / maxAbs * 72));
-        const bar = '<i class="risk-bar" style="width:' + w + 'px;background:var(--' + (m.total_pts > 0 ? "up" : "down") + ')"></i>';
-        let trend = "";
-        if (prev && prev.total_pts !== m.total_pts) {
-          const better = m.total_pts > prev.total_pts;
-          trend = '<span class="' + (better ? "num-up" : "num-down") + '">' + (better ? "↑" : "↓") + "</span>";
-        }
+      const maxAbs = Math.max(1, ...ms.map((m) => Math.abs(m.total_yuan || 0)));
+      const money = (v) => (v == null ? "—" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString());
+      const rows = ms.slice().reverse().map((m) => {
+        const w = Math.max(4, Math.round(Math.abs(m.total_yuan || 0) / maxAbs * 72));
+        const bar = '<i class="risk-bar" style="width:' + w + 'px;background:var(--' + ((m.total_yuan || 0) > 0 ? "up" : "down") + ')"></i>';
         return "<tr><td><b>" + esc(m.month) + "</b></td><td>" + m.n + "</td>" +
-          '<td style="white-space:nowrap">' + bar + '<span class="' + (m.total_pts > 0 ? "num-up" : "num-down") + '">' +
-          (m.total_pts > 0 ? "+" : "") + m.total_pts + "</span> " + trend + "</td>" +
+          '<td style="white-space:nowrap">' + bar + '<span class="' + ((m.total_yuan || 0) > 0 ? "num-up" : "num-down") + '">' +
+          money(m.total_yuan) + "</span></td><td>" + money(m.net_yuan) + "</td>" +
           "<td>" + m.win_rate + "%</td><td>" + (m.plr == null ? "—" : m.plr) + "</td>" +
           '<td style="color:' + (m.violations ? "var(--danger)" : "var(--muted)") + '">' + (m.violations || 0) + "</td></tr>";
       }).join("");
       el.innerHTML =
-        '<table class="table"><thead><tr><th>月份</th><th>笔数</th><th>累计点</th><th>胜率</th><th>盈亏比</th><th>强行违规</th></tr></thead><tbody>' +
+        '<table class="table"><thead><tr><th>月份</th><th>笔数</th><th>盈亏（元）</th><th>扣费后（元）</th><th>胜率</th><th>盈亏比</th><th>强行违规</th></tr></thead><tbody>' +
         rows + "</tbody></table>" +
-        '<div class="mini-note" style="margin-top:6px">↑↓ 为环比上月（红涨绿跌口径：↑=当月比上月少亏/多赚）</div>';
+        '<div class="mini-note" style="margin-top:6px">金额按各品种点值折算后合计；盈亏比 = 均赚 ÷ 均亏（金额）。只有一两笔的月份别当趋势看</div>';
     } catch (e) { el.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + "</div>"; }
   }
 
-  // 实录风控：历史战绩推导的硬性风控线（品种判停/减、方向禁令、失血时段、报复实绩）
+  // 实录风控：用真实成交按金额推导的风控线（品种判停/减、方向禁令、失血时段）。每条判定都要求均值超出标准误
   async function loadRiskProfile() {
     const el = $("#riskBody");
     if (!el) return;
     try {
       const d = await api("/api/risk-profile");
-      const entries = Object.entries(d.symbols || {}).sort((a, b) => a[1].total - b[1].total);
+      const money = (v) => (v == null ? "--" : (v > 0 ? "+" : "") + Math.round(v).toLocaleString());
+      const entries = Object.entries(d.symbols || {}).sort((a, b) => a[1].total_yuan - b[1].total_yuan);
       const stops = entries.filter(([, v]) => v.verdict === "停");
       const reduces = entries.filter(([, v]) => v.verdict === "减");
-      const winner = entries.filter(([, v]) => v.total > 0).sort((a, b) => b[1].total - a[1].total)[0];
-      const worstHour = (d.bad_hours || []).slice().sort((a, b) => a.total - b.total)[0];
-      const maxAbs = Math.max(1, ...entries.map(([, v]) => Math.abs(v.total)));
+      const badHours = d.bad_hours || [];
+      const maxAbs = Math.max(1, ...entries.map(([, v]) => Math.abs(v.total_yuan || 0)));
 
       // 头条统计块
       const stat = (label, val, cls) =>
         '<div class="risk-stat"><b class="' + (cls || "") + '">' + val + "</b>" + esc(label) + "</div>";
       let statsHtml = "";
-      if (stops.length) statsHtml += stat("判停品种（G12 拦截）", stops.map(([s]) => s).join("、"), "num-down");
-      if (reduces.length) statsHtml += stat("手数减半品种", reduces.length + " 个", "");
-      if (worstHour) statsHtml += stat("最失血时段 " + String(worstHour.hour).padStart(2, "0") + ":00",
-        worstHour.total + " 点/" + worstHour.n + " 笔", "num-down");
-      if (winner) statsHtml += stat("唯一正期望 " + winner[0], "+" + winner[1].total + " 点·盈亏比 " + winner[1].plr, "num-up");
-      const rv = d.revenge || {};
-      statsHtml += stat("报复交易实绩", rv.total + " 点/" + (rv.n || 0) + " 笔", (rv.total || 0) > 0 ? "num-up" : "num-down");
+      if (stops.length) statsHtml += stat("判停品种（开仓拦截）", stops.map(([s]) => s).join("、"), "num-down");
+      if (reduces.length) statsHtml += stat("手数减半品种", reduces.map(([s]) => s).join("、"), "");
+      badHours.forEach((bh) => {
+        statsHtml += stat("失血时段 " + String(bh.hour).padStart(2, "0") + ":00（" + bh.n + " 笔）", money(bh.total_yuan) + " 元", "num-down");
+      });
+      entries.filter(([, v]) => v.n >= 20 && v.t != null && v.t >= 2).forEach(([s, v]) => {
+        statsHtml += stat("合计盈利且超出统计误差 " + s + "（" + v.n + " 笔）", money(v.total_yuan) + " 元", "num-up");
+      });
 
       // 品种表：内嵌条形 + 判定行高亮 + 点击跳品种博弈（★ 低样本 <3 笔折叠）
       const vBadge = (v) => v === "停" ? '<span class="badge fatal">停</span>'
         : v === "减" ? '<span class="badge warn">减半</span>' : '<span class="badge info">留</span>';
       const rowOf = ([s, v]) => {
-        const w = Math.max(4, Math.round(Math.abs(v.total) / maxAbs * 72));
-        const bar = '<i class="risk-bar" style="width:' + w + 'px;background:var(--' + (v.total > 0 ? "up" : "down") + ')"></i>';
+        const tot = v.total_yuan || 0;
+        const w = Math.max(4, Math.round(Math.abs(tot) / maxAbs * 72));
+        const bar = '<i class="risk-bar" style="width:' + w + 'px;background:var(--' + (tot > 0 ? "up" : "down") + ')"></i>';
         const dir = v.dir_ban
           ? '<span style="color:var(--danger)">禁' + (v.dir_ban === "long" ? "多" : "空") + "</span>"
-          : v.long_pts + "/" + v.short_pts;
+          : "多 " + money(v.long_yuan) + "<br>空 " + money(v.short_yuan);
         const rowCls = v.verdict === "停" ? "risk-stop" : v.verdict === "减" ? "risk-reduce" : "";
+        // 均值 ± 2 倍标准误：区间不含 0 才算"统计上确实在亏/在赚"
+        const ci = Math.round(2 * (v.se || 0));
+        const sure = v.t != null && Math.abs(v.t) >= 2;
         return '<tr class="risk-row ' + rowCls + '" data-sym="' + esc(s) + '"><td><b>' + esc(s) + "</b></td><td>" + v.n +
-          '</td><td style="white-space:nowrap">' + bar + '<span class="' + (v.total > 0 ? "num-up" : "num-down") + '">' +
-          (v.total > 0 ? "+" : "") + v.total + "</span></td><td>" + v.win_rate + "%</td><td>" + (v.plr == null ? "—" : v.plr) +
-          "</td><td>" + dir + "</td><td>" + vBadge(v.verdict) + "</td></tr>";
+          '</td><td style="white-space:nowrap">' + bar + '<span class="' + (tot > 0 ? "num-up" : "num-down") + '">' +
+          money(v.total_yuan) + "</span></td><td>" + ((v.avg_yuan || 0) > 0 ? "+" : "") + Math.round(v.avg_yuan || 0) + " ± " + ci +
+          (sure ? "" : ' <span class="muted small" title="区间含 0：这个品种的盈亏还没有超出统计误差">?</span>') +
+          "</td><td>" + v.win_rate + "%</td><td>" + (v.plr == null ? "—" : v.plr) +
+          '</td><td class="small">' + dir + "</td><td>" + vBadge(v.verdict) + "</td></tr>";
       };
       const main = entries.filter(([, v]) => v.n >= 3);
       const minor = entries.filter(([, v]) => v.n < 3);
       const rows = main.map(rowOf).join("") + (minor.length
-        ? '<tr><td colspan="7" style="padding:0"><details class="fold"><summary>低样本品种 ' + minor.length + " 个（不足 3 笔，仅供参考）▾</summary><table class=\"table\"><tbody>" +
+        ? '<tr><td colspan="8" style="padding:0"><details class="fold"><summary>低样本品种 ' + minor.length + " 个（不足 3 笔，仅供参考）▾</summary><table class=\"table\"><tbody>" +
           minor.map(rowOf).join("") + "</tbody></table></details></td></tr>"
         : "");
 
@@ -1552,16 +1595,18 @@ ${(() => {
       const badSet = new Set((d.bad_hours || []).map((h) => h.hour));
       const hMap = {};
       (d.hour_stats || []).forEach((h) => { hMap[h.hour] = h; });
-      const maxH = Math.max(1, ...(d.hour_stats || []).map((h) => Math.abs(h.total)));
+      const maxH = Math.max(1, ...(d.hour_stats || []).map((h) => Math.abs(h.total_yuan || 0)));
       const cells = [];
       for (let h = 0; h < 24; h++) {
         const info = hMap[h];
         const bad = badSet.has(h);
         if (info) {
-          const hh = Math.max(3, Math.round(Math.abs(info.total) / maxH * 40));
+          const hh = Math.max(3, Math.round(Math.abs(info.total_yuan || 0) / maxH * 40));
+          const sure = info.t != null && Math.abs(info.t) >= 2;
           cells.push('<div class="hour-cell' + (bad ? " bad" : "") + '" title="' + String(h).padStart(2, "0") +
-            ":00 · " + info.n + " 笔 · 均 " + info.avg + " · 累计 " + info.total + '">' +
-            '<i class="hour-bar" style="height:' + hh + "px;background:var(--" + (info.total > 0 ? "up" : "down") + ');opacity:' +
+            ":00 · " + info.n + " 笔 · 均 " + money(info.avg_yuan) + " 元 · 累计 " + money(info.total_yuan) + " 元" +
+            (sure ? "（超出统计误差）" : "（在统计误差内）") + '">' +
+            '<i class="hour-bar" style="height:' + hh + "px;background:var(--" + ((info.total_yuan || 0) > 0 ? "up" : "down") + ');opacity:' +
             (bad ? "1" : "0.55") + '"></i><span class="hour-lab">' + (bad ? "⚠" : "") + h + "</span></div>");
         } else {
           cells.push('<div class="hour-cell" title="' + String(h).padStart(2, "0") + ':00 无交易"><span class="hour-lab">' + h + "</span></div>");
@@ -1569,11 +1614,11 @@ ${(() => {
       }
 
       el.innerHTML =
-        '<div class="mini-note" style="margin-bottom:6px">基于 <b>' + d.based_on + '</b> 笔已平仓真实记录自动推导 · 开仓时 G12/G13 自动执行 · 点击品种行进入该品种博弈分析</div>' +
+        '<div class="mini-note" style="margin-bottom:6px">基于 <b>' + d.based_on + '</b> 笔真实成交、按金额推导 · "±"是均值的 2 倍标准误，带 ? 的品种区间含 0（还没超出统计误差） · 点击品种行进入该品种分析</div>' +
         '<div class="risk-stats">' + statsHtml + "</div>" +
-        '<table class="table"><thead><tr><th>品种</th><th>笔数</th><th>累计点</th><th>胜率</th><th>盈亏比</th><th>多/空点数</th><th>判定</th></tr></thead><tbody>' +
-        (rows || '<tr><td colspan="7" class="empty">无数据</td></tr>') + "</tbody></table>" +
-        '<div style="margin-top:10px"><b>⏰ 24 小时盈亏分布</b><span class="muted small">（条高=累计点数·红盈绿亏·⚠=G13 拦截时段，悬停看明细）</span>' +
+        '<table class="table"><thead><tr><th>品种</th><th>笔数</th><th>累计盈亏（元）</th><th>均/笔（±95%）</th><th>胜率</th><th>盈亏比</th><th>多/空（元）</th><th>判定</th></tr></thead><tbody>' +
+        (rows || '<tr><td colspan="8" class="empty">无数据</td></tr>') + "</tbody></table>" +
+        '<div style="margin-top:10px"><b>⏰ 24 小时盈亏分布</b><span class="muted small">（条高=累计金额 · 红盈绿亏 · ⚠=拦截时段，悬停看明细）</span>' +
         '<div class="hour-strip">' + cells.join("") + "</div></div>" +
         '<details class="fold" style="margin-top:6px"><summary>判定规则 ▾</summary><div class="mini-note">' +
         esc(d.rules.stop + "；" + d.rules.reduce + "；" + d.rules.dir_ban + "；" + d.rules.bad_hour) + "</div></details>";
@@ -1591,12 +1636,11 @@ ${(() => {
       const d = await api("/api/mine-rules");
       const rules = d.rules || [];
       el.innerHTML = rules.length
-        ? '<details class="fold"><summary>挖出 ' + rules.length + " 条个性化规则（点开看证据与动作）</summary>" +
-          rules.map((r) =>
-            '<div class="flaw-item"><div class="f-head"><b>' + esc(r.rule.slice(0, 50)) + "</b></div>" +
+        ? rules.map((r) =>
+            '<div class="flaw-item"><div class="f-head"><b>' + esc(r.rule) + "</b></div>" +
             '<div class="f-evi">' + esc(r.evidence) + '</div>' +
-            '<div class="f-anti">💡 ' + esc(r.action) + "</div></div>").join("") + "</details>"
-        : '<div class="empty">记录不足 5 笔——记录几笔后自动挖掘</div>';
+            '<div class="f-anti">💡 ' + esc(r.action) + "</div></div>").join("")
+        : '<div class="empty">成交记录不足 30 笔，或还没有哪一组的差距超出统计误差——没有就不硬凑</div>';
     } catch (e) { el.innerHTML = '<div class="empty">加载失败</div>'; }
     const eq = $("#exitQBody");
     if (eq) {
@@ -1644,48 +1688,20 @@ ${(() => {
   }
 
 
-  // 交易人格分析页：情绪画像 + 违规成绩单
-  async function loadMoodAndViolation() {
-    const moodEl = $("#moodBody");
-    const violEl = $("#violationBody");
-    if (!moodEl || !violEl) return;
+  // 交易人格分析页：核对过、不成立的说法。
+  // 旧版这里是"情绪画像 + 违规成绩单"：成交回报里没有情绪字段（永远"暂无"），也不经过开仓闸门
+  // （所以永远显示"零违规——继续保持"，其实只是闸门根本不在环路里）——两块都是摆设。
+  async function loadNotSupported() {
+    const el = $("#nsBody");
+    if (!el) return;
     try {
-      const [tradesR, statsR] = await Promise.all([
-        api("/api/trades?source=real"),
-        api("/api/trades/stats?source=real"),
-      ]);
-      const items = tradesR.items || [];
-      const b = statsR.behavior || {};
-      // 情绪画像
-      const moodGroups = {};
-      items.forEach((t) => {
-        if (t.get) return;
-        if (t.mood && t.result_pts != null) {
-          moodGroups[t.mood] = moodGroups[t.mood] || [];
-          moodGroups[t.mood].push(t.result_pts);
-        }
-      });
-      const moodRows = Object.entries(moodGroups).sort((a, b) =>
-        a[1].reduce((x, y) => x + y, 0) - b[1].reduce((x, y) => x + y, 0));
-      moodEl.innerHTML = moodRows.length
-        ? moodRows.map(([mo, pts]) => {
-            const total = pts.reduce((x, y) => x + y, 0);
-            const wr = pts.filter((p) => p > 0).length / pts.length * 100;
-            return '<div class="kv"><span class="k">' + esc(mo) + " " + pts.length + ' 笔</span><span class="v"><b class="' + (total > 0 ? "num-up" : "num-down") + '">' + (total > 0 ? "+" : "") + total.toFixed(0) + '</b> 点 · 胜率 ' + wr.toFixed(0) + "%</span></div>";
-          }).join("") + '<div class="mini-note">按累计点数升序——最伤钱的情绪在最上</div>'
-        : '<div class="empty">暂无带情绪标记的平仓记录</div>';
-      // 违规成绩单
-      const forced = items.filter((t) => (t.violation || []).length && t.result_pts != null);
-      const clean = items.filter((t) => !(t.violation || []).length && t.result_pts != null);
-      const mini = (arr) => arr.length
-        ? arr.length + " 笔 · 胜率 " + (arr.filter((t) => t.result_pts > 0).length / arr.length * 100).toFixed(0) + "% · " +
-          (arr.reduce((x, t) => x + t.result_pts, 0) > 0 ? "+" : "") + arr.reduce((x, t) => x + t.result_pts, 0).toFixed(0) + " 点"
-        : "0 笔";
-      violEl.innerHTML = (forced.length || clean.length)
-        ? '<div class="kv"><span class="k">🚫 强行通过闸门</span><span class="v"><b class="num-down">' + mini(forced) + "</b></span></div>" +
-          '<div class="kv"><span class="k">✅ 听劝的正常单</span><span class="v">' + mini(clean) + "</span></div>" +
-          (forced.length ? '<div class="mini-note">数字不会说谎——闸门拦的就是统计上最亏钱的模式</div>' : '<div class="mini-note" style="color:var(--up)">零违规——继续保持</div>')
-        : '<div class="empty">暂无已平仓数据</div>';
+      const d = await api("/api/flaw-profile");
+      const ns = d.not_supported || [];
+      el.innerHTML = ns.length
+        ? '<div class="mini-note" style="margin-bottom:6px">这些以前被系统当成你的"毛病"。用全部成交按金额核对后，两组差距在统计误差内，不成立：</div>' +
+          ns.map((x) => '<div class="flaw-item"><div class="f-head"><b style="color:var(--muted)">' + esc(x.claim) + '</b></div>' +
+            '<div class="f-evi">' + esc(x.finding) + "</div></div>").join("")
+        : '<div class="empty">目前没有需要否定的说法</div>';
     } catch (e) { /* ignore */ }
   }
 
@@ -1778,7 +1794,8 @@ ${(() => {
     FA._lastTradeReview = null;
     try {
       const d = await api("/api/symbol-review/" + encodeURIComponent(sym));
-      body.innerHTML = '<div class="mini-note" style="margin-bottom:8px">品种 ' + esc(d.symbol) + " · " + d.trades + ' 笔 · 累计 <b class="' + (d.total_pts > 0 ? "num-up" : "num-down") + '">' + (d.total_pts > 0 ? "+" : "") + d.total_pts + " 点</b></div>" + md(d.report);
+      body.innerHTML = '<div class="mini-note" style="margin-bottom:8px">品种 ' + esc(d.symbol) + " · " + d.trades + ' 笔 · 累计 <b class="' + (d.total_yuan > 0 ? "num-up" : "num-down") + '">' + (d.total_yuan > 0 ? "+" : "") + Math.round(d.total_yuan || 0).toLocaleString() + " 元</b>" +
+        ' <span class="muted small">（' + (d.total_pts > 0 ? "+" : "") + d.total_pts + " 点）</span></div>" + md(d.report);
       FA._lastTradeReview = d;
     } catch (e) {
       body.innerHTML = '<span style="color:var(--danger)">生成失败：' + esc(e.message) + "</span>";
@@ -1915,11 +1932,21 @@ ${(() => {
         return '<span class="badge neutral">观望 ' + conf + "</span>";
       };
       const accBadge = (it) => {
+        // 只陈述样本量和区间。"显著差于抛硬币"的标签由后端给出（样本 ≥20 且区间上沿 <50%）；
+        // 旧版"≥5 个样本、命中率<30% 就叫反指"是在拿噪声下结论。
         let s = "";
-        if (it.anti) s += ' <span style="color:var(--up);font-weight:700" title="信号引擎在此品种命中率<30%——反指！">🚫反指' + it.sym_acc + "</span>";
-        else if (it.sym_acc) s += ' <span class="muted small" title="信号引擎在该品种的历史命中率">🎯' + it.sym_acc + "</span>";
-        if (it.calibrated != null && it.calibrated < it.confidence - 15) {
-          s += ' <span style="color:var(--warn);font-size:10px" title="该置信度区间实际命中率仅' + it.calibrated + '%——引擎在此区间过度自信">⚡实际' + it.calibrated + "%</span>";
+        if (it.sym_acc) {
+          const ci = it.sym_ci ? "，95% 区间 " + it.sym_ci[0] + "–" + it.sym_ci[1] + "%" : "";
+          const tip = it.anti
+            ? "引擎在此品种的历史命中率显著差于抛硬币（" + it.sym_acc + ci + "）——这里的信号不要当依据"
+            : "引擎在此品种的历史命中 " + it.sym_acc + ci + "；样本少时区间很宽，说明不了什么";
+          s += it.anti
+            ? ' <span style="color:var(--up);font-weight:700" title="' + esc(tip) + '">⚠️' + it.sym_acc + "</span>"
+            : ' <span class="muted small" title="' + esc(tip) + '">🎯' + it.sym_acc + "</span>";
+        }
+        if (it.calibrated != null && it.calibrated <= it.confidence - 20) {
+          s += ' <span style="color:var(--warn);font-size:10px" title="这个置信度档位的历史命中只有 ' + it.calibrated +
+            '%——引擎在这一档明显高估自己">实测' + it.calibrated + "%</span>";
         }
         return s;
       };

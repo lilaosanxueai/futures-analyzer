@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>期货心理博弈分析</title>
 <script>try{var T=["default","light","warm","cool","mint","cream","dark"];var t=localStorage.getItem("fa_theme");if(t==="dark")document.documentElement.setAttribute("data-theme","dark");else if(t&&T.indexOf(t)>=0&&t!=="default"&&t!=="light")document.documentElement.setAttribute("data-theme",t);else if(t&&T.indexOf(t)<0)localStorage.removeItem("fa_theme")}catch(e){}</script>
-<link rel="stylesheet" href="/static/style.css?v=20261122b">
+<link rel="stylesheet" href="/static/style.css?v=20261128d">
 </head>
 <body>
 
@@ -191,11 +191,11 @@
           <div style="padding:0 14px 10px"><button class="btn ghost sm" id="btnSimBt2">📊 策略回测</button></div>
         </div>
         <div class="card">
-          <div class="card-head"><h2>⚖ 纪律对照 <span class="muted small">同周期战绩对比</span></h2></div>
+          <div class="card-head"><h2>⚖ 模拟与实盘 <span class="muted small">同一时间段并列 · 口径不同不做高低结论</span></h2></div>
           <div id="versusBody" style="padding:8px 14px"><div class="empty">加载中…</div></div>
         </div>
         <div class="card hidden" id="trialCard">
-          <div class="card-head"><h2>🎯 解禁试炼场 <span class="muted small">实盘判停品种 → 模拟重建优势</span></h2></div>
+          <div class="card-head"><h2>🎯 判停品种的沙盒记录 <span class="muted small">规则信号的表现 · 不等于你在这个品种上的优势</span></h2></div>
           <div id="trialBody" style="padding:10px 14px"><div class="empty">加载中…</div></div>
         </div>
 
@@ -219,7 +219,7 @@
       <div class="trades-left">
         <div class="card">
           <div class="card-head">
-            <h2>👤 交易画像 <span class="muted small">真实记录提炼 · AI 记忆 + 缺陷 + 规则</span></h2>
+            <h2>👤 交易画像 <span class="muted small">真实成交提炼 · 按金额 · 只列过了统计检验的</span></h2>
             <div class="head-actions">
               <button class="btn ghost sm" id="btnPfSynthesize2">🧠 综合画像</button>
               <button class="btn ghost sm" id="btnShieldWeekly">📋 盾周报</button>
@@ -231,10 +231,10 @@
             <button class="btn ghost sm" id="btnPfLesson2">添加</button>
           </div>
           <div class="sec-divider"></div>
-          <div class="sec-title">🐑 11 维缺陷判定</div>
+          <div class="sec-title">🧭 行为画像 <span class="muted small">只列数据支持的</span></div>
           <div id="flawBody" style="padding:6px 14px 10px"><div class="empty">加载中…</div></div>
           <div class="sec-divider"></div>
-          <div class="sec-title">📋 从你的交易挖出的规则</div>
+          <div class="sec-title">📋 从你的成交里挖出、过了统计检验的模式</div>
           <div id="mineBody" style="padding:6px 14px 10px"><div class="empty">加载中…</div></div>
         </div>
       <div class="card">
@@ -274,21 +274,18 @@
 
       <div class="trades-right">
         <div class="card">
-          <div class="card-head"><h2>🛡️ 品种交易数据 <span class="muted small">实录风控 → G12/G13 硬性拦截线</span></h2></div>
+          <div class="card-head"><h2>🛡️ 品种交易数据 <span class="muted small">实录风控 · 按金额 + 统计显著性判定</span></h2></div>
           <div id="riskBody" style="padding:10px 14px"><div class="empty">加载中…</div></div>
         </div>
         <div class="card">
-          <div class="card-head"><h2>📈 成长与纪律 <span class="muted small">月度曲线 · 出场 · 情绪 · 违规</span></h2></div>
+          <div class="card-head"><h2>📈 月度与出场 <span class="muted small">月度盈亏 · 出场分档 · 已否定的说法</span></h2></div>
           <div id="monthlyBody" style="padding:10px 14px"><div class="empty">加载中…</div></div>
           <div class="sec-divider"></div>
-          <div class="sec-title">🚪 出场质量</div>
+          <div class="sec-title">🚪 出场分档 <span class="muted small">按每笔自己的收益率，与品种无关</span></div>
           <div id="exitQBody" style="padding:6px 14px 10px"><div class="empty">加载中…</div></div>
           <div class="sec-divider"></div>
-          <div class="sec-title">🎭 情绪画像</div>
-          <div id="moodBody" style="padding:6px 14px 10px"><div class="empty">加载中…</div></div>
-          <div class="sec-divider"></div>
-          <div class="sec-title">🏆 违规成绩单</div>
-          <div id="violationBody" style="padding:6px 14px 10px"><div class="empty">加载中…</div></div>
+          <div class="sec-title">✅ 核对过、不成立的说法</div>
+          <div id="nsBody" style="padding:6px 14px 10px"><div class="empty">加载中…</div></div>
         </div>
         
       </div>
@@ -464,7 +461,7 @@
         <button class="btn primary" id="btnTradeReviewGo">生成复盘</button>
         <button class="btn" id="btnTradeReviewSave">☁ 存飞书</button>
       </div>
-      <div id="tradeReviewBody" class="markdown-body" style="margin-top:10px"><span class="muted">先「📥 导入交割单」，这里会基于真实成交生成行为模式复盘（胜率/盈亏比/持时对比/报复交易检测）。</span></div>
+      <div id="tradeReviewBody" class="markdown-body" style="margin-top:10px"><span class="muted">基于全部真实成交（按金额）生成复盘：亏损集中在哪（品种 / 方向 / 钟点 / 持时 / 叠加仓位）、过了统计检验的发现、已否定的说法、改进建议。</span></div>
     </div>
   </div>
 </div>
@@ -498,8 +495,8 @@
   </div>
 </div>
 
-<script src="/static/js/base.js?v=20261122b"></script>
-<script src="/static/js/views.js?v=20261122b"></script>
-<script src="/static/js/chat.js?v=20261122b"></script>
+<script src="/static/js/base.js?v=20261128d"></script>
+<script src="/static/js/views.js?v=20261128d"></script>
+<script src="/static/js/chat.js?v=20261128d"></script>
 </body>
 </html>

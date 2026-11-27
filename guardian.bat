@@ -1,20 +1,18 @@
 @echo off
+set "SYS=%SystemRoot%\System32"
+rem ---- single instance: refuse if a guardian already exists (checked BEFORE setting our own title).
+rem ---- No lock files: a stale lock dir once blocked every restart for the rest of the day.
+rem ---- Absolute tool paths: Git's GNU "find" on PATH once made this check misfire.
+%SYS%\tasklist.exe /V /FI "IMAGENAME eq cmd.exe" /FO CSV /NH 2>nul | %SYS%\find.exe /I "FuturesAnalyzer Guardian" >nul
+if not errorlevel 1 exit /b 0
 title FuturesAnalyzer Guardian
 cd /d "C:\Users\10166\.agents\skills\futures-analyzer"
 
-rem ---- 单实例锁：mkdir 原子性，日期做名防陈旧锁（每天最多一个守护） ----
-set "LOCKDIR=%TEMP%\fa_guardian_lock_%date:~0,4%%date:~5,2%%date:~8,2%"
-md "%LOCKDIR%" 2>nul
-if errorlevel 1 (
-  echo guardian already running today - exit
-  exit /b 0
-)
-
 :loop
-rem Port 8300 already listening? -> recheck in 5 min
-powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 8300 -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
+rem Port 8300 already listening? -> recheck every 60s (a watchdog that needs 5 min to notice a crash is not one)
+%SYS%\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 8300 -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
 if %errorlevel%==0 (
-  timeout /t 300 /nobreak >nul
+  %SYS%\ping.exe -n 61 127.0.0.1 >nul
   goto loop
 )
 
@@ -25,5 +23,5 @@ rem Start server with absolute python path; when it exits, restart in 5s
 echo [%date% %time%] starting server >> server.log
 "C:\Users\10166\.agents\skills\futures-analyzer\.venv\Scripts\python.exe" "C:\Users\10166\.agents\skills\futures-analyzer\app.py" >> server.log 2>&1
 echo [%date% %time%] server exited, restarting in 5s >> server.log
-timeout /t 5 /nobreak >nul
+%SYS%\ping.exe -n 6 127.0.0.1 >nul
 goto loop

@@ -542,7 +542,7 @@
           (fn.funding || 0) + "顺资→" + (fn.opened || 0) + "开" + (fn.gate_blocked ? "（闸拦" + fn.gate_blocked + "）" : "") + "</span>" : "";
         simLine = '<div class="mini-note" style="grid-column:1/-1;display:flex;flex-direction:column;gap:2px">' +
           '<span>🤖 自动模拟 <label style="cursor:pointer"><input type="checkbox" id="simToggle"' + (sim.enabled ? " checked" : "") + '> 启用</label>' +
-          (t.count ? ' 今日 ' + t.count + ' 笔 · 胜率 ' + t.win_rate + '% · <b class="' + (t.total_pts > 0 ? "num-up" : t.total_pts < 0 ? "num-down" : "") + '">' + (t.total_pts > 0 ? "+" : "") + t.total_pts + '点</b>' : "（今日暂无平仓）") +
+          (t.count ? ' 今日 ' + t.count + " 笔 · 胜率 " + t.win_rate + "% · 平均每笔 " + (t.avg_ret_pct > 0 ? "+" : "") + (+t.avg_ret_pct || 0).toFixed(2) + "%" : "（今日暂无平仓）") +
           ' <span class="muted">持仓 ' + (st.open_count || 0) + "</span>" + fnTxt +
           ' <a class="link-btn" id="simBtBtn">📊 策略回测</a></span>' +
           '<div id="simBtBody" class="hidden" style="margin-top:4px"></div></div>';
@@ -629,7 +629,9 @@
         }
       }
       chips.push('持仓 <b' + (d.positions ? ' class="pb-pos"' : "") + ">" + (d.positions || 0) + "</b>");
-      chips.push('今日 <b class="' + pc(dy.total_pnl || 0) + '">' + sg(dy.total_pnl || 0) + "点</b>" +
+      // 今日盈亏显示金额（各品种点值不同，点数不能相加）
+      const dyYuan = dy.total_yuan != null ? dy.total_yuan : null;
+      chips.push('今日 <b class="' + pc(dyYuan || 0) + '">' + (dyYuan == null ? "--" : sg(Math.round(dyYuan)) + " 元") + "</b>" +
         '<span class="muted small">(' + (dy.trades_today || 0) + "笔)</span>");
       if (d.heat_pct != null && d.heat_pct > 0) {
         const hCls = d.heat_pct >= 10 ? "pb-danger" : d.heat_pct >= 5 ? "pb-warn" : "";
@@ -677,11 +679,15 @@
           svg += "</svg>";
           const chgPct = ec.range_pct || 0;
           const ddTxt = dd < -1 ? ' · 回撤 <b style="color:var(--up)">' + dd + "%</b>" : "";
+          // 采样只在期货通开着、盾读到账户权益时才有——必须带上"数据截至"，超过一个交易日没更新就标出来
+          const asofTxt = ec.asof
+            ? ' <span class="muted small"' + (ec.stale ? ' style="color:var(--warn)"' : "") + ">数据截至 " + ec.asof +
+              (ec.stale ? "（已过期）" : "") + "</span>" : "";
           const div = document.createElement("div");
           div.innerHTML = '<div style="padding:2px 0 6px;font-size:11px" title="峰值 ' + ec.peak.toLocaleString() + '">' +
-            '<span class="muted">📈 权益</span> <b>' + ec.last.toLocaleString() + "</b>" +
+            '<span class="muted">📈 权益' + (ec.stale ? "（旧数据）" : "") + '</span> <b>' + ec.last.toLocaleString() + "</b>" +
             ' <span class="' + (chgPct >= 0 ? "num-down" : "num-up") + '">' + (chgPct >= 0 ? "+" : "") + chgPct + "%</span>" +
-            ' <span class="muted">(' + ec.points.length + "点)</span>" + ddTxt + "</div>" + svg;
+            ' <span class="muted">(' + ec.points.length + "点)</span>" + ddTxt + asofTxt + "</div>" + svg;
           const old = document.getElementById("eqSpark");
           if (old) old.remove();
           div.id = "eqSpark";

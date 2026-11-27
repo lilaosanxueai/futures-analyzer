@@ -468,10 +468,11 @@ details.fold > *:not(summary) { animation: foldIn .18s ease; }
 .psych-cols { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px; }
 @media (max-width: 1100px) { .psych-cols { grid-template-columns: 1fr; } }
 .kv-list { padding: 8px 14px 12px; }
-.kv-list .kv { display: flex; justify-content: space-between; padding: 4px 0; font-size: 13px; border-bottom: 1px dashed var(--line-soft); }
+.kv-list .kv { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; font-size: 13px; border-bottom: 1px dashed var(--line-soft); }
 .kv-list .kv:last-child { border-bottom: none; }
-.kv-list .k { color: var(--muted); }
-.kv-list .v { color: var(--text); font-variant-numeric: tabular-nums; text-align: right; }
+/* 标签不参与压缩（窄屏下长内容会把标签挤成一字一行），数值区可换行 */
+.kv-list .k { color: var(--muted); flex: 0 0 auto; white-space: nowrap; }
+.kv-list .v { color: var(--text); font-variant-numeric: tabular-nums; text-align: right; flex: 1 1 auto; min-width: 0; }
 
 .warning-box {
   background: color-mix(in srgb, var(--danger) 7%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);

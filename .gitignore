@@ -22,3 +22,7 @@ shield_state.json
 signal_track.json
 equity_history.json
 ths_fills.json
+app.log
+app_old.log
+_*.py
+trader_profile.json.bak-*
