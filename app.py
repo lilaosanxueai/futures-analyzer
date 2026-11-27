@@ -2663,11 +2663,28 @@ def _equity_day_start(td: str) -> Optional[float]:
     return None
 
 
+def _equity_last(max_age_days: int = 7) -> Optional[float]:
+    """最近一次权益采样（元），太久（默认 7 天）就不采信。期货通还没连上时，用它当风险计算的基数。"""
+    try:
+        eq_file = BASE_DIR / "equity_history.json"
+        if not eq_file.exists():
+            return None
+        hist = json.loads(eq_file.read_text(encoding="utf-8"))
+        if not hist or not hist[-1].get("ts"):
+            return None
+        if time.time() * 1000 - hist[-1]["ts"] > max_age_days * 86400 * 1000:
+            return None
+        return float(hist[-1]["equity"])
+    except Exception:
+        return None
+
+
 def _today_pnl_yuan(trades: list, today: str) -> tuple:
     """今日盈亏（元）→ (盈亏, 计算基数权益, 口径)。
     优先用真实权益变化（当日第一个采样 → 现在，含手续费和系统没看到的成交）；
     当天没有采样，就把今天已平的单子逐笔折成元再合计——跨品种的点不能直接加。
-    基数 = 当日起始权益；取不到时退回手填的 account_size，再退回当前权益（都可能为 0，调用方要判）。"""
+    基数 = 当日起始权益；取不到时退回手填的 account_size，再退回当前权益，最后退回最近一次采样（7 天内）。
+    都没有才是 0，调用方要判。"""
     eq_now = float((THS_SYNC.get("account") or {}).get("equity") or 0)
     eq_start = _equity_day_start(today)
     if eq_now > 0 and eq_start:
@@ -2678,7 +2695,8 @@ def _today_pnl_yuan(trades: list, today: str) -> tuple:
             y = _t_yuan(t)
             if y is not None:
                 realized += y
-    base = float(load_config()["discipline"].get("account_size") or 0) or eq_start or eq_now
+    eq_last = _equity_last()
+    base = (float(load_config()["discipline"].get("account_size") or 0) or eq_start or eq_now or eq_last or 0.0)
     return realized, base, "按逐笔金额合计"
 
 
@@ -2759,24 +2777,10 @@ async def behavior_streaks():
                     key=lambda t: t["ts"])
     if len(closed) < 3:
         return {"ok": True, "streaks": [], "after_loss": {}, "after_win": {}, "note": "≥3 笔出 streak"}
-    # streak 检测（按平仓先后，单笔正负与单位无关）
+    # streak 检测（按平仓先后；平推的单子跳过，见 _streak_stats）
     by_close = sorted(closed, key=lambda t: t["closed_ts"])
-    streaks = []
-    cur_type = None
-    cur_len = 0
-    cur_yuan = 0.0
-    for t in by_close:
-        y = _t_yuan(t)
-        typ = "W" if y > 0 else "L"
-        if typ == cur_type:
-            cur_len += 1
-            cur_yuan += y
-        else:
-            if cur_type:
-                streaks.append({"type": cur_type, "len": cur_len, "yuan": round(cur_yuan, 1)})
-            cur_type, cur_len, cur_yuan = typ, 1, y
-    if cur_type:
-        streaks.append({"type": cur_type, "len": cur_len, "yuan": round(cur_yuan, 1)})
+    _st = _streak_stats([_t_yuan(t) or 0 for t in by_close])
+    streaks = _st["streaks"]
     # 亏后/赚后下一笔（按开仓先后；每笔只归一次）
     buckets = {"L": [], "W": []}
     gaps = []
@@ -2800,8 +2804,8 @@ async def behavior_streaks():
 
     return {
         "ok": True, "streaks": streaks[-20:],
-        "max_win_streak": max((s["len"] for s in streaks if s["type"] == "W"), default=0),
-        "max_loss_streak": max((s["len"] for s in streaks if s["type"] == "L"), default=0),
+        "max_win_streak": _st["max_win"],
+        "max_loss_streak": _st["max_loss"],
         "after_loss": dict(_after(buckets["L"]),
                            avg_gap_min=round(sum(gaps) / len(gaps), 1) if gaps else None),
         "after_win": _after(buckets["W"]),
@@ -4006,6 +4010,36 @@ FUND_TTL = 3600.0        # 成功 1 小时
 FUND_NEG_TTL = 600.0     # 空/失败 10 分钟负缓存
 _EM_NAME_SKIP = {"SC", "EC", "LU", "NR", "IM", "IF", "IH", "IC", "T", "TF", "TS", "TL", "AU", "AG"}
 
+# 生意社现货价格表是全市场一张、按日期取。按日期全局缓存，别每个品种各拉一遍：
+# akshare 内部对没数据的日期还会重试 5 次，旧版 8 个自选 × 2 个还没发布的日期 = 80 次失败请求，每 10 分钟来一轮。
+_SPOT_TABLE_CACHE: dict[str, tuple[float, Optional[object]]] = {}
+_SPOT_LOCK: Optional[asyncio.Lock] = None
+SPOT_OK_TTL = 6 * 3600.0            # 取到的表 6 小时内复用（过去的日期根本不会再变）
+SPOT_NEG_TTL_TODAY = 1800.0         # 当天没数据：半小时后再试（可能只是还没发布）
+SPOT_NEG_TTL_PAST = 24 * 3600.0     # 过去的日期没数据：一天内不再试
+
+
+async def _spot_table(day: str):
+    """某一天的现货价格表（DataFrame）；取不到返回 None。"""
+    global _SPOT_LOCK
+    if _SPOT_LOCK is None:
+        _SPOT_LOCK = asyncio.Lock()
+    async with _SPOT_LOCK:          # 串行：同一日期并发请求只拉一次，其余等缓存
+        now = asyncio.get_event_loop().time()
+        hit = _SPOT_TABLE_CACHE.get(day)
+        if hit:
+            ttl = (SPOT_OK_TTL if hit[1] is not None
+                   else SPOT_NEG_TTL_TODAY if day == datetime.now().strftime("%Y%m%d") else SPOT_NEG_TTL_PAST)
+            if now - hit[0] < ttl:
+                return hit[1]
+        try:
+            df = await _call_ak_side(ak.futures_spot_price, date=day, timeout=15)
+        except Exception:
+            _SPOT_TABLE_CACHE[day] = (now, None)
+            return None
+        _SPOT_TABLE_CACHE[day] = (now, df)
+        return df
+
 
 async def _variety_fundamentals(symbol: str) -> dict:
     """品种供需量化：交易所库存（最新+两周变化）+ 现货价/主力基差（升贴水）。
@@ -4037,12 +4071,11 @@ async def _variety_fundamentals(symbol: str) -> dict:
                         out["inv_chg2w_pct"] = round((float(cur) / two_ago - 1) * 100, 1)
         except Exception:
             pass
-    # ② 现货价与主力基差（全市场单表，工作日回溯 5 天找最近一期）
+    # ② 现货价与主力基差（全市场单表，工作日回溯 5 天找最近一期；按日期全局缓存）
     for back in range(5):
         day = (datetime.now() - timedelta(days=back)).strftime("%Y%m%d")
-        try:
-            df = await _call_ak_side(ak.futures_spot_price, date=day, timeout=15)
-        except Exception:
+        df = await _spot_table(day)
+        if df is None:
             continue
         hit = next((r for r in df.to_dict("records")
                     if str(r.get("symbol", "")).upper() == pfx
@@ -8241,6 +8274,29 @@ def _yuan_stats(items: list) -> dict:
             "plr": (aw / abs(al)) if al else None}
 
 
+def _streak_stats(ys: list) -> dict:
+    """按先后顺序数连胜/连亏（输入是一串盈亏金额）。盈亏为 0 的单子（平推）不算赢也不算输，跳过。
+    此前两处算法不一致：统计页把平推算进"连亏"（数出 19 笔），复盘里平推又打断连续（数出 17 笔）。"""
+    streaks = []
+    cur_type, cur_len, cur_sum = None, 0, 0.0
+    for y in ys:
+        if not y:
+            continue
+        typ = "W" if y > 0 else "L"
+        if typ == cur_type:
+            cur_len += 1
+            cur_sum += y
+        else:
+            if cur_type:
+                streaks.append({"type": cur_type, "len": cur_len, "yuan": round(cur_sum, 1)})
+            cur_type, cur_len, cur_sum = typ, 1, y
+    if cur_type:
+        streaks.append({"type": cur_type, "len": cur_len, "yuan": round(cur_sum, 1)})
+    return {"streaks": streaks,
+            "max_win": max((s["len"] for s in streaks if s["type"] == "W"), default=0),
+            "max_loss": max((s["len"] for s in streaks if s["type"] == "L"), default=0)}
+
+
 def _rp_losing(st: dict, k: float) -> bool:
     """平均每笔是否比 k 倍标准误更亏"""
     return st["t"] is not None and st["t"] <= -k and st["total"] < 0
@@ -9291,26 +9347,16 @@ async def trades_stats(source: str = "", since: str = ""):
                       "win_rate": round(wins / len(ys) * 100, 1)})
     best_hour = max(clock, key=lambda c: c["total"]) if clock else None
     worst_hour = min(clock, key=lambda c: c["total"]) if clock else None
-    # 连胜/连亏 streak（按单笔正负，与单位无关）
-    streaks = []
-    cur_type, cur_len = None, 0
-    for c in closed_sorted:
-        typ = "W" if float(c["result_pts"]) > 0 else "L"
-        if typ == cur_type:
-            cur_len += 1
-        else:
-            if cur_type:
-                streaks.append({"type": cur_type, "len": cur_len})
-            cur_type, cur_len = typ, 1
-    if cur_type:
-        streaks.append({"type": cur_type, "len": cur_len})
+    # 连胜/连亏 streak（金额正负；平推的单子跳过，见 _streak_stats）
+    _st = _streak_stats([(_t_yuan(c) or 0) for c in closed_sorted])
+    streaks = _st["streaks"]
 
     return {
         "clock": clock, "best": best_hour, "worst": worst_hour,
         "total_timed": len(timed),
         "streaks": streaks[-20:],
-        "max_win_streak": max((s["len"] for s in streaks if s["type"] == "W"), default=0),
-        "max_loss_streak": max((s["len"] for s in streaks if s["type"] == "L"), default=0),
+        "max_win_streak": _st["max_win"],
+        "max_loss_streak": _st["max_loss"],
         "ok": True,
         "overview": _summary(closed),
         "open_count": sum(1 for t in trades if t["status"] == "open"),
@@ -9858,7 +9904,7 @@ def _replay_tag(t: dict, bars: list[dict], mbars: Optional[list] = None) -> tupl
     if len(bars) < 25:
         return "", {}
     ei = _trade_day_idx(t.get("ts") or 0, bars)
-    if ei < 20:
+    if ei < 20 or t.get("entry") is None:    # 成交回报里个别单子缺开仓价，没法回放（曾让整个复盘接口 500）
         return "", {}
     entry = float(t["entry"])
     sign = 1 if t["direction"] == "long" else -1
@@ -10014,10 +10060,7 @@ async def ai_trade_review(body: TradeReviewIn):
     ov = _yuan_stats(ys)
     y_win = [y for y in ys if y > 0]
     y_loss = [y for y in ys if y < 0]
-    max_lose_streak = cur = 0
-    for y in ys:
-        cur = cur + 1 if y < 0 else 0
-        max_lose_streak = max(max_lose_streak, cur)
+    max_lose_streak = _streak_stats(ys)["max_loss"]
     lg = _yuan_stats([_t_yuan(t) for t in closed if t["direction"] == "long"])
     sh = _yuan_stats([_t_yuan(t) for t in closed if t["direction"] == "short"])
     by_sym: dict[str, list] = {}
@@ -10094,7 +10137,10 @@ async def ai_trade_review(body: TradeReviewIn):
         hold = f"（持时{t['hold_min']}分）" if t.get("hold_min") is not None else ""
         contract = f"({t['contract']})" if t.get("contract") else ""
         viol = " 🚫强行" if t.get("violation") else ""
-        tag, flags = _replay_tag(t, bars_map.get(t["symbol"], []), m15_map.get(t["symbol"]))
+        try:
+            tag, flags = _replay_tag(t, bars_map.get(t["symbol"], []), m15_map.get(t["symbol"]))
+        except Exception:
+            tag, flags = "", {}       # 单笔回放失败不影响整份复盘
         if flags:
             flag_list.append(flags)
         detail.append(
@@ -10227,7 +10273,10 @@ async def symbol_review(symbol: str, days: int = 0):
 
     detail, flag_list = [], []
     for t in closed[-40:]:
-        tag, flags = _replay_tag(t, bars_map.get(sym, []), m15)
+        try:
+            tag, flags = _replay_tag(t, bars_map.get(sym, []), m15)
+        except Exception:
+            tag, flags = "", {}
         if flags:
             flag_list.append(flags)
         viol = " 🚫强行" if t.get("violation") else ""
