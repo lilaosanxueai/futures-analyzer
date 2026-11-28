@@ -1143,9 +1143,10 @@ def _fill_ts_ms(f: dict) -> int:
 
 
 def _ths_fills_to_trades() -> list[str]:
-    """成交回报 → 真实交易记录（FIFO 配对；官方逐笔盈亏优先）。
-    卖平=平多、买平=平空；开仓腿缺失也入账（entry 空，盈亏用官方值）。
-    镜像对账：同品种同方向当日 open 镜像单被成交回报精化（避免双记）。"""
+    """成交回报 → 真实交易记录（官方逐笔盈亏优先）。
+    配对规则：平仓腿先找"官方盈亏 = 价差 × 乘数 × 手数"对得上号的开仓腿；对不上就当缺腿入账
+    （entry 空、盈亏用官方值）；没有官方盈亏时才按先后（FIFO）。
+    卖平=平多、买平=平空。镜像对账：同品种同方向当日 open 镜像单被成交回报精化（避免双记）。"""
     from collections import defaultdict, deque
     fills = _ths_fills_load()
     if not fills:
@@ -1162,8 +1163,7 @@ def _ths_fills_to_trades() -> list[str]:
             opens[contract].append(f)
         elif f.get("oc") == "平仓":
             direction = "long" if f.get("bs") == "卖" else "short"
-            oq = opens.get(contract)
-            o = oq.popleft() if oq else None
+            sign = 1 if direction == "long" else -1
             rec_id = f"fill-{f.get('seq') or f['time'] + contract}"
             if rec_id in existing_ids:
                 continue
@@ -1172,24 +1172,41 @@ def _ths_fills_to_trades() -> list[str]:
                 exit_ = float(f["price"])
             except (ValueError, TypeError):
                 continue
+            pnl_yuan = None
+            try:
+                pnl_yuan = float(f["pnl"]) if f.get("pnl") not in (None, "") else None
+            except ValueError:
+                pnl_yuan = None
+            pref = _ths_pref(contract)
+            _mult = CONTRACT_MULTIPLIER.get(_variety_prefix(pref), 10)
+            # ★ 配对开仓腿：先找"官方盈亏 = 价差 × 乘数 × 手数"对得上号的那一笔；对不上就当缺腿，不硬配。
+            #   同一秒几笔平仓一起成交时（一键全平），回报列表的先后和开仓先后没有对应关系——
+            #   纯 FIFO 会把别人的开仓腿配过来：2026-11-10 夜盘 TA0 两笔同秒平仓，5988 开的那笔被配成了 −4 点。
+            oq = opens.get(contract)
+            o = None
+            if oq:
+                if pnl_yuan is not None:
+                    for i, cand in enumerate(oq):
+                        try:
+                            p_open = float(cand["price"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if abs(sign * (exit_ - p_open) * _mult * lots - pnl_yuan) <= 0.51:
+                            o = oq[i]
+                            del oq[i]
+                            break
+                else:
+                    o = oq.popleft()      # 没有官方盈亏，只能按先后配
             entry = None
             if o:
                 try:
                     entry = float(o["price"])
                 except (ValueError, TypeError):
                     entry = None
-            pnl_yuan = None
-            try:
-                pnl_yuan = float(f["pnl"]) if f.get("pnl") not in (None, "") else None
-            except ValueError:
-                pnl_yuan = None
             # ★ THS 逐笔盈亏是【元】→ 点数 = 元 ÷ (乘数×手数)；缺官方值时按价差算点
-            pref = _ths_pref(contract)
-            _mult = CONTRACT_MULTIPLIER.get(_variety_prefix(pref), 10)
             if pnl_yuan is not None:
                 pnl_pts = round(pnl_yuan / (_mult * lots), 1) if (_mult and lots) else None
             elif entry:
-                sign = 1 if direction == "long" else -1
                 pnl_pts = round(sign * (exit_ - entry) * lots, 1)
                 pnl_yuan = round(pnl_pts * _mult * lots, 1)
             else:
@@ -1200,7 +1217,10 @@ def _ths_fills_to_trades() -> list[str]:
                     fee += float((leg or {}).get("fee") or 0)
                 except ValueError:
                     pass
-            day = f.get("scan_date") or _trading_day()
+            close_ms = _fill_ts_ms(f)
+            # 交易日按平仓的真实时刻算（20:00 后归下一交易日），不直接抄 scan_date——
+            # 回灌/迁移过的旧回报，scan_date 存的可能是自然日，抄过来夜盘单会被归到前一天
+            day = _trading_day(datetime.fromtimestamp(close_ms / 1000))
             pref = _ths_pref(contract)
             # 镜像对账：同品种同方向、open 的镜像单 → 直接删除（成交回报单是唯一真相，
             # 保留两条=双记；镜像单的信息量是回报单的子集）
@@ -1212,8 +1232,8 @@ def _ths_fills_to_trades() -> list[str]:
                 "direction": direction, "lots": lots,
                 "entry": entry, "exit": exit_,
                 "result_pts": pnl_pts, "result_yuan": pnl_yuan, "status": "closed",
-                "ts": _fill_ts_ms(o) if o else _fill_ts_ms(f),
-                "closed_ts": _fill_ts_ms(f),
+                "ts": _fill_ts_ms(o) if o else close_ms,
+                "closed_ts": close_ms,
                 "source": "ths-fill", "fee": round(fee, 2),
                 "note": f"成交回报直读 盈亏{pnl_yuan if pnl_yuan is None else format(pnl_yuan, '+.0f')}元"
                         f"（{pnl_pts if pnl_pts is None else format(pnl_pts, '+.1f')}点×{_mult}元）"

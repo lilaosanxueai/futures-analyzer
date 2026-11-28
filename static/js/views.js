@@ -742,7 +742,7 @@ ${(() => {
           '<td class="small" style="white-space:nowrap">' + timeHtml + "</td>" +
           "<td><b>" + esc(t.symbol) + "</b>" + (t.contract ? '<br><span class="muted small">' + esc(t.contract) + "</span>" : "") + "</td>" +
           "<td>" + viol + '<span class="badge ' + (isLong ? "bull" : "bear") + '">' + (isLong ? "多" : "空") + '</span><span class="muted small">×' + (t.lots || 1) + "</span></td>" +
-          '<td class="r" style="white-space:nowrap;font-variant-numeric:tabular-nums">' + (t.entry != null ? fmtNum(t.entry) : '<span class="muted">?</span>') + "→" + (isOpen ? '<span class="muted">持有</span>' : fmtNum(t.exit)) + "</td>" +
+          '<td class="r" style="white-space:nowrap;font-variant-numeric:tabular-nums">' + (t.entry != null ? fmtNum(t.entry) : '<span class="muted" title="这笔的开仓发生在成交捕获之前，开仓价未知；盈亏用期货通的官方金额">—</span>') + "→" + (isOpen ? '<span class="muted">持有</span>' : fmtNum(t.exit)) + "</td>" +
           '<td class="r">' + resHtml + "</td>" +
           '<td class="r small" style="white-space:nowrap">' + holdTxt + "</td>" +
           "<td>" + srcChip + (t.fee != null ? '<br><span class="muted small">费' + t.fee.toFixed(1) + "</span>" : "") + "</td>" +
