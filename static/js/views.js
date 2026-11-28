@@ -1747,33 +1747,29 @@ ${(() => {
     simBt2.addEventListener("click", () => { $("#btnGateBt").click(); });
   }
 
-  // 交易人格分析页：情绪画像 + 违规成绩单（占位结束）
+  // 交易人格分析页：核对过、不成立的说法（loadNotSupported，见上）
 
-  // 分品种复盘：下拉填充（精准对应真实交易记录的品种）+ 生成 + 报告
+  // 分品种复盘：下拉填充 + 生成 + 报告
   async function fillSymbolReviewOptions() {
     const sel = $("#srSymbol");
     if (!sel) return;
     try {
-      const d = await api("/api/trades?source=real");
-      const items = d.items || [];
-      // 每品种统计已平仓笔数（复盘最小样本口径：≥3 笔可生成）
-      const closedCnt = {}, seen = {};
-      items.forEach((t) => {
-        const s = (t.symbol || "").toUpperCase();
-        if (!s) return;
-        seen[s] = 1;
-        if (t.status === "closed") closedCnt[s] = (closedCnt[s] || 0) + 1;
-      });
+      // 复盘按完整历史取数（档案 + 主记录），所以下拉也按完整历史列品种，并带上金额合计
+      const d = await api("/api/trades/stats?source=real");
+      const by = d.by_symbol || {};
+      const closedCnt = {};
+      Object.keys(by).forEach((s) => { closedCnt[s] = by[s].count || 0; });
       const nameOf = (s) => {
         const it = (FA.state.dirItems || []).find((x) => x.symbol === s);
         return it ? " " + it.name : "";
       };
-      const syms = Object.keys(seen).sort((a, b) => (closedCnt[b] || 0) - (closedCnt[a] || 0) || a.localeCompare(b));
+      const money = (v) => (v > 0 ? "+" : "") + Math.round(v).toLocaleString() + " 元";
+      const syms = Object.keys(closedCnt).sort((a, b) => closedCnt[b] - closedCnt[a] || a.localeCompare(b));
       const cur = sel.value;
       sel.innerHTML = '<option value="">分品种复盘…</option>' +
         syms.map((s) => {
-          const n = closedCnt[s] || 0;
-          const label = s + esc(nameOf(s)) + " · " + n + " 笔平仓";
+          const n = closedCnt[s];
+          const label = s + esc(nameOf(s)) + " · " + n + " 笔平仓 · " + money(by[s].total_yuan || 0);
           return n >= 3
             ? '<option value="' + s + '">' + label + "</option>"
             : '<option value="' + s + '" disabled>' + label + "（样本不足）</option>";
