@@ -865,6 +865,18 @@ def _fmt_yuan(v: Optional[float], signed: bool = True) -> str:
     return ("+" if signed and v > 0 else "") + s + " 元"
 
 
+# 这些来源的单子天生没有"止损点/目标点"字段：交割单导入、期货通成交回报、期货通持仓镜像
+_NO_PLAN_SRC = ("import", "ths-fill", "ths-sync")
+
+
+def _plan_txt(t: dict, sep: str = "，") -> str:
+    """给 AI 看的"止损 / 目标"文本。没有计划字段的单子要明说"数据里没有"——
+    写成"未设"会被模型读成"这笔没设止损"，然后在复盘里批评用户。"""
+    if t.get("source") in _NO_PLAN_SRC:
+        return "计划（止损/目标）：成交数据里没有这一栏，不等于没设"
+    return f"止损 {t.get('stop_points') or '未设'} 点{sep}目标 {t.get('target_points') or '未设'} 点"
+
+
 def _wilson(k: int, n: int, z: float = 1.96) -> tuple[Optional[float], Optional[float]]:
     """k/n 的 95% Wilson 区间（百分数）。样本少时区间很宽——这正是它的用途。"""
     if not n:
@@ -5797,7 +5809,7 @@ async def _build_market_context(symbol: Optional[str]) -> str:
     if holds:
         h_lines = [
             f"- {'做多' if h['direction'] == 'long' else '做空'} {h.get('lots', 1)} 手 @ {h['entry']}，"
-            f"止损 {h.get('stop_points') or '未设'} 点，目标 {h.get('target_points') or '未设'} 点"
+            f"{_plan_txt(h)}"
             f"（{h.get('date', '')} 开仓，备注：{(h.get('note') or '无')[:60]}）"
             for h in holds
         ]
@@ -5862,10 +5874,12 @@ async def ai_chat(body: ChatIn):
               + ("\n\n" + flaw if flaw else "")
               + ("\n\n" + position if position else "")
               + ("\n\n" + context if context else ""))
-    # 上下文瘦身：超限时从尾部截断（快照/要闻/席位是低优先级，画像/持仓在高优先级前面不受影响）
-    MAX_SYS_CHARS = 6000
+    # 上下文上限。人设+画像+行为画像+仓位约 4,500~5,200 字，品种快照另需 2,600~3,500 字——
+    # 旧上限 6000 会把快照截掉近一半（截掉的正是"散户陷阱/危险行为"那段核心输出）。
+    # 现配的模型上下文都在 64K 以上，放到 9500 让快照进得来；真超了才从尾部截（要闻/席位先让路）。
+    MAX_SYS_CHARS = 9500
     if len(system) > MAX_SYS_CHARS:
-        system = system[:MAX_SYS_CHARS] + "\n\n（上下文因长度限制截断——最新数据已包含，更早的辅助信息省略）"
+        system = system[:MAX_SYS_CHARS] + "\n\n（上下文因长度限制截断：尾部的内容被省略，回答时不要假装看到过被截掉的部分）"
     messages = _build_api_messages(body.messages, system)
 
     import logging
@@ -7879,7 +7893,7 @@ async def _diagnose_trade(t: dict, snap: Optional[dict], price: Optional[float])
 
     # D01 无止损——只对自己记的单（带计划字段）判定。成交回报 / 期货通镜像里没有"止损点"这一栏，
     # 那是数据里没有，不是没设止损；旧版对这类单也报"开仓无止损"致命级，全是误报
-    if stop <= 0 and t.get("source") not in ("import", "ths-fill", "ths-sync"):
+    if stop <= 0 and t.get("source") not in _NO_PLAN_SRC:
         out.append(_issue("D01", "fatal", "开仓无止损",
                           f"{sym} {'多' if side == 'long' else '空'}单 @ {entry} 未设止损点数",
                           "没有止损=把亏损的控制权交给了对手盘。立即补设止损（逻辑位，不是金额倒推位）。", sym, t.get("id", "")))
@@ -8811,7 +8825,7 @@ async def trade_review_one(trade_id: str):
 
 【原计划】
 - {sym} {'做多' if t['direction'] == 'long' else '做空'} {t.get('lots', 1)} 手，入场 {t['entry']}，
-  止损 {t.get('stop_points') or '未设 ⚠'} 点，目标 {t.get('target_points') or '未设'} 点
+  {_plan_txt(t)}
 - 开仓理由：{t.get('note') or '（无记录）'}
 - 现价 {price}，浮动 {pnl:+.1f} 点
 
@@ -9015,7 +9029,7 @@ def _post_close_review(t: dict):
         try:
             sign_txt = "做多" if t["direction"] == "long" else "做空"
             prompt = f"""你是反幻想交易教练。一笔交易刚刚平仓，请用 150 字内点评（ Markdown 不用标题）：
-- {t['symbol']} {sign_txt} {t.get('lots', 1)} 手 @ {t['entry']}，止损 {t.get('stop_points') or '未设'} 点、目标 {t.get('target_points') or '未设'} 点
+- {t['symbol']} {sign_txt} {t.get('lots', 1)} 手 @ {t['entry']}，{_plan_txt(t, '、')}
 - 开仓理由：{t.get('note') or '（无记录）'}；主导情绪：{t.get('mood') or '平静'}
 - 实际出场 {t.get('exit')}，结果 {t['result_pts']:+.1f} 点（平仓定性：{_exit_mood(t)}），持有 {t.get('hold_min') or '?'} 分钟
 请回答两点：①这笔执行与计划的差距（好或坏都点名）；②给下次的一句话教训。不构成投资建议。"""
@@ -9531,7 +9545,7 @@ def _flaw_profile() -> list[dict]:
             "上限是你自己定的规则，到了就停。后面的单子并不比前面的更亏——停手省的是手续费和精力")
 
     # 4 只对「自己记的单」成立的几项（成交回报 / 交割单没有计划字段，不参与）
-    planned = [t for t in trades if t.get("source") not in ("import", "ths-fill", "ths-sync")]
+    planned = [t for t in trades if t.get("source") not in _NO_PLAN_SRC and t.get("source") != "auto"]
     no_stop = sum(1 for t in planned if not t.get("stop_points"))
     if no_stop >= _FLAW_MIN_N:
         add("没写止损就开仓", f"{no_stop}/{len(planned)} 笔",
@@ -9777,9 +9791,7 @@ async def ai_review(body: AiReviewIn):
                 res = f"{float(t['result_pts']):+.0f} 点 / {_fmt_yuan(_t_yuan(t))}"
             else:
                 res = "持仓中"
-            # 成交回报 / 交割单没有计划字段，不写"止损无"（那不是"没设止损"，是数据里没有这一栏）
-            plan = ("" if t.get("source") in ("import", "ths-fill", "ths-sync")
-                    else f" 止损{t.get('stop_points') or '未设'} 目标{t.get('target_points') or '未设'}")
+            plan = f"（{_plan_txt(t)}）"
             lines.append(
                 f"- [{t.get('date', '')}] {t['symbol']} {'多' if t['direction'] == 'long' else '空'} "
                 f"{t.get('lots', 1)}手 @ {t.get('entry')}{plan} → {res}{note_txt}"
@@ -10153,9 +10165,7 @@ async def ai_trade_review(body: TradeReviewIn):
     holds_open = [t for t in _load_trades() if t.get("status") == "open"]
     hold_lines = [
         f"- {t.get('date', '')} {t['symbol']} {'多' if t['direction'] == 'long' else '空'} "
-        f"{t.get('lots', 1)}手 @ {t.get('entry')}"
-        + ("" if t.get("source") in ("import", "ths-fill", "ths-sync")
-           else f"（止损 {'未设' if not t.get('stop_points') else str(t['stop_points']) + ' 点'}）")
+        f"{t.get('lots', 1)}手 @ {t.get('entry')}（{_plan_txt(t)}）"
         for t in holds_open[:8]
     ]
 
@@ -10699,7 +10709,7 @@ def _position_context() -> str:
             d = "多" if t["direction"] == "long" else "空"
             lines.append(
                 f"  {t['symbol']} {d} {t.get('lots', 1)}手 @{t['entry']}，"
-                f"止损 {t.get('stop_points') or '未设'}点 目标 {t.get('target_points') or '未设'}点（{t['date']}开仓）"
+                f"{_plan_txt(t)}（{t['date']}开仓）"
             )
     if recent_closed:
         ys = [_t_yuan(t) for t in recent_closed]
@@ -11014,14 +11024,26 @@ async def _generate_report() -> str:
         holds = [t for t in trades if t.get("status") == "open"]
         if holds:
             h_lines = []
+            # 同品种同方向的合计手数（只算实盘持仓）——超过上限要写进晨夜报
+            sd_lots: dict[tuple, float] = {}
+            for h in holds:
+                if _is_real_live(h):
+                    k = (_ths_pref(h["symbol"]), h.get("direction"))
+                    sd_lots[k] = sd_lots.get(k, 0.0) + float(h.get("lots") or 1)
             for h in holds:
                 q = _quote_cache.get(h["symbol"], (0, {}))[1]
                 last = q.get("last") if q else None
                 flt = f"，浮动 {((last - h['entry']) * (1 if h['direction'] == 'long' else -1)):+.1f} 点" if last else ""
                 h_lines.append(
                     f"- {h['symbol']} {'多' if h['direction'] == 'long' else '空'} {h.get('lots', 1)}手："
-                    f"入 {h['entry']} 损 {h.get('stop_points') or '未设'}点 目标 {h.get('target_points') or '未设'}点{flt}"
+                    f"入 {h.get('entry')}，{_plan_txt(h)}{flt}"
                 )
+            over = [f"{k[0]} {'多' if k[1] == 'long' else '空'}单合计 {v:g} 手" for k, v in sd_lots.items() if v > STACK_LIMIT]
+            if over:
+                s3 = (_history_facts().get("stack") or {}).get("3") or {}
+                h_lines.append("- 同向叠加（上限 " + str(STACK_LIMIT) + " 手）：" + "；".join(over)
+                               + (f"。历史上手里已有 {STACK_LIMIT} 笔以上同向仓时再开的单子 {s3['n']} 笔合计 "
+                                  f"{s3['yuan']:+,.0f} 元" if s3.get("n") else ""))
             parts.append("【当前持仓（今日盯住其止损位与资金方向变化）】\n" + "\n".join(h_lines))
         issues = [i for i in _DIAG["issues"] if i["sev"] in ("fatal", "warn")][:5]
         if issues:
@@ -11185,7 +11207,9 @@ async def _generate_report() -> str:
         f"## 一、市场情绪概览（3-4 句：各品种散户情绪处于什么阶段，外盘与宏观要闻给的情绪基调——要闻只解释情绪来源与跳空风险，不作方向依据）\n"
         f"## 二、分品种博弈要点（每品种 1-2 句：资金方向+散户陷阱+关键价位）\n"
         f"## 三、实录风控红线（把数据区【实录风控红线】的判定逐条照列——判停品种/减半/失血时段/沙盒记录进度，这是硬规则不是建议，不许改判不许省略）\n"
-        f"## 四、今日纪律（3-5 条：结合持仓、诊断问题与缺陷画像，给出「不做清单」——今天最不该做的是什么；若上下文带缺陷画像，逐条点名对应缺陷）\n"
+        f"## 四、今日纪律（3-5 条：结合持仓、诊断问题与行为画像，给出「不做清单」——今天最不该做的是什么。"
+        f"只引用行为画像里给出的数字；画像里列为「已核对、不成立」的说法，不要再写成他的纪律问题；"
+        f"持仓带计划字段的才点评止损，没有的不等于没设止损）\n"
         f"要求：客观精炼、全文 600 字以内、全部引用具体数值；结尾注明仅供参考。\n\n"
         + "\n\n".join(parts)
     )
