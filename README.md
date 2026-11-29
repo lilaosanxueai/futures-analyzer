@@ -49,9 +49,9 @@ python app.py            # 或直接双击 start.bat
 2. 选择服务商，填 API Key（智谱 <https://open.bigmodel.cn> / DeepSeek <https://platform.deepseek.com>）
 3. 同一弹窗可配风控参数（账户权益 / 单笔风险% / 日止损线 / 日开仓上限 / 冷静期）与飞书推送（App 凭证 + 群机器人 Webhook）
 
-## 服务守护
+## 启动与停止
 
-`guardian.bat` + `guardian_hidden.vbs` 提供无人值守：崩溃自动重启、开机自启、日志轮转。
-（`shell:startup` 放 `guardian_hidden.vbs` 快捷方式即可）
+双击 `start.bat` 启动（防重复启动，就绪后自动打开浏览器）；停止时在任务管理器里结束 `python.exe … app.py`。
+本应用**不做开机自启**（启动文件夹、注册表、计划任务里都没有它）。`guardian.bat` + `guardian_hidden.vbs` 是可选的手动守护（崩溃自动重启、日志轮转），需要时手动运行。
 
 > ⚠️ 本应用仅供研究学习，所有数据与 AI 输出均不构成投资建议；不具备下单功能，请通过期货公司正规渠道交易。
