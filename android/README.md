@@ -34,7 +34,7 @@ DeepSeek Key。电脑关机、不在同一个 WiFi 都能用。分析引擎与�
 ```
 android/
   app/src/main/
-    AndroidManifest.xml            包名 com.shzd.app，minSdk 24，targetSdk 34，只有联网权限
+    AndroidManifest.xml            包名 com.shzd.app，minSdk 24，targetSdk 34，联网 + 振动两个权限
     java/com/shzd/app/MainActivity.java   外壳：把 https://app.shzd.local/ 映射到 assets/，/proxy 白名单转发
     res/                           图标、主题、应用名
     assets/                        网页层（就是手机上看到的全部界面）
@@ -74,6 +74,15 @@ android\build.bat                                     :: 自动先导出常量�
 把 `android\dist\szd.apk` 传到手机（微信文件传输助手、数据线、网盘都行），点开安装，允许「安装未知来源应用」。
 打开后：右上角 ⚙ 勾选自选品种、填 DeepSeek Key（保存时会实测一次连接）。没有 Key 也能用行情、信号、红线。
 
+## 手机上的操作
+
+- **下拉刷新**：行情、信号、红线页停在顶部时往下拉，松手即刷新行情并重算。
+- **品种页顶部的切换条**：点一下切到下一个自选品种，不用退回去再点卡片。
+- **自检红灯时手机会震两下**（登记、结算时轻震一下）。
+- 字体大小跟着系统走（85%~120%），系统里调大了字这里也会大一点。
+- 行情每 8 秒更新时只改数字，列表不会闪、不会打断你正在滑动的位置。
+- 自选里填了不存在的代码，那张卡会写「没有行情，代码可能不对」，其余品种照常。
+
 想用数据线装：手机打开 USB 调试，连电脑后执行
 `%USERPROFILE%\android-sdk\platform-tools\adb.exe install -r android\dist\szd.apk`。
 
@@ -107,3 +116,11 @@ android\build.bat                                     :: 自动先导出常量�
   `api.deepseek.com` 三个域名（https、默认端口），POST 只允许 DeepSeek 的 `/chat/completions`。
 - DeepSeek Key 只存在应用自己的 localStorage（`allowBackup=false`，不进云备份），不进安装包。
 - `redline.json` 是个人成交统计，不进 git。
+
+## 改刷新逻辑时的两条规矩
+
+1. **失败后的自动重试必须带退避**。曾经 `ensureStale` 对算不出来的品种没有退避：自选里有一个坏代码，就会「失败 → 重绘 → 判它过期 → 再试」无限循环，页面直接卡死。
+   现在 `st.snapFail[sym]` 记下失败时刻，交易中 1 分钟、收盘后 5 分钟内不再试。**改完刷新相关的代码，往自选里加一个 `ZZ0` 回归一下**：
+   在浏览器控制台跑 `let n=0; setInterval(()=>n++,100)`，等几秒看 `n` 是否接近秒数的 10 倍。
+2. **行情卡不整块重建**。刷新时 `app.js` 的 `patchCard` 只改卡片上带 `data-f` 的那几个文字节点（价格、涨跌幅、资金状态、分位）。
+   给卡片加新字段时，要同时改 `views.marketFields`、`quoteCard` 里的 `data-f` 钩子和 `patchCard`，否则原地更新会漏掉它。

@@ -74,7 +74,9 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setMediaPlaybackRequiresUserGesture(true);
-        s.setTextZoom(100);
+        // 跟着系统的字体大小走（系统里调大了字，这里也跟着大），但夹在 85%~120%：再大会把行情卡、自检卡挤坏
+        float fontScale = getResources().getConfiguration().fontScale;
+        s.setTextZoom((int) Math.max(85, Math.min(120, Math.round(100 * fontScale))));
         web.setBackgroundColor(0xFF0B1220);
         web.addJavascriptInterface(new Bridge(), "SzdNative");
         web.setWebViewClient(new Client());
