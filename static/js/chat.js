@@ -257,6 +257,13 @@
 
   // ---------- 设置 ----------
   const PROVIDER_LABELS = { zhipu: "智谱 GLM", deepseek: "DeepSeek", custom: "自定义 / Coding Plan" };
+  // 手机访问二维码：开启远程访问才显示；每次打开设置都重新取（访问码可能换过）
+  function showRemoteQr(on) {
+    const row = $("#setRemoteQrRow");
+    if (!row) return;
+    row.style.display = on ? "" : "none";
+    if (on) $("#setRemoteQr").src = "/api/remote-access/qr.svg?t=" + Date.now();
+  }
 
   $("#btnSettings").addEventListener("click", async () => {
     $("#settingsModal").classList.remove("hidden");
@@ -288,6 +295,7 @@
         const ra = await api("/api/remote-access");
         $("#setRemoteOn").checked = !!ra.enabled;
         $("#setRemoteUrl").value = ra.lan_url || "";
+        showRemoteQr(!!ra.enabled);
       } catch (e) { /* ignore */ }
     } catch (e) { /* ignore */ }
   });
@@ -354,6 +362,7 @@
     try {
       const d = await api("/api/remote-access", { method: "POST", body: JSON.stringify({ enabled: e.target.checked }) });
       $("#setRemoteUrl").value = d.lan_url || "";
+      showRemoteQr(!!d.enabled);
       if (d.note) alert(d.note);
     } catch (err) { alert("设置失败：" + err.message); e.target.checked = !e.target.checked; }
   });
@@ -361,6 +370,7 @@
     try {
       const d = await api("/api/remote-access", { method: "POST", body: JSON.stringify({ regenerate: 1 }) });
       $("#setRemoteUrl").value = d.lan_url || "";
+      showRemoteQr(!!d.enabled);
       alert("新访问码：" + d.token + (d.enabled ? "\n" + d.note : "\n（当前未开启，勾选开启后重启生效）"));
     } catch (err) { alert("失败：" + err.message); }
   });

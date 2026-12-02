@@ -37,6 +37,11 @@
     }, opts || {}));
     let data = null;
     try { data = await res.json(); } catch (e) { /* ignore */ }
+    if (res.status === 401) {
+      // 手机远程访问：这台设备没带有效的访问码（过期或从没输过）→ 回首页，首页会让输入访问码
+      if (!FA._retriedKey) { FA._retriedKey = true; location.href = "/"; }
+      throw new Error("远程访问需要访问码");
+    }
     if (!res.ok || (data && data.ok === false)) {
       throw new Error((data && data.detail) || ("HTTP " + res.status));
     }

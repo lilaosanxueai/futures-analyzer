@@ -2,10 +2,17 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>期货心理博弈分析</title>
+<link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<meta name="theme-color" content="#2563eb">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="散户之盾">
 <script>try{var T=["default","light","warm","cool","mint","cream","dark"];var t=localStorage.getItem("fa_theme");if(t==="dark")document.documentElement.setAttribute("data-theme","dark");else if(t&&T.indexOf(t)>=0&&t!=="default"&&t!=="light")document.documentElement.setAttribute("data-theme",t);else if(t&&T.indexOf(t)<0)localStorage.removeItem("fa_theme")}catch(e){}</script>
-<link rel="stylesheet" href="/static/style.css?v=20261128f">
+<link rel="stylesheet" href="/static/style.css?v=20261202a">
 </head>
 <body>
 
@@ -394,7 +401,10 @@
         <div class="form-row">
           <input id="setRemoteUrl" readonly placeholder="开启后这里显示手机访问地址" onclick="this.select()">
         </div>
-        <div class="mini-note">手机与电脑连同一 WiFi，浏览器打开上面的地址即可看盘。非本机访问必须带访问码。</div>
+        <div class="form-row" id="setRemoteQrRow" style="display:none;justify-content:center">
+          <img id="setRemoteQr" alt="手机访问二维码" width="200" height="200" style="background:#fff;border:1px solid var(--border);border-radius:8px;padding:6px;box-sizing:content-box">
+        </div>
+        <div class="mini-note">手机和电脑连同一个 WiFi。<b>用手机相机扫上面的二维码</b>就能打开（访问码自动带上）；也可以在手机浏览器里输入上面的地址。打开后点浏览器菜单里的「添加到主屏幕」／「安装应用」，以后一点图标就进。</div>
       </div>
     </div>
     <div class="modal-foot">
@@ -495,8 +505,8 @@
   </div>
 </div>
 
-<script src="/static/js/base.js?v=20261128f"></script>
-<script src="/static/js/views.js?v=20261128f"></script>
-<script src="/static/js/chat.js?v=20261128f"></script>
+<script src="/static/js/base.js?v=20261202a"></script>
+<script src="/static/js/views.js?v=20261202a"></script>
+<script src="/static/js/chat.js?v=20261202a"></script>
 </body>
 </html>

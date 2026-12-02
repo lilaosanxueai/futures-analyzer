@@ -1,0 +1,18 @@
+{
+  "id": "/",
+  "name": "散户之盾 · 期货心理博弈分析",
+  "short_name": "散户之盾",
+  "description": "期货心理博弈分析 + 散户行为预警 + 交易记录诊断",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f3f5f9",
+  "theme_color": "#2563eb",
+  "icons": [
+    { "src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/static/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

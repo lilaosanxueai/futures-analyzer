@@ -27,7 +27,7 @@ import akshare as ak
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -2515,6 +2515,25 @@ def _lan_ip() -> str:
         return "?.?.?.?"
 
 
+_REMOTE_KEY_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#2563eb">
+<title>散户之盾 · 请输入访问码</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f3f5f9;
+font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#2c3442}
+.box{background:#fff;border:1px solid #d4dae4;border-radius:12px;padding:28px 24px;width:min(90vw,360px);
+box-shadow:0 8px 24px rgba(30,40,60,.08);text-align:center}h1{font-size:20px;margin:0 0 8px}
+p{font-size:13px;color:#6b7686;margin:0 0 18px;line-height:1.7}
+input{width:100%;box-sizing:border-box;font-size:18px;padding:10px 12px;border:1px solid #d4dae4;border-radius:8px;
+text-align:center;letter-spacing:2px}button{margin-top:14px;width:100%;font-size:15px;padding:11px;border:0;
+border-radius:8px;background:#2563eb;color:#fff}small{display:block;margin-top:14px;color:#6b7686;font-size:12px;
+line-height:1.6}</style></head><body><div class="box"><h1>散户之盾</h1>
+<p>这是从手机或别的设备访问，需要输入访问码。<br>访问码在电脑上查看：散户之盾 → 右上角「设置」→ 手机访问。</p>
+<form onsubmit="location.search='?key='+encodeURIComponent(k.value);return false">
+<input id="k" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="访问码" autofocus>
+<button type="submit">进入</button></form>
+<small>输入一次即可：这台设备 30 天内不用再输，每次打开会自动续期。</small></div></body></html>"""
+
+
 @app.middleware("http")
 async def _remote_token_gate(request: Request, call_next):
     ra = load_config().get("remote_access") or {}
@@ -2525,11 +2544,18 @@ async def _remote_token_gate(request: Request, call_next):
             given = (request.query_params.get("key") or request.headers.get("x-remote-token", ""))
             via_cookie = request.cookies.get("fa_key") == want
             if given != want and not via_cookie:
+                # 手机上打开页面 / 从主屏幕图标启动：给一个能输入访问码的页面，
+                # 而不是一段 JSON（以前从主屏幕点开、凭据又过期时，看到的就是一行报错）
+                if request.method == "GET" and "text/html" in (request.headers.get("accept") or ""):
+                    return HTMLResponse(_REMOTE_KEY_PAGE, status_code=200, headers={"Cache-Control": "no-store"})
                 return JSONResponse({"ok": False, "detail": "远程访问需带访问码（设置→手机访问查看）"},
                                     status_code=401)
             resp = await call_next(request)
             # 首次凭 URL ?key= 进入 → 种 Cookie，此后页面内 API 请求自动携带
             if given == want and want and not via_cookie:
+                resp.set_cookie("fa_key", want, max_age=30 * 86400, samesite="lax")
+            # 已经带着有效 Cookie 打开应用页 → 把 30 天期限往后续（常用就不会过期）
+            elif via_cookie and want and request.url.path in ("/", "/index.html"):
                 resp.set_cookie("fa_key", want, max_age=30 * 86400, samesite="lax")
             return resp
     return await call_next(request)
@@ -2602,6 +2628,26 @@ async def remote_access_post(body: RemoteAccessIn):
         _ths_log(f"远程访问已开启：http://{_lan_ip()}:8300/?key={ra['token']}")
     return {"ok": True, "enabled": ra["enabled"], "token": ra["token"],
             "lan_url": f"http://{_lan_ip()}:8300/?key={ra['token']}" if ra["enabled"] else "", "note": note}
+
+
+@app.get("/api/remote-access/qr.svg")
+async def remote_access_qr():
+    """手机访问地址的二维码（设置弹窗里给手机扫）：扫一下就打开，访问码自动带上。
+    远程访问没开启时返回 404。二维码里带着访问码，所以不缓存。"""
+    ra = load_config().get("remote_access") or {}
+    if not ra.get("enabled") or not ra.get("token"):
+        raise HTTPException(status_code=404, detail="远程访问未开启")
+    try:
+        import io
+        import segno
+    except ImportError:
+        raise HTTPException(status_code=503, detail="缺少二维码组件（pip install segno）")
+    buf = io.BytesIO()
+    segno.make(f"http://{_lan_ip()}:8300/?key={ra['token']}", error="m").save(
+        buf, kind="svg", scale=6, border=2, dark="#2563eb")
+    from fastapi.responses import Response
+    return Response(content=buf.getvalue(), media_type="image/svg+xml",
+                    headers={"Cache-Control": "no-store"})
 
 
 # ------- 期货通盯屏同步端点（THS_SYNC 状态与 ths_sync_loop 定义在 lifespan 之前）-------
