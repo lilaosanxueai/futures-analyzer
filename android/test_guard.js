@@ -25,6 +25,8 @@ const redline = fs.existsSync(redlinePath) ? JSON.parse(fs.readFileSync(redlineP
   ],
 };
 
+redline.discipline = redline.discipline || { daily_max_trades: 3, cooling_min: 30 };
+
 const data = JSON.parse(fs.readFileSync(path.join(ASSETS, "data.json"), "utf8"));
 const prefixOf = s => s.replace(/\d+$/, "");
 const ctx = (sym, hour, snap, sig) => ({ hour, minute: 0, redline, snap: snap || null, sig: sig || null, prefixOf, multiplier: data.multiplier[prefixOf(sym)] || null });
@@ -73,6 +75,40 @@ expect("引擎观望不提醒", r.items.every(x => !/引擎/.test(x.title)));
 // 7 全绿
 r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, ctx("M0", 10, snap("趋势上行", "增仓上行", 3240)));
 expect("豆粕顺势做多带止损 = 绿灯", r.verdict === "green" && r.red === 0 && r.yellow === 0, titles(r, "yellow"));
+
+// 8 交易日口径与电脑版一致：北京时间 20:00 起算次日
+expect("19:59 属当天", G.tradingDay(Date.UTC(2026, 11, 2, 11, 59)) === "2026-12-02", G.tradingDay(Date.UTC(2026, 11, 2, 11, 59)));
+expect("20:00 属次日", G.tradingDay(Date.UTC(2026, 11, 2, 12, 0)) === "2026-12-03", G.tradingDay(Date.UTC(2026, 11, 2, 12, 0)));
+
+// 9 平仓结算：甲醇多单 3339 → 3335，2 手，10 元/点
+let c = G.closeCalc({ price: 3339, dir: "long", lots: 2, ts: 0 }, 3335, 10, 22 * 60000);
+expect("平仓结算点数与金额", c.pts === -4 && c.yuan === -80 && c.minutes === 22, JSON.stringify(c));
+
+// 10 持仓提醒：拿过 30 分钟、同向叠满 3 笔、今天开到上限 3 笔
+const now = Date.UTC(2026, 11, 2, 7, 0);   // 北京时间 15:00
+const p = (sym, dir, minAgo, lots) => ({ id: sym + dir + minAgo, sym, dir, price: 100, stop: 99, lots: lots || 1, ts: now - minAgo * 60000 });
+const book = { open: [p("MA0", "long", 31), p("MA0", "long", 5), p("MA0", "long", 3), p("M0", "short", 2)], closed: [] };
+let al = G.positionAlerts(book, redline, now, s => s);
+expect("拿过 30 分钟 → 提醒", al.some(x => x.kind === "hold" && /31 分钟/.test(x.text)), al.map(x => x.text).join(" | "));
+expect("同向叠满 3 笔 → 提醒", al.some(x => x.kind === "stack" && /3 笔/.test(x.text)));
+expect("今天开到 3 笔 → 提醒", al.some(x => x.kind === "over" && /今天已开 4 笔/.test(x.text)), al.map(x => x.text).join(" | "));
+expect("每条提醒都带结论原文", al.every(x => x.detail.length > 8), al.map(x => x.detail).join(" | "));
+expect("没过线的不提醒", G.positionAlerts({ open: [p("M0", "short", 29)], closed: [] }, redline, now).length === 0);
+
+// 11 自检接入记录：同向笔数、今天开到上限、冷静期内
+const sum = G.posSummary(book, "MA0", "long", now);
+expect("同向已有 3 笔、今天已开 4 笔", sum.sameDirHeld === 3 && sum.openedToday === 4, JSON.stringify(sum));
+r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign(ctx("M0", 15, snap("趋势上行", "增仓上行", 3240)), { book, nowMs: now }));
+expect("今天开到上限 = 红灯", r.items.some(x => x.level === "red" && /今天已开 4 笔/.test(x.title)), titles(r, "red"));
+const lost = { open: [], closed: [{ sym: "M0", dir: "long", ts: now - 40 * 60000, closeTs: now - 12 * 60000, yuan: -80 }] };
+r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign(ctx("M0", 15, snap("趋势上行", "增仓上行", 3240)), { book: lost, nowMs: now }));
+expect("亏损平仓 12 分钟后再开 = 冷静期黄灯", r.items.some(x => x.level === "yellow" && /冷静期/.test(x.title)), titles(r, "yellow"));
+const cooled = { open: [], closed: [{ sym: "M0", dir: "long", ts: now - 80 * 60000, closeTs: now - 45 * 60000, yuan: -80 }] };
+r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign(ctx("M0", 15, snap("趋势上行", "增仓上行", 3240)), { book: cooled, nowMs: now }));
+expect("过了冷静期不提醒", r.items.every(x => !/冷静期/.test(x.title)), titles(r, "yellow"));
+const won = { open: [], closed: [{ sym: "M0", dir: "long", ts: now - 40 * 60000, closeTs: now - 5 * 60000, yuan: 80 }] };
+r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign(ctx("M0", 15, snap("趋势上行", "增仓上行", 3240)), { book: won, nowMs: now }));
+expect("盈利平仓后不算冷静期", r.items.every(x => !/冷静期/.test(x.title)), titles(r, "yellow"));
 
 console.log(fails ? `\n${fails} 条没过` : "\n自检逻辑全部通过");
 process.exit(fails ? 1 : 0);

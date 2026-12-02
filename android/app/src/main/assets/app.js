@@ -29,6 +29,17 @@
   };
   const DS_URL = "https://api.deepseek.com/chat/completions";
   const SYM_RE = /^[A-Z]{1,3}\d{0,4}$/;
+  const DIR_TXT = { long: "多", short: "空" };
+
+  /** 手里的单（手动登记）：容错读取旧数据 */
+  function normalizeBook(b) {
+    if (!b || typeof b !== "object") return { open: [], closed: [] };
+    return {
+      open: Array.isArray(b.open) ? b.open.filter(p => p && p.sym && p.ts) : [],
+      closed: Array.isArray(b.closed) ? b.closed.filter(p => p && p.sym && p.ts) : [],
+    };
+  }
+  function saveBook() { LS.set("szd.pos", st.book); }
   /** 请求体暂存 id（里面有 API Key，别让人猜到）：用加密随机源；极老的环境没有就退回「时间+序号」，只用于配对 */
   let bodySeq = 0;
   const bodyId = () => {
@@ -52,13 +63,15 @@
     tab: "market", current: null,
     check: null, checkResult: null,      // 品种页里的开仓自检表单与结果
     checks: LS.get("szd.checks", []) || [],   // 自检记录（只在本机）
+    book: normalizeBook(LS.get("szd.pos", null)),   // 手动登记的开/平仓（只在本机）
+    closeId: null, note: "", noteTs: 0,
     key: LS.get("szd.key", "") || "",
     keyOk: LS.get("szd.key_ok", false) === true,   // Key 是否实测连通过
   };
   const chat = { msgs: LS.get("szd.chat", []) || [], ctx: "", busy: false };
 
   const helpers = () => ({
-    st, S, esc, cls, fmtPrice, pctTxt, num, yuan, pfxOf, dirChip,
+    st, S, G: window.SzdGuard, esc, cls, fmtPrice, pctTxt, num, yuan, pfxOf, dirChip,
     symName: sym => { const q = st.quotes[sym]; return (q && q.name) || st.data.prefix_cn[pfxOf(sym)] || sym; },
     verdictOf: sym => { const s = st.redline && st.redline.symbols; return s ? (s[sym] || s[pfxOf(sym) + "0"] || null) : null; },
   });
@@ -298,23 +311,37 @@
 
   function renderAlert() {
     const el = $("#alert");
-    const d = S.bjDate();
+    const now = Date.now();
+    const d = S.bjDate(now);
     const mins = d.getHours() * 60 + d.getMinutes();
     const hours = (st.redline && st.redline.bad_hours) || [];
-    const bad = hours.find(x => x.hour === d.getHours());
-    if (bad) {
+    const posAlerts = window.SzdGuard ? window.SzdGuard.positionAlerts(st.book, st.redline, now, helpers().symName) : [];
+    const show = (html, extra) => {
       el.hidden = false;
       el.className = "alert red";
-      el.innerHTML = "<b>现在是 " + bad.hour + " 点这个钟头</b>——你历史里统计上最亏的时段：" + bad.n + " 笔开仓，合计 " + esc(yuan(bad.total_yuan)) + "。能不开就不开。";
+      el.innerHTML = html + (extra > 0 ? '<br><span class="small">另有 ' + extra + " 条提醒，见「行情」页手里的单</span>" : "");
+    };
+    // ① 手里已有的单拿了太久 / 同向叠满：正在冒的风险，排在「别开新仓」前面
+    const urgent = posAlerts.filter(x => x.kind !== "over");
+    if (urgent.length) {
+      show("<b>" + esc(urgent[0].text) + "</b>——" + esc(urgent[0].detail), urgent.length - 1);
       return;
     }
-    // 开盘前 15 分钟先打招呼：冲动往往在钟点到来之前就开始了
+    // ② 失血钟点：整点，以及开盘前 15 分钟先打招呼（冲动往往在钟点到来之前就开始了）
+    const bad = hours.find(x => x.hour === d.getHours());
+    if (bad) {
+      show("<b>现在是 " + bad.hour + " 点这个钟头</b>——你历史里统计上最亏的时段：" + bad.n + " 笔开仓，合计 " + esc(yuan(bad.total_yuan)) + "。能不开就不开。", 0);
+      return;
+    }
     const soon = hours.map(x => ({ x, left: x.hour * 60 - mins })).filter(o => o.left > 0 && o.left <= 15).sort((a, b) => a.left - b.left)[0];
     if (soon) {
-      el.hidden = false;
-      el.className = "alert red";
-      el.innerHTML = "<b>再过 " + soon.left + " 分钟到 " + soon.x.hour + ":00</b>——那是你历史里统计上最亏的钟点（" + soon.x.n + " 笔开仓，合计 " +
-        esc(yuan(soon.x.total_yuan)) + "）。开盘前后这一小时，能不做就不做。";
+      show("<b>再过 " + soon.left + " 分钟到 " + soon.x.hour + ":00</b>——那是你历史里统计上最亏的钟点（" + soon.x.n + " 笔开仓，合计 " +
+        esc(yuan(soon.x.total_yuan)) + "）。开盘前后这一小时，能不做就不做。", 0);
+      return;
+    }
+    // ③ 今天开到上限
+    if (posAlerts.length) {
+      show("<b>" + esc(posAlerts[0].text) + "</b>——" + esc(posAlerts[0].detail), 0);
       return;
     }
     if (st.qErr) {
@@ -347,7 +374,10 @@
   function openSheet(sym) {
     st.current = sym;
     const c = st.snaps[sym];
-    st.check = { dir: c && c.sig.direction === "short" ? "short" : "long", held: 0, stop: "" };
+    const dir = c && c.sig.direction === "short" ? "short" : "long";
+    // 「手里已有几笔同向」先按本机登记的持仓填好；没登记的可以自己改
+    const same = st.book.open.filter(p => p.sym === sym && p.dir === dir).length;
+    st.check = { dir: dir, held: Math.min(3, same), stop: "", lots: 1 };
     st.checkResult = null;
     $("#sheet").hidden = false;
     history.pushState({ sheet: 1 }, "");
@@ -374,10 +404,11 @@
     if (!sym || !st.check) return;
     const c = st.snaps[sym];
     const d = S.bjDate();
+    const now = Date.now();
     const res = window.SzdGuard.runCheck(
       { symbol: sym, dir: st.check.dir, held: Number(st.check.held) || 0, stop: Number(String(st.check.stop).replace(/,/g, "")) },
       { hour: d.getHours(), minute: d.getMinutes(), redline: st.redline, snap: c ? c.snap : null, sig: c ? c.sig : null,
-        prefixOf: pfxOf, multiplier: st.data.multiplier[pfxOf(sym)] || null });
+        prefixOf: pfxOf, multiplier: st.data.multiplier[pfxOf(sym)] || null, book: st.book, nowMs: now });
     st.checkResult = res;
     st.checks.unshift({ ts: Date.now(), time: [String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-") + " " +
       [d.getHours(), d.getMinutes()].map(x => String(x).padStart(2, "0")).join(":"), sym: sym, dir: st.check.dir, verdict: res.verdict,
@@ -388,6 +419,57 @@
     // 把自检卡滚到标题栏正下方（sticky 的页头会盖住 scrollIntoView 对齐的位置）
     const card = $("#checkCard"), head = $("#sheet .sheet-head");
     if (card && head) $("#sheet").scrollTop = Math.max(0, card.offsetTop - head.offsetHeight - 8);
+  }
+
+  // ---- 手里的单（手动登记）
+
+  /** 行情页顶部的一条状态提示（已登记 / 已了结），30 秒后自动消失 */
+  function setNote(text) {
+    st.note = text;
+    st.noteTs = Date.now();
+  }
+
+  /** 行情页顶部那块单独重绘（每几秒更新一次「已拿多久」）；有人在里面填平仓价时不动 */
+  function renderPositions() {
+    const wrap = $("#posWrap");
+    if (!wrap || !st.V) return;
+    if (wrap.querySelector("input:focus")) return;
+    wrap.innerHTML = st.V.positionsCard();
+  }
+
+  function registerOpen() {
+    const sym = st.current;
+    const k = st.check;
+    if (!sym || !k) return;
+    const q = st.quotes[sym];
+    if (!q || !q.last) { setNote("没有现价，登记不了——先点右上角 ↻ 刷新行情"); renderPositions(); return; }
+    st.book.open.push({ id: bodyId(), sym: sym, dir: k.dir, price: q.last, stop: Number(k.stop) > 0 ? Number(k.stop) : null, lots: Number(k.lots) || 1, ts: Date.now() });
+    saveBook();
+    setNote("已登记：" + helpers().symName(sym) + " " + DIR_TXT[k.dir] + " " + (Number(k.lots) || 1) + " 手 @" + q.last);
+    renderSheet(true);
+    renderPositions();
+    renderAlert();
+  }
+
+  function closePosition(id, exitRaw) {
+    const i = st.book.open.findIndex(p => p.id === id);
+    if (i < 0) return;
+    const p = st.book.open[i];
+    const exit = Number(String(exitRaw).replace(/,/g, ""));
+    if (!(exit > 0)) { setNote("平仓价没填对，这一笔还没结算"); renderPositions(); return; }
+    const now = Date.now();
+    const mult = st.data.multiplier[pfxOf(p.sym)] || null;
+    const c = window.SzdGuard.closeCalc(p, exit, mult, now);
+    st.book.open.splice(i, 1);
+    st.book.closed.push(Object.assign({}, p, { closeTs: now, closePrice: exit, pts: c.pts, yuan: c.yuan }));
+    st.book.closed = st.book.closed.slice(-200);
+    st.closeId = null;
+    saveBook();
+    setNote("已了结：" + helpers().symName(p.sym) + " " + DIR_TXT[p.dir] + " " + p.price + " → " + exit + "：" +
+      (c.pts === 0 ? "0" : (c.pts > 0 ? "+" : "") + c.pts) + " 点" + (c.yuan === null ? "" : "，" + E.fmtYuan(c.yuan)) + "，拿了 " + c.minutes + " 分钟");
+    renderPositions();
+    renderAlert();
+    if (st.current) renderSheet(true);
   }
 
   function drawChart(cv, daily) {
@@ -514,10 +596,22 @@
     for (const id of ["#page-market", "#page-signals"]) {
       $(id).addEventListener("click", e => { const c = e.target.closest("[data-sym]"); if (c) openSheet(c.dataset.sym); });
     }
+    $("#page-market").addEventListener("click", e => {
+      const close = e.target.closest('[data-act="close"]');
+      if (close) { st.closeId = close.dataset.id; renderPositions(); const inp = $("#posWrap input[name=exit]"); if (inp) inp.focus(); return; }
+      if (e.target.closest('[data-act="cancelclose"]')) { st.closeId = null; renderPositions(); }
+    });
+    $("#page-market").addEventListener("submit", e => {
+      const f = e.target.closest('[data-form="close"]');
+      if (!f) return;
+      e.preventDefault();
+      closePosition(f.dataset.id, f.querySelector("input[name=exit]").value);
+    });
     $("#sheet").addEventListener("click", e => {
       const segB = e.target.closest(".seg button");
       if (segB && st.check) {
-        st.check[segB.dataset.k] = segB.dataset.k === "held" ? Number(segB.dataset.v) : segB.dataset.v;
+        const key = segB.dataset.k;
+        st.check[key] = key === "held" || key === "lots" ? Number(segB.dataset.v) : segB.dataset.v;
         renderSheet(true);
         return;
       }
@@ -525,6 +619,7 @@
       if (!b || !st.current) return;
       if (b.dataset.act === "back") history.back();
       else if (b.dataset.act === "ask") askCoach(st.current);
+      else if (b.dataset.act === "register") registerOpen();
       else if (b.dataset.act === "refresh") {
         delete st.snapErr[st.current];
         renderSheet();
@@ -608,13 +703,24 @@
   /** 每秒：时钟、时段、红线提醒、教练等待计时（都不碰网络） */
   function tick() {
     if (!st.data) return;
+    const now = Date.now();
     renderTop();
     renderAlert();
     if (chat.busy) {
       const t = $("#thinking");
       if (t) t.textContent = "思考中… " + Math.round((Date.now() - chat.t0) / 1000) + " 秒";
     }
+    // 每 5 秒更新一次「已拿多久」；登记/结算的提示停留 30 秒后自己消失
+    if (++tick.n % 5 === 0) {
+      if (st.note && now - st.noteTs > 30000) { st.note = ""; renderPositions(); }
+      renderPositions();
+      if (st.current && !$("#sheet").querySelector("input:focus")) {
+        const line = $("#sheet .regline.on");
+        if (line) renderSheet();
+      }
+    }
   }
+  tick.n = 0;
 
   /** 顶栏刷新按钮：行情 + 当前看到的品种全部重算 */
   async function refreshAll() {

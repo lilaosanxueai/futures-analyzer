@@ -6,7 +6,67 @@
 (function () {
   "use strict";
   window.SzdViews = function (h) {
-    const { st, S, esc, cls, fmtPrice, pctTxt, num, yuan, pfxOf, dirChip, symName, verdictOf } = h;
+    const { st, S, G, esc, cls, fmtPrice, pctTxt, num, yuan, pfxOf, dirChip, symName, verdictOf } = h;
+
+    const sgnTxt = v => (v > 0 ? "+" : "") + String(v);
+    function fmtDur(ms) {
+      const t = Math.max(0, Math.floor(ms / 1000));
+      const hh = Math.floor(t / 3600), mm = Math.floor(t % 3600 / 60), ss = t % 60;
+      return (hh ? hh + ":" + String(mm).padStart(2, "0") : mm) + ":" + String(ss).padStart(2, "0");
+    }
+    const redConst = (k, d) => (st.redline && st.redline.consts && st.redline.consts[k]) || d;
+    const discOf = k => (st.redline && st.redline.discipline && Number(st.redline.discipline[k])) || 0;
+
+    // ---------------------------------------------------------------- 手里的单（手动登记）
+
+    function positionsCard() {
+      const b = st.book;
+      if (!b) return "";
+      const open = b.open || [], closed = b.closed || [];
+      const now = Date.now();
+      const day = G.tradingDay(now);
+      const doneToday = closed.filter(x => G.tradingDay(x.ts) === day);
+      const cut = redConst("hold_cut_min", 30);
+      if (!open.length && !doneToday.length && !st.note) return "";
+      let html = `<div class="card"><div class="cardtitle">手里的单 <span class="tag">手动登记，不是期货通的真实持仓</span></div>`;
+      for (const p of open) {
+        const name = symName(p.sym);
+        const q = st.quotes[p.sym];
+        const mult = st.data.multiplier[pfxOf(p.sym)] || null;
+        const calc = q && q.last ? G.closeCalc(p, q.last, mult, now) : null;
+        const held = now - p.ts;
+        const late = held >= cut * 60000;
+        if (st.closeId === p.id) {
+          html += `<form class="row closing" data-form="close" data-id="${esc(p.id)}"><span class="muted small">${esc(name)}${p.dir === "long" ? "多" : "空"}平在</span>
+            <input name="exit" autocomplete="off" inputmode="decimal" value="${q && q.last ? esc(String(q.last)) : ""}" placeholder="平仓价">
+            <button type="submit" class="primary smallbtn">确认</button><button type="button" class="smallbtn" data-act="cancelclose">取消</button></form>`;
+          continue;
+        }
+        const pnl = calc
+          ? `<div class="${cls(calc.pts)}">${calc.pts === 0 ? "0" : esc(sgnTxt(calc.pts))} 点</div>
+             <div class="muted small ${cls(calc.yuan || 0)}">${calc.yuan === null ? "这个品种没有乘数，算不出金额" : esc(yuan(calc.yuan))}</div>`
+          : '<div class="muted small">没有行情</div>';
+        html += `<div class="posrow${late ? " late" : ""}">
+          <div class="l"><b>${esc(name)}</b><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span><span class="code">${p.lots || 1} 手 @${esc(p.price)}</span>
+            <div class="muted small">止损 ${p.stop ? esc(String(p.stop)) : "—"} · 已拿 <span class="elapsed${late ? " late" : ""}">${fmtDur(held)}</span></div></div>
+          <div class="r">${pnl}</div>
+          <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
+        </div>`;
+      }
+      const dmax = discOf("daily_max_trades");
+      const openedToday = G.posSummary(b, "", "", now).openedToday;
+      const known = doneToday.filter(x => x.yuan !== null && x.yuan !== undefined);
+      let foot = "";
+      if (dmax > 0) foot += `今天已开 <b class="${openedToday >= dmax ? "up" : ""}">${openedToday}</b> 笔（你定的上限 ${dmax} 笔）`;
+      if (doneToday.length) {
+        const sum = known.reduce((a, x) => a + x.yuan, 0);
+        foot += (foot ? "；" : "") + `已了结 ${doneToday.length} 笔` + (known.length ? `，合计 <b class="${cls(sum)}">${esc(yuan(sum))}</b>（不含手续费）` : "");
+      }
+      if (foot) html += `<div class="muted small foot">${foot}</div>`;
+      if (st.note) html += `<div class="small posnote">${esc(st.note)}</div>`;
+      html += `</div>`;
+      return html;
+    }
 
     const badgeOf = sym => {
       const v = verdictOf(sym);
@@ -63,6 +123,7 @@
 
     function market() {
       let html = redlineStrip();
+      html += `<div id="posWrap">${positionsCard()}</div>`;
       if (!st.watch.length) html += `<div class="card empty">自选是空的。点右上角 ⚙ 添加品种。</div>`;
       for (const sym of st.watch) html += quoteCard(sym);
       const n = Object.keys(st.quotes).length;
@@ -199,14 +260,36 @@
     }
 
     function checkCard() {
-      const k = st.check || { dir: "long", held: 0, stop: "" };
+      const k = st.check || { dir: "long", held: 0, stop: "", lots: 1 };
       return `<div class="card" id="checkCard"><div class="cardtitle">🚦 开仓前自检</div>
         <div class="muted small">想在这里开仓？先填三项。它挡不住你下单，但会把你自己的成交数字摆到眼前。</div>
         <div class="muted small">方向</div>${seg("dir", [["long", "做多"], ["short", "做空"]], k.dir)}
         <div class="muted small">手里已有同品种同向的单</div>${seg("held", [[0, "0 笔"], [1, "1 笔"], [2, "2 笔"], [3, "3 笔以上"]], k.held)}
         <form class="row checkin" id="checkForm"><input id="stopInput" autocomplete="off" inputmode="decimal" placeholder="止损价（具体数字）" value="${esc(k.stop)}"><button type="submit" class="primary">看结果</button></form>
         ${st.checkResult ? checkResult(st.checkResult) : ""}
+        ${regLine()}
       </div>`;
+    }
+
+    /** 快叠满时的那句提醒：数字取自导出的行为画像，不在代码里写死 */
+    function stackWarning(nextN) {
+      const stack = (st.redline && st.redline.flaws || []).filter(f => f.name === "叠加同向仓位")[0];
+      return `<div class="risk stop">再登记就是同品种同方向的第 ${nextN} 笔。${stack ? esc(stack.evidence) : "同品种同向叠加，越叠越亏"}</div>`;
+    }
+
+    /** 自检卡底部：要么「登记这笔开仓」，要么显示已经登记的持仓和拿了多久 */
+    function regLine() {
+      const k = st.check || { dir: "long", lots: 1 };
+      const mine = ((st.book && st.book.open) || []).filter(p => p.sym === st.current && p.dir === k.dir);
+      if (mine.length) {
+        return `<div class="regline on">✓ 已登记 ${mine.length} 笔：${mine.map(p => `${p.lots || 1} 手 @${esc(p.price)}，已拿 ${fmtDur(Date.now() - p.ts)}`).join("；")}。
+          拿过 ${redConst("hold_cut_min", 30)} 分钟、同向叠满时会提醒；平掉后在「行情」页点「已平」结算。</div>
+          <button class="wide ghost" data-act="register">再登记一笔同向的单</button>
+          ${mine.length >= redConst("stack_limit", 3) - 1 ? stackWarning(mine.length + 1) : ""}`;
+      }
+      return `<button class="wide primary" data-act="register">＋ 登记这笔开仓</button>
+        <div class="muted small">手数</div>${seg("lots", [[1, "1 手"], [2, "2 手"], [3, "3 手"], [5, "5 手"]], k.lots || 1)}
+        <div class="muted small">登记 = 记下开仓时间、止损和手数（价格用当前最新价）。之后拿过 ${redConst("hold_cut_min", 30)} 分钟、同向叠到 ${redConst("stack_limit", 3)} 笔、今天开到 ${discOf("daily_max_trades") || "—"} 笔时，这里和顶部都会提醒。</div>`;
     }
 
     function checkResult(res) {
@@ -370,6 +453,6 @@
         : ["我今天特别想交易，先拦一下我", "又到 21 点了，提醒我该注意什么", "为什么我总是拿不住盈利单"];
     }
 
-    return { redlineStrip: redlineStrip, market: market, signals: signals, redline: redline, sheet: sheet, chatMsg: chatMsg, mdLite: mdLite, quickPrompts: quickPrompts };
+    return { redlineStrip: redlineStrip, market: market, signals: signals, redline: redline, sheet: sheet, chatMsg: chatMsg, mdLite: mdLite, quickPrompts: quickPrompts, positionsCard: positionsCard };
   };
 })();

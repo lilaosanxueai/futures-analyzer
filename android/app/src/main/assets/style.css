@@ -200,3 +200,16 @@ body.kb main { padding-bottom: 12px; }
 .dot.red { background: var(--stop); }
 .dot.yellow { background: var(--warn); }
 .dot.green { background: var(--down); }
+
+/* ---------- 手里的单（手动登记） ---------- */
+.posrow { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.posrow:last-of-type { border-bottom: 0; }
+.posrow .l { flex: 1; min-width: 0; }
+.posrow .r { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
+.posrow.late { background: linear-gradient(90deg, rgba(239, 68, 68, .14), transparent 70%); }
+.elapsed.late { color: var(--stop); font-weight: 700; }
+.card .foot { margin-top: 6px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.card .posnote { color: #bbf7d0; margin-top: 6px; }
+.closing input { max-width: 130px; }
+#checkCard .wide { margin: 10px 0 4px; }
+#checkCard .regline { margin-top: 10px; }

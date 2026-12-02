@@ -7,16 +7,101 @@
  * 金额一律说元，跨品种不比点数。它是提醒，不是拦截——手机挡不住下单。
  */
 (function (root, factory) {
-  if (typeof module === "object" && module.exports) module.exports = factory(require("./engine.js"));
-  else root.SzdGuard = factory(root.SzdEngine);
-})(typeof globalThis !== "undefined" ? globalThis : this, function (E) {
+  if (typeof module === "object" && module.exports) module.exports = factory(require("./engine.js"), require("./sources.js"));
+  else root.SzdGuard = factory(root.SzdEngine, root.SzdSources);
+})(typeof globalThis !== "undefined" ? globalThis : this, function (E, S) {
   "use strict";
+
+  /** 交易日键，与电脑版 _trading_day 一致：北京时间 20:00 起归下一自然日（夜盘属于次日交易日） */
+  function tradingDay(nowMs) {
+    const d = S.bjDate(nowMs);
+    if (d.getHours() >= 20) d.setDate(d.getDate() + 1);
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+
+  /**
+   * 手机上手动登记的开/平仓记录 → 自检要用的三个数。
+   * book = { open: [{id, sym, dir, price, stop, lots, ts}], closed: [{…, closeTs, closePrice, pts, yuan}] }
+   * @returns {{sameDirHeld: number, openedToday: number, lastLossAgoMin: number|null}}
+   */
+  function posSummary(book, sym, dir, nowMs) {
+    const open = (book && book.open) || [];
+    const closed = (book && book.closed) || [];
+    const day = tradingDay(nowMs);
+    let same = 0, today = 0, lastLoss = null;
+    for (const p of open) {
+      if (p.sym === sym && p.dir === dir) same++;
+      if (tradingDay(p.ts) === day) today++;
+    }
+    for (const c of closed) {
+      if (tradingDay(c.ts) === day) today++;
+      // 没有乘数的品种算不出金额（yuan 为 null），不当成亏损
+      if (c.yuan !== null && c.yuan !== undefined && c.yuan < 0 && c.closeTs <= nowMs && (lastLoss === null || c.closeTs > lastLoss)) lastLoss = c.closeTs;
+    }
+    return { sameDirHeld: same, openedToday: today, lastLossAgoMin: lastLoss === null ? null : Math.floor((nowMs - lastLoss) / 60000) };
+  }
+
+  /** 平仓结算：点数、金额（点数 × 乘数 × 手数）、拿了几分钟 */
+  function closeCalc(p, exitPrice, mult, closeMs) {
+    const pts = (exitPrice - p.price) * (p.dir === "long" ? 1 : -1);
+    const lots = Number(p.lots) || 1;
+    return {
+      pts: E.pyRound(pts, 2),
+      yuan: mult ? E.pyRound(pts * mult * lots, 1) : null,
+      minutes: Math.max(0, Math.round((closeMs - p.ts) / 60000)),
+    };
+  }
+
+  function flawOf(r, name) {
+    return r && (r.flaws || []).filter(f => f.name === name)[0] || null;
+  }
+
+  /** 持仓提醒：拿过时限、同向叠满、今天开到上限。每条都带着对应那条过了统计检验的结论原文 */
+  function positionAlerts(book, r, nowMs, nameOf) {
+    const out = [];
+    const open = (book && book.open) || [];
+    const consts = (r && r.consts) || {};
+    const cut = consts.hold_cut_min || 30;
+    const limit = consts.stack_limit || 3;
+    const hold = flawOf(r, "拿得越久越亏"), stack = flawOf(r, "叠加同向仓位"), over = flawOf(r, "超量交易");
+    const name = sym => (nameOf ? nameOf(sym) : sym);
+    for (const p of open) {
+      const min = (nowMs - p.ts) / 60000;
+      if (min >= cut) {
+        out.push({ level: "red", kind: "hold", id: p.id,
+          text: `${name(p.sym)}${p.dir === "long" ? "多单" : "空单"}已经拿了 ${Math.floor(min)} 分钟`,
+          detail: hold ? hold.antidote : `${cut} 分钟内没按预期走出来就离场` });
+      }
+    }
+    const groups = new Map();
+    for (const p of open) {
+      const k = p.sym + "|" + p.dir;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(p);
+    }
+    for (const list of groups.values()) {
+      if (list.length >= limit) {
+        out.push({ level: "red", kind: "stack", text: `${name(list[0].sym)}同向已经叠了 ${list.length} 笔`,
+          detail: stack ? stack.antidote : "不再加" });
+      }
+    }
+    const dmax = r && r.discipline ? Number(r.discipline.daily_max_trades) : 0;
+    if (dmax > 0) {
+      const today = posSummary(book, "", "", nowMs).openedToday;
+      if (today >= dmax) {
+        out.push({ level: "red", kind: "over", text: `今天已开 ${today} 笔，到你自己定的上限 ${dmax} 笔`,
+          detail: over ? over.antidote : "上限是你自己定的规则，到了就停" });
+      }
+    }
+    return out;
+  }
 
   /**
    * @param input {{symbol: string, dir: "long"|"short", held: number, stop: number|null}}
    *   held：开仓时手里已有的同品种同向仓位数（3 代表「3 笔以上」）
    * @param ctx   {{hour: number, minute: number, redline: object|null, snap: object|null, sig: object|null,
-   *                prefixOf: (sym: string) => string, multiplier: number|null}}
+   *                prefixOf: (sym: string) => string, multiplier: number|null,
+   *                book: object|null（手机上登记的开/平仓）, nowMs: number}}
    * @returns {{items: {level: string, title: string, detail: string}[], red: number, yellow: number,
    *            verdict: "red"|"yellow"|"green", summary: string}}
    */
@@ -62,12 +147,23 @@
     const stack = flaw("叠加同向仓位");
     const held = Math.max(0, Number(input.held) || 0);
     if (held >= 3) {
-      add("red", "已有 3 笔以上同向仓，还要再加",
-        (stack ? stack.evidence + "——越叠越亏" : "同品种同向叠加，越叠越亏"));
+      add("red", "已有 3 笔以上同向仓，还要再加", stack ? stack.evidence : "同品种同向叠加，越叠越亏");
     } else if (held > 0) {
       add("yellow", `手里已有 ${held} 笔同向仓`, stack ? "要加仓只在浮盈的一侧加，并按总手数算风险" : "按总手数算风险");
     } else {
       add("green", "空手进场", stack ? stack.tag : "没有叠加仓位");
+    }
+
+    // ④b 今天开得够多了吗、是不是在冷静期里——都只看手机上手动登记的开/平仓记录，没登记就不知道
+    const disc = r && r.discipline ? r.discipline : null;
+    const sum = posSummary(ctx.book || null, sym, dir, ctx.nowMs === undefined ? Date.now() : ctx.nowMs);
+    if (disc && Number(disc.daily_max_trades) > 0 && sum.openedToday >= Number(disc.daily_max_trades)) {
+      const over = flaw("超量交易");
+      add("red", `今天已开 ${sum.openedToday} 笔，到你自己定的上限 ${disc.daily_max_trades} 笔`, over ? over.antidote : "上限是你自己定的规则，到了就停");
+    }
+    if (disc && Number(disc.cooling_min) > 0 && sum.lastLossAgoMin !== null && sum.lastLossAgoMin < Number(disc.cooling_min)) {
+      add("yellow", `冷静期内：上一笔亏损平仓才 ${sum.lastLossAgoMin} 分钟`,
+        `这是你自己设的规则（亏损后 ${disc.cooling_min} 分钟内不再开）。历史上亏了马上再开的单子并不比赚了再开的更差，所以只按规则提醒，不给你贴「报复性交易」的标签`);
     }
 
     // ⑤ 止损：答不上来本身就是答案；答上来就折成金额
@@ -158,5 +254,5 @@
     return { items: items, red: red, yellow: yellow, verdict: verdict, summary: summary };
   }
 
-  return { runCheck: runCheck };
+  return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts };
 });

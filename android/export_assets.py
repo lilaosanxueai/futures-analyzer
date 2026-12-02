@@ -59,9 +59,10 @@ def main() -> int:
 
     rp = app._risk_profile()
     watch = sorted(s for s in (app._MONITOR.get("watch") or []) if s)
-    cfg = app.load_config().get("ths_symbol_map") or {}
+    cfg = app.load_config()
+    disc = cfg.get("discipline") or {}
     if not watch:
-        watch = sorted(cfg) or []
+        watch = sorted(cfg.get("ths_symbol_map") or {})
     redline = {
         "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "based_on": rp.get("based_on"),
@@ -77,6 +78,8 @@ def main() -> int:
         "signal_record": app._sig_record(),
         "watch": watch,
         "consts": {"hold_cut_min": app.HOLD_CUT_MIN, "stack_limit": app.STACK_LIMIT},
+        # 手机版自检要用的两条纪律（电脑版实际在用的只有这两个；不含账户、密钥等任何敏感项）
+        "discipline": {k: disc.get(k) for k in ("daily_max_trades", "cooling_min")},
     }
 
     ASSETS.mkdir(parents=True, exist_ok=True)
