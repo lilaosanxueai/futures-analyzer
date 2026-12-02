@@ -1,0 +1,330 @@
+/*
+ * 散户之盾 · 手机独立版 —— 页面渲染（纯模板函数，不碰网络、不改状态）
+ * 由 app.js 调用：SzdViews(helpers).market() / signals() / redline() / sheet() ...
+ * 所有来自网络、模型、本地存储的文字都先过 esc()；宽度之类的样式用 data-w 由 app.js 事后设置（CSP 不允许内联 style）。
+ */
+(function () {
+  "use strict";
+  window.SzdViews = function (h) {
+    const { st, S, esc, cls, fmtPrice, pctTxt, num, yuan, pfxOf, dirChip, symName, verdictOf } = h;
+
+    const badgeOf = sym => {
+      const v = verdictOf(sym);
+      if (v && v.verdict === "停") return `<span class="badge stop">禁开仓</span>`;
+      if (v && v.verdict === "减") return `<span class="badge warn">手数减半</span>`;
+      return "";
+    };
+
+    /** 顶部常驻的红线条：只列数据站得住的几条 */
+    function redlineStrip() {
+      const r = st.redline;
+      if (!r) return "";
+      const flaws = (r.flaws || []).map(f => f.name);
+      const parts = [];
+      if (flaws.includes("叠加同向仓位")) parts.push(`同品种同向最多 ${r.consts.stack_limit} 笔`);
+      if (flaws.includes("拿得越久越亏")) parts.push(`拿过 ${r.consts.hold_cut_min} 分钟没走出来就离场`);
+      const stops = Object.keys(r.symbols || {}).filter(s => r.symbols[s].verdict === "停").map(s => pfxOf(s));
+      if (stops.length) parts.push(`${stops.join("/")} 禁开仓`);
+      const hours = (r.bad_hours || []).map(x => x.hour + ":00");
+      if (hours.length) parts.push(`${hours.join("/")} 能不开就不开`);
+      return parts.length
+        ? `<div class="strip"><b>红线</b>（你 ${r.based_on} 笔真实成交里统计上站得住的）：${esc(parts.join(" · "))}</div>`
+        : "";
+    }
+
+    // ---------------------------------------------------------------- 行情
+
+    function quoteCard(sym) {
+      const q = st.quotes[sym], c = st.snaps[sym];
+      const pfx = pfxOf(sym);
+      const active = S_active(pfx);
+      const name = (q && q.name) || symName(sym);
+      let row2 = `<span class="lab">${q ? "分析中…" : "等待行情…"}</span>`;
+      let chip = "";
+      if (c) {
+        const pct60 = c.snap.trend.pct60;
+        row2 = `<span class="lab">资金 ${esc(c.snap.capital.state5 || "数据不足")}</span>` +
+          `<span class="pos"><i data-w="${pct60 === null ? 50 : pct60}"></i></span>` +
+          `<span class="lab">60日 ${pct60 === null ? "—" : num(pct60) + "%"}分位</span>`;
+        chip = dirChip(c.sig.direction);
+      }
+      return `<div class="card qcard${active ? "" : " idle"}" data-sym="${esc(sym)}">
+        <div class="q1">
+          <div class="nm"><b>${esc(name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>
+          <div class="px ${cls(q && q.change)}">${q ? esc(fmtPrice(q.last)) : "—"}<small>${q ? esc(pctTxt(q.change_pct)) : ""}</small></div>
+        </div>
+        <div class="row2">${row2}${chip}</div>
+      </div>`;
+    }
+
+    function S_active(pfx) {
+      return S.domesticSessionActive(pfx, st.data.night_close);
+    }
+
+    function market() {
+      let html = redlineStrip();
+      if (!st.watch.length) html += `<div class="card empty">自选是空的。点右上角 ⚙ 添加品种。</div>`;
+      for (const sym of st.watch) html += quoteCard(sym);
+      const n = Object.keys(st.quotes).length;
+      html += `<div class="muted small center">${n ? `行情 ${n} 个品种 · ` : ""}新浪公开接口，约 3–5 秒延迟${st.data.exported_at ? " · 引擎同步于 " + esc(st.data.exported_at) : ""}</div>`;
+      return html;
+    }
+
+    // ---------------------------------------------------------------- 信号
+
+    function signalBlock(sym, c) {
+      const s = c.sig;
+      const d = s.direction;
+      const confCls = d === "long" ? "up" : d === "short" ? "down" : "";
+      let html = `<div class="conf"><i class="${confCls}" data-w="${s.confidence}"></i></div>
+        <div class="muted small">置信度 ${s.confidence}/100${s.trap_risk !== null ? ` · 散户陷阱指数 ${s.trap_risk}/100` : ""}</div>`;
+      if (s.evidence.length) html += `<ul class="evi">${s.evidence.map(e => `<li>${esc(e)}</li>`).join("")}</ul>`;
+      const tf = s.timeframes;
+      const lab = x => ({ long: "偏多", short: "偏空", watch: "中性" }[x]);
+      html += `<div class="tf">
+        <div>短期<b class="${cls(d === "long" ? 1 : d === "short" ? -1 : 0)}">${lab(d)}</b></div>
+        <div>中期<b class="${cls(tf.medium.direction === "long" ? 1 : tf.medium.direction === "short" ? -1 : 0)}">${lab(tf.medium.direction)}</b></div>
+        <div>长期<b class="${cls(tf.long.direction === "long" ? 1 : tf.long.direction === "short" ? -1 : 0)}">${lab(tf.long.direction)}</b></div>
+      </div>`;
+      if (s.risk_note) html += `<div class="risk${verdictOf(sym) && verdictOf(sym).verdict === "停" ? " stop" : ""}">${esc(s.risk_note)}</div>`;
+      return html;
+    }
+
+    function signals() {
+      const rec = st.redline && st.redline.signal_record;
+      let html = redlineStrip();
+      if (rec && rec.n) {
+        html += `<div class="note">引擎在电脑版的实测命中率：${rec.hit_rate}%（${rec.n} 次里中 ${rec.hits} 次，95% 区间 ${rec.lo}–${rec.hi}%）。它只是资金方向的读数，不是预测；手机版没有席位和库存两票。</div>`;
+      } else {
+        html += `<div class="note">这是资金方向的读数，不是预测；手机版没有席位和库存两票。</div>`;
+      }
+      for (const sym of st.watch) {
+        const c = st.snaps[sym], q = st.quotes[sym];
+        const name = (q && q.name) || symName(sym);
+        html += `<div class="card" data-sym="${esc(sym)}">
+          <div class="sighead"><div class="nm"><b>${esc(name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>${c ? dirChip(c.sig.direction) : '<span class="muted small">分析中…</span>'}</div>
+          ${c ? signalBlock(sym, c) : `<div class="muted small">${q ? esc(pctTxt(q.change_pct)) + " · 等待分析" : esc(st.qErr || "没有行情")}</div>`}
+        </div>`;
+      }
+      return html;
+    }
+
+    // ---------------------------------------------------------------- 红线
+
+    function redline() {
+      const r = st.redline;
+      if (!r) {
+        return `<div class="card empty">红线数据还没导出。<br><br>在电脑上的项目根目录运行：<br><code>.venv\\Scripts\\python.exe android\\export_assets.py</code><br>然后重新打包安装。</div>`;
+      }
+      let html = redlineStrip();
+      html += `<div class="note">以下都来自你 ${r.based_on} 笔真实成交的统计，一律按金额（元）；导出于 ${esc(r.exported_at)}。在电脑上重新运行 export_assets.py 并打包即可更新。</div>`;
+
+      // 判停 / 减仓
+      const vs = Object.keys(r.symbols || {}).filter(s => r.symbols[s].verdict !== "留").sort((a, b) => r.symbols[a].total_yuan - r.symbols[b].total_yuan);
+      if (vs.length) {
+        html += `<div class="card"><div class="cardtitle">品种判定</div>`;
+        for (const s of vs) {
+          const v = r.symbols[s];
+          const stop = v.verdict === "停";
+          html += `<div class="verdict"><span class="badge ${stop ? "stop" : "warn"}">${stop ? "停" : "减"}</span>
+            <div class="v"><b>${esc(symName(s))}</b> <span class="code">${esc(s)}</span><div class="muted small">${v.n} 笔合计 ${esc(yuan(v.total_yuan))}，平均每笔 ${esc(yuan(v.avg_yuan))}，是标准误的 ${num(Math.abs(v.t))} 倍，盈亏比 ${num(v.plr)}${v.dir_ban ? `；<span class="badge ban">禁做${v.dir_ban === "long" ? "多" : "空"}</span>` : ""}</div>
+            <div class="muted small">${stop ? "你在这个品种上实亏且不是运气——实盘不做它" : "手数减半，别因为「这次看准了」加回去"}</div></div></div>`;
+        }
+        html += `</div>`;
+      }
+
+      // 失血时段
+      if ((r.bad_hours || []).length) {
+        html += `<div class="card"><div class="cardtitle">失血时段</div>`;
+        for (const hh of r.bad_hours) {
+          html += `<div class="verdict"><span class="badge stop">${hh.hour}:00</span><div class="v"><b>${hh.n} 笔合计 ${esc(yuan(hh.total_yuan))}</b><div class="muted small">平均每笔 ${esc(yuan(hh.avg_yuan))}，是标准误的 ${num(Math.abs(hh.t))} 倍；胜率 ${num(hh.win_rate)}%</div></div></div>`;
+        }
+        html += `</div>`;
+      }
+
+      // 行为画像
+      if ((r.flaws || []).length) {
+        html += `<div class="card"><div class="cardtitle">行为画像（过了统计检验的）</div>`;
+        for (const f of r.flaws) {
+          html += `<div class="flaw"><div class="tag">${esc(f.name)}：${esc(f.tag)}</div><p>${esc(f.evidence)}</p><p class="antidote">→ ${esc(f.antidote)}</p></div>`;
+        }
+        html += `</div>`;
+      }
+
+      // 规则挖掘
+      if ((r.mine_rules || []).length) {
+        html += `<div class="card rule"><div class="cardtitle">从你的成交里挖出来的规律</div>`;
+        for (const m of r.mine_rules) {
+          html += `<p>${esc(m.rule)}</p><p><b>做法：</b>${esc(m.action)}</p><p class="muted small">${esc(m.evidence)}</p>`;
+        }
+        html += `</div>`;
+      }
+
+      // 核对过不成立的
+      if ((r.not_supported || []).length) {
+        html += `<div class="card"><div class="cardtitle">核对过、数据不支持的说法</div>`;
+        for (const n of r.not_supported) html += `<div class="ns"><b>${esc(n.claim)}</b>${esc(n.finding)}</div>`;
+        html += `</div>`;
+      }
+
+      // 判定规则
+      const rules = r.rules || {};
+      html += `<div class="card muted small"><div class="cardtitle inherit">怎么判的</div>` +
+        Object.keys(rules).map(k => `<div>${esc(rules[k])}</div>`).join("") + `</div>`;
+      return html;
+    }
+
+    // ---------------------------------------------------------------- 品种页
+
+    function partyBlock(title, p) {
+      return `<div class="party"><b>${esc(title)}：${esc(p.stance)}<span class="tag">${esc({ high: "高", medium: "中", low: "低" }[p.confidence] || p.confidence)}置信</span></b>
+        <div class="muted">${esc(p.evidence)}</div><div class="intent">→ ${esc(p.intent)}</div></div>`;
+    }
+
+    function sheet() {
+      const sym = st.current;
+      if (!sym) return "";
+      const q = st.quotes[sym], c = st.snaps[sym];
+      const pfx = pfxOf(sym);
+      const name = (q && q.name) || symName(sym);
+      const v = verdictOf(sym);
+      const stop = v && v.verdict === "停";
+      let html = `<div class="sheet-head"><div class="r1">
+        <button class="back" data-act="back" aria-label="返回">‹</button>
+        <div class="nm"><b>${esc(name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>
+        <div class="px ${cls(q && q.change)}">${q ? esc(fmtPrice(q.last)) : "—"}<small>${q ? esc(pctTxt(q.change_pct)) + " · " + esc(q.time) : "等待行情"}</small></div>
+      </div></div><div class="sheet-body">`;
+      if (stop) {
+        html += `<div class="card stopcard"><div class="risk stop">G12 判停：${v.n} 笔合计 ${esc(yuan(v.total_yuan))}——你在这个品种上实亏，实盘禁开仓。下面的分析拿来看盘可以，别拿来做开仓理由。</div></div>`;
+      }
+      if (!c) {
+        html += `<div class="card empty">${esc(st.snapErr[sym] || "正在拉取日线、分钟线并计算…")}${st.snapErr[sym] ? `<div class="ask"><button data-act="refresh" class="primary">重试</button></div>` : ""}</div></div>`;
+        return html;
+      }
+      const s = c.snap;
+      html += `<div class="card"><canvas class="chart" id="chart"></canvas><div class="muted small center">近 ${c.daily.length < 120 ? c.daily.length : 120} 个交易日收盘价（底色 = 60 日区间，虚线 = 20 日中枢）</div></div>`;
+
+      // 一句话结论
+      html += `<div class="card"><div class="concl">${esc(s.conclusion)}</div></div>`;
+
+      // 信号
+      html += `<div class="sec"><h4>方向研判</h4>${signalBlock(sym, c)}</div>`;
+
+      // 阶段与剧本
+      const pb = s.playbook;
+      html += `<div class="sec"><h4>行情阶段 · 博弈周期</h4>
+        <div><b>${esc(s.regime.label)}</b> · ${esc(s.cycle.stage)}</div>
+        <div class="muted small">${esc(s.regime.desc)}</div>
+        <ul class="plain">
+          <li><b>主力在做什么：</b>${esc(pb.main_force)}</li>
+          <li><b>动机：</b>${esc(pb.force_motive)}</li>
+          <li><b>收割链：</b>${esc(pb.harvest_chain)}</li>
+          <li><b>最危险的幻想：</b>${esc(pb.fantasy)}</li>
+        </ul>
+        <div class="antidote"><b>顺应：</b>${esc(pb.follow)}</div>
+        <div class="antidote"><b>资金结论：</b>${esc(s.follow)}</div>
+      </div>`;
+
+      // 资金
+      const cap = s.capital, t = s.trend;
+      html += `<div class="sec"><h4>资金（日线）</h4>
+        <div class="kv">
+          <span class="k">5 日状态</span><span>${esc(cap.state5 || "数据不足")}</span>
+          <span class="k">资金评分</span><span>${cap.score > 0 ? "+" : ""}${cap.score}（${esc(cap.bias)}）</span>
+          <span class="k">5 日涨跌</span><span class="${cls(cap.price_chg5)}">${esc(pctTxt(cap.price_chg5))}</span>
+          <span class="k">5 日持仓</span><span>${cap.oi_chg5 === null ? "—" : esc(num(cap.oi_chg5)) + "%"}</span>
+          <span class="k">20 日持仓</span><span>${cap.oi_trend20 === null ? "—" : esc(num(cap.oi_trend20)) + "%"}</span>
+          <span class="k">量能</span><span>${cap.vol_ratio === null ? "—" : esc(num(cap.vol_ratio)) + "× 60日均量"}</span>
+          <span class="k">持仓分位</span><span>${cap.oi_pct === undefined ? "—" : esc(num(cap.oi_pct)) + "%（近 60 日）"}</span>
+          <span class="k">今日持仓</span><span>${s.oi_chg_today === null ? "换月或数据不足，不比" : (s.oi_chg_today > 0 ? "+" : "") + esc(num(s.oi_chg_today)) + " 手（现 " + esc(Number(s.position || 0).toLocaleString("en-US")) + "）"}</span>
+        </div>
+        ${cap.factors.length ? `<ul class="plain">${cap.factors.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+      </div>`;
+
+      // 日内
+      const it = s.intraday;
+      html += `<div class="sec"><h4>日内（分钟线）</h4>
+        <div class="kv">
+          <span class="k">当日区间</span><span>${it.day_low === null ? "—" : esc(num(it.day_low)) + " ~ " + esc(num(it.day_high))}</span>
+          <span class="k">区间位置</span><span>${it.pos_pct === null ? "—" : esc(num(it.pos_pct)) + "% 分位"}</span>
+          <span class="k">VWAP</span><span>${it.vwap === null ? "—" : esc(num(it.vwap)) + "（偏离 " + esc(pctTxt(it.vwap_dev)) + "）"}</span>
+          <span class="k">5 / 15 / 30 分钟</span><span class="${cls(it.chg15m)}">${esc(pctTxt(it.chg5m))} / ${esc(pctTxt(it.chg15m))} / ${esc(pctTxt(it.chg30m))}</span>
+          <span class="k">15 分钟持仓</span><span>${it.pos_chg15 === null ? "—" : (it.pos_chg15 > 0 ? "+" : "") + esc(num(it.pos_chg15)) + " 手（" + esc(it.state || "—") + "）"}</span>
+          <span class="k">量能</span><span>${it.vol_ratio === null ? "—" : esc(num(it.vol_ratio)) + "× 日均"} · 连续 ${Math.abs(it.streak || 0)} 根${it.streak >= 0 ? "阳" : "阴"}线</span>
+        </div>
+        ${it.rhythm && it.rhythm.label ? `<div class="muted small">${esc(it.rhythm.label)}</div>` : ""}
+        ${it.pattern ? `<div class="warnline"><b>${esc(it.pattern.tag)}</b>：${esc(it.pattern.evidence)}<div class="muted small">→ ${esc(it.pattern.action)}</div></div>` : ""}
+      </div>`;
+
+      // 四方
+      const p = s.parties;
+      html += `<div class="sec"><h4>四方立场</h4>
+        ${partyBlock("产业", p.industry)}${partyBlock("主力", p.institution)}${partyBlock("投机", p.speculator)}
+        <div class="party"><b>散户：${esc(p.retail.stance)}<span class="tag">陷阱指数 ${p.retail.trap_risk}/100</span></b>
+          <div class="gauge"><span class="pos"><i class="trapbar" data-w="${p.retail.trap_risk}"></i></span></div>
+          <div class="muted small">此刻在想：</div><ul class="plain">${p.retail.thinking.slice(0, 3).map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+          <div class="muted small">可能去做：</div><ul class="plain">${p.retail.actions.slice(0, 2).map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+          ${p.retail.nature.length ? `<div class="tags">${p.retail.nature.map(n => `<span class="tag">${esc(n.text)}</span>`).join("")}</div>` : ""}
+        </div>
+      </div>`;
+
+      // 陷阱与警告
+      html += `<div class="sec"><h4>陷阱与警告</h4>`;
+      if (s.traps.length) for (const tr of s.traps) html += `<div class="trap"><div class="name">${esc(tr.name)}</div><div>${esc(tr.evidence)}</div><div class="muted small">→ ${esc(tr.note)}</div></div>`;
+      const rest = s.warnings.filter(w => !s.traps.some(tr => w.startsWith(tr.name)));
+      if (rest.length) for (const w of rest) html += `<div class="warnline">${esc(w)}</div>`;
+      if (!s.traps.length && !rest.length) html += `<div class="muted small">当前没有检测到具体结构。</div>`;
+      html += `</div>`;
+
+      // 外盘锚 + 品种档案
+      const refs = st.data.domestic_to_intl[pfx] || [];
+      const rows = (st.intl || []).filter(x => refs.includes(x.symbol) && x.last !== null);
+      if (rows.length) {
+        html += `<div class="sec"><h4>关联外盘</h4><div class="kv">${rows.map(x => `<span class="k">${esc(x.name)}</span><span class="${cls(x.chg_pct)}">${esc(num(x.last))} ${esc(pctTxt(x.chg_pct))}</span>`).join("")}</div></div>`;
+      }
+      const prof = st.data.variety_profile[pfx];
+      if (prof) html += `<div class="sec"><h4>品种档案</h4>${prof.split("｜").filter(Boolean).map(x => `<div class="muted small">${esc(x)}</div>`).join("")}</div>`;
+
+      html += `<button class="wide primary" data-act="ask">问教练：带上${esc(name)}的快照</button>
+        <button class="wide ghost" data-act="refresh">重新计算</button></div>`;
+      return html;
+    }
+
+    // ---------------------------------------------------------------- 教练
+
+    function chatMsg(m) {
+      if (m.role === "user") return `<div class="msg user">${esc(m.content)}</div>`;
+      if (m.err) return `<div class="msg err">${esc(m.content)}</div>`;
+      return `<div class="msg assistant">${mdLite(m.content)}</div>`;
+    }
+
+    const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+
+    /** 极简 Markdown：列表、加粗、段落。模型输出不可信，先转义再套标签 */
+    function mdLite(t) {
+      const out = [];
+      let ul = false;
+      for (const raw of String(t).split(/\r?\n/)) {
+        const line = raw.trim();
+        if (/^([-*•]|\d+[.、)])\s+/.test(line)) {
+          if (!ul) { out.push('<ul class="plain">'); ul = true; }
+          out.push("<li>" + inline(line.replace(/^([-*•]|\d+[.、)])\s+/, "")) + "</li>");
+          continue;
+        }
+        if (ul) { out.push("</ul>"); ul = false; }
+        if (!line) continue;
+        out.push("<p>" + inline(line.replace(/^#{1,6}\s*/, "")) + "</p>");
+      }
+      if (ul) out.push("</ul>");
+      return out.join("");
+    }
+
+    function quickPrompts(ctxName) {
+      return ctxName
+        ? [`我想追多${ctxName}，帮我拆一下`, `${ctxName}能抄底吗？`, `现在这个位置，我该怎么办`]
+        : ["我今天特别想交易，先拦一下我", "又到 21 点了，提醒我该注意什么", "为什么我总是拿不住盈利单"];
+    }
+
+    return { redlineStrip: redlineStrip, market: market, signals: signals, redline: redline, sheet: sheet, chatMsg: chatMsg, mdLite: mdLite, quickPrompts: quickPrompts };
+  };
+})();

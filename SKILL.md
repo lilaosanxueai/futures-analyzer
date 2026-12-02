@@ -508,7 +508,21 @@ trader_profile.json  交易者画像（风格/教训/规则，注入 AI）
 - **访问码**：没带有效访问码打开页面时，`_remote_token_gate` 返回一个可输入访问码的页面（`_REMOTE_KEY_PAGE`，200 + no-store），不再是一行 JSON；带有效 Cookie 打开应用页时续期 30 天；`FA.api` 收到 401 自动回首页。
 - **测试方法**（不碰飞书/模型/日志）：用 Write 工具在 Temp 写一个启动器，`import app` 后把 lifespan 里的 15 个后台循环、`_feishu_push`、`_llm_text_retry`、`_ths_log` 全部换成空函数，再 `uvicorn.run(app.app, host="0.0.0.0", port=8300)`；从本机访问 `http://192.168.1.99:8300`（非环回地址，会走访问码闸门）。测完停掉并确认 8300 释放——用户不要任何常驻/自启进程。
 - 依赖新增 `segno`（纯 Python 二维码）。
-- 没做、可选：出门也能用（需要内网穿透或组网工具，电脑同样得开着）；不依赖电脑的独立安卓 App（只能做缩减版，期货通读取和盾做不了）。
+- 这是"电脑版的屏幕"；不依赖电脑的用法见下一节。
+
+## 安卓独立版（2026-12-02）
+
+`android/`：不依赖电脑的 App——原生外壳（Java WebView，无 Gradle/androidx）包着手机版页面。详见 `android/README.md`。
+
+- **架构**：页面从假域名 `https://app.shzd.local/` 加载，`MainActivity.shouldInterceptRequest` 把它映射到 `assets/`（离线可开）；外网请求一律走 `/proxy`，原生层按写死的白名单转发（`hq.sinajs.cn`、`stock2.finance.sina.com.cn`、`api.deepseek.com`，POST 只许 DeepSeek 的 `/chat/completions`）。新浪行情不带 Referer 会 403，Referer 只能在原生层加。网页层 CSP `default-src 'self'`，自己不连外网。
+- **引擎**：`assets/engine.js` 是 `psychology.py` + `app._signal_from_snapshot` 的逐函数移植。对拍 `android/test_parity.py`（Node 抓真实行情 → 两边各算一遍 → 逐字段比）：16 个品种全部一致。移植时踩到两个 Python 细节，JS 侧都照做了：① `round()` / `.{n}f` / `g` 是在 double 的**精确值**上四舍六入五成双（用 BigInt 精确舍入，`roundUnits`）；② Python 3.12+ 的 `sum()` 对浮点用 Neumaier 补偿求和。**改了 `psychology.py` / 信号函数必须同步 engine.js 并重跑对拍**。
+- **缺的两票**：手机版没有席位、库存/基差数据，信号只有资金、阶段、外盘、陷阱四项投票——和电脑版同一时刻的信号可能不同。
+- **红线导出**：`android/export_assets.py` 在电脑上把代码常量（剧本/品种档案/人设）导成 `assets/data.json`（进 git），把用户成交的统计结论（判停、失血时段、行为画像、规则、教练画像）导成 `assets/redline.json`（个人数据，不进 git，只打进自己的安装包）。有新成交后要重新导出 + 重打包。
+- **构建**：`android\build.bat`（aapt2 → javac → jar → d8 → 塞 dex → zipalign → apksigner），SDK 在 `%USERPROFILE%\android-sdk`（build-tools 34.0.0 + platform-34，约 130MB，无 Gradle）。签名钥匙 `android/keystore/szd.jks` 首次生成，丢了就不能覆盖安装。产物 `android/dist/szd.apk` 约 160KB。
+- **电脑上调试网页层**：`android/devserver.py`（127.0.0.1:8391，模拟外壳的 `/proxy`，`/devkey` 借用电脑版配置的 DeepSeek Key）。ZCode 内置浏览器设 390×844 视口即可；高level click 会超时，用 `evaluate(() => el.click())`。
+- **边界**：AI Key 只在手机 localStorage（`allowBackup=false`），安装包里零密钥（已扫描确认）。没有期货通读取、实时盾、记账、模拟盘。
+- **验证状态**：网页层（含模拟原生桥的 POST 路径、真实 DeepSeek 对话）在电脑浏览器按手机尺寸全部实测通过；Java 外壳只做到编译通过 + 清单/签名校验，**没在真机上跑过**（本机无安卓设备/模拟器）。
+- **环境坑**（本次新增）：Git Bash 里 `cmd //c "…\build.bat"` 引号被吃、脚本不执行——改用 `powershell -NoProfile -Command "& '…\build.bat'"`；bat 里调用另一个 bat 必须 `call`，否则一去不回；`d8.bat` 不展开 `*.class` 通配符（先 `jar cf` 再喂 jar）；Mimosa 连 Bash 里的 `mv`/`sed -i` 改源码都拦，只能用 Write/Edit；`WebResourceRequest` 的方法是 `getUrl()`。
 
 ## 当前架构快照（2026-11-10 凌晨，散户之盾 v3 形态）
 
@@ -529,6 +543,6 @@ trader_profile.json  交易者画像（风格/教训/规则，注入 AI）
 
 **行为洞察（已过金额+统计检验，见「金额口径重做」）**：亏损集中在同向叠加仓位、拿过 30 分钟的单子、21:00 开仓、纯碱/玻璃；"节奏病"（亏后马上再开、手停不下来）经核对不成立，不再作为防线或结论。
 
-**可靠性地基**：**无开机自启**（用户 2026-11-29 明确要求；启动脚本已移除，备份在 backups/autostart-removed-20261129/；手动 start.bat 启动）；启动恢复自选+盾状态+fills 反哺；每日备份 12 文件×7 天；健康探测 probe=True 不触发熔断；app.log 持久日志。
+**可靠性地基**：**无开机自启**（用户 2026-11-29 明确要求；启动脚本已移除，备份在 backups/autostart-removed-20261129/；手动 start.bat 启动；`android/devserver.py` 同样只手动跑；`adb` 查完设备要 `kill-server`）；启动恢复自选+盾状态+fills 反哺；每日备份 12 文件×7 天；健康探测 probe=True 不触发熔断；app.log 持久日志。
 
 **已证伪路线（勿重试）**：截图方案（遮挡/黑帧）、new.bi 图像中转、UIA Invoke 切页签（坐标点击才行）、精确分钟线回补（新浪只回溯 3 天）。

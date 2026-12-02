@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<!-- 只加载自己的脚本，不连别的域：所有外部请求都经原生外壳的 /proxy 白名单转发 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>散户之盾</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand"><span class="logo">🛡</span>散户之盾</div>
+  <div class="right">
+    <div id="clock" class="clock"></div>
+    <div id="session" class="pill">…</div>
+  </div>
+  <button id="btnSettings" class="iconbtn" aria-label="设置">⚙</button>
+</header>
+
+<div id="alert" class="alert" hidden></div>
+
+<main>
+  <section id="page-market" class="page"></section>
+  <section id="page-signals" class="page" hidden></section>
+  <section id="page-redline" class="page" hidden></section>
+  <section id="page-coach" class="page coach" hidden>
+    <div id="coachSetup" class="card setup" hidden>
+      <div class="cardtitle">先填一个 DeepSeek API Key</div>
+      <div class="muted small">教练用大模型回答，Key 由你自己提供，只保存在这台手机的本应用里（不进安装包）。去 platform.deepseek.com 申请。</div>
+      <form id="keyForm" class="row">
+        <input id="keyInput" type="password" autocomplete="off" placeholder="sk-…" required>
+        <button type="submit" class="primary" id="btnKey">保存并测试</button>
+      </form>
+      <div id="keyStatus" class="small"></div>
+    </div>
+    <div id="coachBar" class="coachbar">
+      <label for="ctxSel">带上快照：</label>
+      <select id="ctxSel"><option value="">不带</option></select>
+      <button id="btnClearChat" class="ghost smallbtn">清空对话</button>
+    </div>
+    <div id="chat" class="chat"></div>
+    <div id="quick" class="quick"></div>
+    <form id="chatForm" class="chatform">
+      <input id="chatInput" autocomplete="off" placeholder="问教练：我现在想追多，帮我拆一下…" required>
+      <button type="submit" class="primary" id="btnSend">发送</button>
+    </form>
+  </section>
+</main>
+
+<nav id="tabs">
+  <button data-tab="market" class="on">行情</button>
+  <button data-tab="signals">信号</button>
+  <button data-tab="redline">红线</button>
+  <button data-tab="coach">教练</button>
+</nav>
+
+<section id="sheet" class="sheet" hidden></section>
+
+<section id="settings" class="modal" hidden>
+  <div class="modalbox">
+    <h2>设置</h2>
+    <h3>自选品种</h3>
+    <div id="watchChips" class="chips"></div>
+    <form id="addForm" class="row">
+      <input id="customSym" autocomplete="off" placeholder="其它代码，如 CU0、IF2606">
+      <button type="submit">添加</button>
+    </form>
+    <h3>AI 教练（DeepSeek）</h3>
+    <div class="muted small">Key 只存在这台手机的应用数据里，不进安装包；请求直接发往 api.deepseek.com。没有 Key 也能用行情、信号和红线。</div>
+    <form id="keyForm2" class="row">
+      <input id="keyInput2" type="password" autocomplete="off" placeholder="sk-…">
+      <button type="submit">保存并测试</button>
+    </form>
+    <div id="keyStatus2" class="small"></div>
+    <h3>数据与说明</h3>
+    <div class="muted small">
+      行情来自新浪期货公开接口（约 3–5 秒延迟），日线与分钟线用主力连续合约。分析引擎与电脑版同一套代码逻辑，
+      但手机版没有你的实时持仓、席位、库存数据，也不能记账和盯防。仅供研究参考，不构成投资建议；本应用没有下单功能。
+    </div>
+    <div class="muted small" id="aboutLine"></div>
+    <button id="btnCloseSettings" class="wide">完成</button>
+  </div>
+</section>
+
+<script src="engine.js"></script>
+<script src="sources.js"></script>
+<script src="views.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

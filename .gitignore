@@ -26,3 +26,8 @@ app.log
 app_old.log
 _*.py
 trader_profile.json.bak-*
+# 安卓独立版（android/）：构建产物、签名密钥、个人成交统计导出
+android/build/
+android/dist/
+android/keystore/
+android/app/src/main/assets/redline.json

@@ -1,0 +1,225 @@
+/*
+ * 散户之盾 · 手机独立版 —— 行情源解析与交易时段（纯函数，无 IO）
+ *
+ * 对应电脑版 app.py 的 _hq_quote / _parse_hf / _parse_diniw / is_trading_time / _market_session，
+ * 以及 akshare 的 futures_zh_daily_sina / futures_zh_minute_sina 字段映射。
+ * 实际网络请求由原生外壳（MainActivity 的 /proxy）或电脑上的 devserver.py 代发。
+ */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) module.exports = factory(require("./engine.js"));
+  else root.SzdSources = factory(root.SzdEngine);
+})(typeof globalThis !== "undefined" ? globalThis : this, function (E) {
+  "use strict";
+
+  const HQ_URL = "https://hq.sinajs.cn/list=";
+  const INTL_LIST = "hf_CL,hf_OIL,hf_GC,DINIW";
+  const KLINE_URL = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/";
+  const SINA_REFERER = "https://finance.sina.com.cn";
+  const DAY_URL = KLINE_URL + "var%20_V21052021_4_12=/InnerFuturesNewService.getDailyKLine?symbol=";
+  const MIN_URL = KLINE_URL + "=/InnerFuturesNewService.getFewMinLine?symbol=";
+
+  /** 新浪返回的数字串 → 数字；空串/非数 → null */
+  function num(s) {
+    if (s === undefined || s === null || s === "") return null;
+    const v = Number(s);
+    return Number.isFinite(v) ? v : null;
+  }
+
+  function fmtTime(raw) {
+    const s = String(raw === undefined || raw === null ? "" : raw).trim();
+    return /^\d{6}$/.test(s) ? s.slice(0, 2) + ":" + s.slice(2, 4) + ":" + s.slice(4, 6) : s;
+  }
+
+  /** 新浪 hq 文本（国内期货 nf_）→ { 代码: 行情 }。
+   *  字段：[0]名称 [1]时间 [2]开 [3]高 [4]低 [6]买 [7]卖 [8]最新 [10]昨结 [11]买量 [12]卖量 [13]持仓 [14]成交量 [15]交易所 [16]名称 [17]日期 */
+  function parseHq(text) {
+    const out = {};
+    const re = /hq_str_nf_([A-Za-z0-9]+)="([^"]*)"/g;
+    let m;
+    while ((m = re.exec(String(text)))) {
+      const sym = m[1].toUpperCase();
+      const f = m[2].split(",");
+      if (f.length < 15) continue;
+      const last = num(f[8]), prevSettle = num(f[10]);
+      if (last === null) continue;
+      const change = prevSettle ? E.pyRound(last - prevSettle, 2) : null;
+      out[sym] = {
+        symbol: sym,
+        name: String(f[16] || "").trim() || String(f[0] || "").replace(/连续$/, ""),
+        exchange: String(f[15] || "").trim(),
+        time: fmtTime(f[1]),
+        date: String(f[17] || "").trim(),
+        last: last,
+        open: num(f[2]),
+        high: num(f[3]),
+        low: num(f[4]),
+        prev_settle: prevSettle,
+        change: change,
+        change_pct: change !== null && prevSettle ? E.pyRound(change / prevSettle * 100, 2) : null,
+        volume: num(f[14]),
+        position: num(f[13]),
+        bid: num(f[6]),
+        ask: num(f[7]),
+        bid_vol: num(f[11]),
+        ask_vol: num(f[12]),
+      };
+    }
+    return out;
+  }
+
+  /** 新浪 hq 文本（外盘 hf_ + 美元指数）→ 四个国际品种行，顺序同 defs */
+  function parseIntl(text, defs) {
+    const byCode = {};
+    for (const line of String(text).trim().split(/\r?\n/)) {
+      if (!line.includes('="')) continue;
+      const code = line.split("hq_str_")[1].split("=")[0].trim();
+      byCode[code] = line.split('="')[1].replace(/[";]+$/, "").split(",");
+    }
+    const codeOf = { WTI: "hf_CL", BRENT: "hf_OIL", GOLD: "hf_GC", DXY: "DINIW" };
+    const fld = (a, i) => (a && a[i] !== undefined && a[i] !== "" && Number.isFinite(Number(a[i])) ? Number(a[i]) : null);
+    return (defs || []).map(d => {
+      const row = Object.assign({}, d);
+      const a = byCode[codeOf[d.symbol]];
+      if (a) {
+        let r;
+        if (d.symbol === "DXY") {
+          // [0]时间 [1]最新 [3]昨收 [5]开 [6]高 [7]低 [10]日期
+          r = { last: fld(a, 1), prev_settle: fld(a, 3), open: fld(a, 5), high: fld(a, 6), low: fld(a, 7), time: a[0] || "", date: a[10] || "" };
+        } else {
+          // [0]最新 [2]买 [3]卖 [4]高 [5]低 [6]时间 [7]昨收 [8]开 [12]日期
+          r = { last: fld(a, 0), prev_settle: fld(a, 7), open: fld(a, 8), high: fld(a, 4), low: fld(a, 5), time: a[6] || "", date: a[12] || "" };
+        }
+        const chg = r.last !== null && r.prev_settle ? E.pyRound(r.last - r.prev_settle, 3) : null;
+        Object.assign(row, r, {
+          chg: chg,
+          chg_pct: chg !== null && r.prev_settle ? E.pyRound(chg / r.prev_settle * 100, 2) : null,
+        });
+      } else {
+        row.last = null;
+        row.chg_pct = null;
+      }
+      return row;
+    });
+  }
+
+  /** 新浪 JSONP（=( [...] );）里的数组 */
+  function parseJsonpArray(text) {
+    const t = String(text);
+    const i = t.indexOf("([");
+    const j = t.lastIndexOf("])");
+    if (i < 0 || j < i) return null;
+    try {
+      return JSON.parse(t.slice(i + 1, j + 1));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 日线：d/o/h/l/c/v/p/s → date/open/high/low/close/volume/hold/settle */
+  function parseDaily(text) {
+    const arr = parseJsonpArray(text);
+    if (!arr) return null;
+    return arr.map(r => ({
+      date: String(r.d).slice(0, 10),
+      open: num(r.o), high: num(r.h), low: num(r.l), close: num(r.c),
+      volume: num(r.v) || 0, hold: num(r.p) || 0, settle: num(r.s),
+    }));
+  }
+
+  /** 分钟线：d/o/h/l/c/v/p → datetime/open/high/low/close/volume/position */
+  function parseMinute(text) {
+    const arr = parseJsonpArray(text);
+    if (!arr) return null;
+    return arr.map(r => ({
+      datetime: String(r.d),
+      open: num(r.o), high: num(r.h), low: num(r.l), close: num(r.c),
+      volume: num(r.v), position: num(r.p),
+    }));
+  }
+
+  // ------------------------------------------------------------ 交易时段（北京时间）
+
+  /** 北京时间的「伪装本地时间」Date：它的 getHours()/getDay() 等读出来的就是北京墙上时间（手机时区未必是北京时间） */
+  function bjDate(nowMs) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    return new Date(now + (480 + new Date(now).getTimezoneOffset()) * 60000);
+  }
+
+  /** 国内期货总体交易时段（任一品种在交易，即夜盘最晚至 02:30） */
+  function isTradingTime(nowMs) {
+    const d = bjDate(nowMs);
+    const wd = (d.getDay() + 6) % 7; // 周一=0 … 周日=6
+    const nm = d.getHours() * 60 + d.getMinutes();
+    if (wd <= 4) {
+      if ((nm >= 540 && nm < 615) || (nm >= 630 && nm < 690) || (nm >= 810 && nm < 900)) return true;
+      if (nm >= 21 * 60) return true;
+    }
+    return nm < 150 && (wd === 5 || (wd >= 1 && wd <= 4));
+  }
+
+  /** 夜盘收盘钟点（分钟）：原油/黄金/白银 02:30，部分金属 01:00，多数 23:00；无夜盘的品种为 null */
+  function nightCloseMin(prefix, nightClose) {
+    if (nightClose && Object.prototype.hasOwnProperty.call(nightClose, prefix)) return nightClose[prefix];
+    return 23 * 60;
+  }
+
+  /** 单品种是否在其交易时段（日盘三节 + 按品种分档的夜盘） */
+  function domesticSessionActive(prefix, nightClose, nowMs) {
+    const d = bjDate(nowMs);
+    const wd = (d.getDay() + 6) % 7;
+    const nm = d.getHours() * 60 + d.getMinutes();
+    if (wd <= 4 && ((nm >= 540 && nm < 615) || (nm >= 630 && nm < 690) || (nm >= 810 && nm < 900))) return true;
+    const close = nightCloseMin(prefix, nightClose);
+    if (close === null) return false;
+    if (close > 21 * 60) return wd <= 4 && nm >= 21 * 60 && nm < close;
+    if (wd <= 4 && nm >= 21 * 60) return true;
+    return nm < close && (wd === 5 || (wd >= 1 && wd <= 4));
+  }
+
+  /** 大盘时段状态（电脑版 _market_session 的简化模型） */
+  function marketSession(nowMs) {
+    const d = bjDate(nowMs);
+    const wd = (d.getDay() + 6) % 7;
+    const h = d.getHours(), m = d.getMinutes();
+    const until = (dayOffset, hh, mm) => {
+      const x = new Date(d.getTime());
+      x.setDate(x.getDate() + dayOffset);
+      x.setHours(hh, mm, 0, 0);
+      return x.getTime() - d.getTime();
+    };
+    const pack = (state, label, ms, nextLabel) => ({ state: state, label: label, nextLabel: nextLabel, countdown_s: Math.max(0, Math.floor(ms / 1000)) });
+    if (wd === 5 || wd === 6) return pack("closed", "周末休市", until(wd === 5 ? 2 : 1, 9, 0), "周一日盘 09:00");
+    if (wd === 4 && h >= 23) return pack("closed", "周末休市", until(3, 9, 0), "周一日盘 09:00");
+    if (h >= 23 || h < 3) {
+      if (h < 1 && wd >= 1 && wd <= 5) return pack("night", "夜盘跨零点", until(0, 1, 0), "夜盘收盘 01:00");
+      if (h < 3 && wd >= 1 && wd <= 5) return pack("closed", "凌晨休市", until(0, 9, 0), "日盘 09:00");
+      return pack("closed", "隔夜休市", until(h >= 23 ? 1 : 0, 9, 0), "日盘 09:00");
+    }
+    if (h >= 21) return pack("night", "夜盘交易中", until(1, 9, 0), "日盘 09:00");
+    if (h < 9) return pack("closed", "盘前", until(0, 9, 0), "日盘 09:00");
+    if (h === 9 || (h === 10 && m < 15)) return pack("day", "日盘交易中", until(0, 10, 15), "小节休息 10:15");
+    if (h === 10 && m < 30) return pack("break", "小节休息", until(0, 10, 30), "日盘 10:30");
+    if (h === 10 || (h === 11 && m < 30)) return pack("day", "日盘交易中", until(0, 11, 30), "午间休市 11:30");
+    if (h === 11 || h === 12 || (h === 13 && m < 30)) return pack("break", "午间休市", until(0, 13, 30), "日盘 13:30");
+    if (h === 13 || h === 14) return pack("day", "日盘交易中", until(0, 15, 0), "收盘 15:00");
+    return pack("closed", "已收盘", until(h < 21 ? 0 : 1, 21, 0), "夜盘 21:00");
+  }
+
+  return {
+    HQ_URL: HQ_URL,
+    INTL_LIST: INTL_LIST,
+    DAY_URL: DAY_URL,
+    MIN_URL: MIN_URL,
+    SINA_REFERER: SINA_REFERER,
+    num: num,
+    parseHq: parseHq,
+    parseIntl: parseIntl,
+    parseDaily: parseDaily,
+    parseMinute: parseMinute,
+    bjDate: bjDate,
+    isTradingTime: isTradingTime,
+    nightCloseMin: nightCloseMin,
+    domesticSessionActive: domesticSessionActive,
+    marketSession: marketSession,
+  };
+});
