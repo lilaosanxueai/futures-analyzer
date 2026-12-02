@@ -16,8 +16,16 @@ set "PLAT=%SDK%\platforms\android-34"
 set "BUILD=%ROOT%build\apk"
 set "DIST=%ROOT%dist"
 set "KS=%ROOT%keystore\szd.jks"
-set "VC=1"
-set "VN=1.0"
+rem Version number lives in app\src\main\AndroidManifest.xml (android:versionCode / versionName) - bump it there.
+
+rem Re-export constants + red-line stats from the PC app before packaging (only when .venv exists).
+rem KEEP THIS FILE PURE ASCII: cmd.exe parses batch files as GBK and a UTF-8 comment swallows the next line.
+set "PY=%ROOT%..\.venv\Scripts\python.exe"
+if exist "%PY%" (
+  echo [0/5] export assets + redline
+  "%PY%" "%ROOT%export_assets.py"
+  if errorlevel 1 ( echo [build] export_assets.py failed & exit /b 1 )
+)
 
 for %%f in ("%BT%\aapt2.exe" "%BT%\d8.bat" "%BT%\zipalign.exe" "%BT%\apksigner.bat" "%PLAT%\android.jar" "%MAIN%\assets\index.html") do (
   if not exist %%f ( echo [build] missing: %%f & exit /b 1 )
@@ -38,7 +46,7 @@ if not exist "%DIST%" mkdir "%DIST%"
 echo [1/5] resources + assets
 "%BT%\aapt2.exe" compile --dir "%MAIN%\res" -o "%BUILD%\res.zip"
 if errorlevel 1 exit /b 1
-"%BT%\aapt2.exe" link -o "%BUILD%\base.apk" -I "%PLAT%\android.jar" --manifest "%MAIN%\AndroidManifest.xml" -A "%MAIN%\assets" -R "%BUILD%\res.zip" --auto-add-overlay --min-sdk-version 24 --target-sdk-version 34 --version-code %VC% --version-name %VN%
+"%BT%\aapt2.exe" link -o "%BUILD%\base.apk" -I "%PLAT%\android.jar" --manifest "%MAIN%\AndroidManifest.xml" -A "%MAIN%\assets" -R "%BUILD%\res.zip" --auto-add-overlay --min-sdk-version 24 --target-sdk-version 34
 if errorlevel 1 exit /b 1
 
 echo [2/5] java

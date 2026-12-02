@@ -157,9 +157,13 @@
     return nm < 150 && (wd === 5 || (wd >= 1 && wd <= 4));
   }
 
+  /** 没有夜盘的品种前缀：金融期货（电脑版的表里没列，默认当成 23:00 收，这里按真实交易时段来） */
+  const NO_NIGHT = ["IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"];
+
   /** 夜盘收盘钟点（分钟）：原油/黄金/白银 02:30，部分金属 01:00，多数 23:00；无夜盘的品种为 null */
   function nightCloseMin(prefix, nightClose) {
     if (nightClose && Object.prototype.hasOwnProperty.call(nightClose, prefix)) return nightClose[prefix];
+    if (NO_NIGHT.includes(prefix)) return null;
     return 23 * 60;
   }
 

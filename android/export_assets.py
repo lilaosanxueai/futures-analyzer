@@ -82,8 +82,9 @@ def main() -> int:
     ASSETS.mkdir(parents=True, exist_ok=True)
     n1 = _dump(ASSETS / "data.json", data)
     n2 = _dump(ASSETS / "redline.json", redline)
-    print(f"data.json     {n1:>8,} 字节（代码常量）")
-    print(f"redline.json  {n2:>8,} 字节（{redline['based_on']} 笔成交的统计结论，不进 git）")
+    # 输出只用 ASCII：build.bat 在 cmd（GBK 控制台）里调用它，中文会显示成乱码
+    print(f"data.json      {n1:>8,} bytes  (code constants)")
+    print(f"redline.json   {n2:>8,} bytes  (stats of {redline['based_on']} trades, not committed)")
     print(f"watch: {watch}")
     return 0
 

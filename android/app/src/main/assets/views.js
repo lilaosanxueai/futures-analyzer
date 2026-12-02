@@ -66,8 +66,14 @@
       if (!st.watch.length) html += `<div class="card empty">自选是空的。点右上角 ⚙ 添加品种。</div>`;
       for (const sym of st.watch) html += quoteCard(sym);
       const n = Object.keys(st.quotes).length;
-      html += `<div class="muted small center">${n ? `行情 ${n} 个品种 · ` : ""}新浪公开接口，约 3–5 秒延迟${st.data.exported_at ? " · 引擎同步于 " + esc(st.data.exported_at) : ""}</div>`;
+      const upd = st.qTs ? "更新于 " + hhmmss(st.qTs) : "还没拿到行情";
+      html += `<div class="muted small center">${n ? `行情 ${n} 个品种 · ` : ""}${esc(upd)} · 新浪公开接口，约 3–5 秒延迟${st.data.exported_at ? " · 引擎同步于 " + esc(st.data.exported_at) : ""}</div>`;
       return html;
+    }
+
+    function hhmmss(ms) {
+      const d = S.bjDate(ms);
+      return [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, "0")).join(":");
     }
 
     // ---------------------------------------------------------------- 信号
@@ -167,11 +173,49 @@
         html += `</div>`;
       }
 
+      // 开仓自检记录（只在本机）
+      const logs = st.checks || [];
+      if (logs.length) {
+        const redN = logs.filter(x => x.verdict === "red").length;
+        html += `<div class="card"><div class="cardtitle">开仓自检记录 <span class="tag">${logs.length} 次，其中红灯 ${redN} 次</span></div>
+          <div class="muted small">只存在这台手机上。红灯之后到底开没开，只有你自己知道——回头对账时拿它当凭证。</div>`;
+        for (const x of logs.slice(0, 12)) {
+          html += `<div class="log"><span class="dot ${x.verdict}"></span><div><b>${esc(x.time)}</b> ${esc(symName(x.sym))} 做${x.dir === "long" ? "多" : "空"} · ${{ red: "红灯", yellow: "黄灯", green: "绿灯" }[x.verdict]}${x.titles.length ? `<br><span class="muted small">${esc(x.titles.join("；"))}</span>` : ""}</div></div>`;
+        }
+        html += `<button class="ghost smallbtn" data-act="clearlog">清除记录</button></div>`;
+      }
+
       // 判定规则
       const rules = r.rules || {};
       html += `<div class="card muted small"><div class="cardtitle inherit">怎么判的</div>` +
         Object.keys(rules).map(k => `<div>${esc(rules[k])}</div>`).join("") + `</div>`;
       return html;
+    }
+
+    // ---------------------------------------------------------------- 开仓前自检
+
+    function seg(key, opts, cur) {
+      return `<div class="seg">${opts.map(o => `<button type="button" data-k="${key}" data-v="${esc(o[0])}" class="${String(cur) === String(o[0]) ? "on" : ""}">${esc(o[1])}</button>`).join("")}</div>`;
+    }
+
+    function checkCard() {
+      const k = st.check || { dir: "long", held: 0, stop: "" };
+      return `<div class="card" id="checkCard"><div class="cardtitle">🚦 开仓前自检</div>
+        <div class="muted small">想在这里开仓？先填三项。它挡不住你下单，但会把你自己的成交数字摆到眼前。</div>
+        <div class="muted small">方向</div>${seg("dir", [["long", "做多"], ["short", "做空"]], k.dir)}
+        <div class="muted small">手里已有同品种同向的单</div>${seg("held", [[0, "0 笔"], [1, "1 笔"], [2, "2 笔"], [3, "3 笔以上"]], k.held)}
+        <form class="row checkin" id="checkForm"><input id="stopInput" autocomplete="off" inputmode="decimal" placeholder="止损价（具体数字）" value="${esc(k.stop)}"><button type="submit" class="primary">看结果</button></form>
+        ${st.checkResult ? checkResult(st.checkResult) : ""}
+      </div>`;
+    }
+
+    function checkResult(res) {
+      const main = res.items.filter(x => x.level !== "info");
+      const tips = res.items.filter(x => x.level === "info");
+      return `<div class="verdict ${res.verdict}">${esc(res.summary)}</div>
+        <div>${main.map(x => `<div class="chk ${x.level}"><b>${esc(x.title)}</b><div class="muted small">${esc(x.detail)}</div></div>`).join("")}</div>
+        ${tips.length ? `<div class="muted small">${tips.map(x => `${esc(x.title)}：${esc(x.detail)}`).join("<br>")}</div>` : ""}
+        <div class="muted small">自检只知道你填的这几项和盘面，读不到你的真实持仓与当日盈亏。</div>`;
     }
 
     // ---------------------------------------------------------------- 品种页
@@ -197,6 +241,7 @@
       if (stop) {
         html += `<div class="card stopcard"><div class="risk stop">G12 判停：${v.n} 笔合计 ${esc(yuan(v.total_yuan))}——你在这个品种上实亏，实盘禁开仓。下面的分析拿来看盘可以，别拿来做开仓理由。</div></div>`;
       }
+      html += checkCard();
       if (!c) {
         html += `<div class="card empty">${esc(st.snapErr[sym] || "正在拉取日线、分钟线并计算…")}${st.snapErr[sym] ? `<div class="ask"><button data-act="refresh" class="primary">重试</button></div>` : ""}</div></div>`;
         return html;

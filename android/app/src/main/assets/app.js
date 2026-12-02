@@ -50,6 +50,8 @@
     daily: LS.get("szd.daily", {}) || {},  // sym → { rows, ts }（落到本地，下次启动先用旧的）
     intl: [], intlTs: 0,
     tab: "market", current: null,
+    check: null, checkResult: null,      // 品种页里的开仓自检表单与结果
+    checks: LS.get("szd.checks", []) || [],   // 自检记录（只在本机）
     key: LS.get("szd.key", "") || "",
     keyOk: LS.get("szd.key_ok", false) === true,   // Key 是否实测连通过
   };
@@ -131,7 +133,8 @@
 
   async function getMinute(sym) {
     const m = st.min[sym];
-    if (m && Date.now() - m.ts < 45000) return m.rows;
+    const ttl = S.isTradingTime() ? 45000 : 600000;   // 收盘后分钟线不再变，10 分钟换一次就够
+    if (m && Date.now() - m.ts < ttl) return m.rows;
     const rows = S.parseMinute(await sinaText(S.MIN_URL + sym + "&type=1", "utf-8"));
     if (!rows) throw new Error("分钟线解析失败");
     st.min[sym] = { ts: Date.now(), rows: rows };
@@ -147,10 +150,15 @@
     return st.intl;
   }
 
-  /** 某品种的完整快照 + 信号（60 秒内复用；并发请求合并） */
+  /** 快照多久算过期：盘面在动时 60 秒；收盘后盘面不变，半小时 */
+  function snapTtl() {
+    return S.isTradingTime() ? 60000 : 30 * 60000;
+  }
+
+  /** 某品种的完整快照 + 信号（过期才重算；并发请求合并） */
   function ensureSnap(sym, force) {
     const c = st.snaps[sym];
-    if (c && !force && Date.now() - c.ts < 60000) return Promise.resolve(c);
+    if (c && !force && Date.now() - c.ts < snapTtl()) return Promise.resolve(c);
     if (st.busy[sym]) return st.busy[sym];
     st.busy[sym] = (async () => {
       await refreshQuotes();
@@ -168,11 +176,19 @@
     return st.busy[sym].finally(() => { delete st.busy[sym]; });
   }
 
-  /** 自选里超过 2 分钟没算过的，后台补算一遍再刷新当前页 */
+  /** 分批跑 Promise，最多 n 个同时进行（弱网下 8 个品种一起拉日线容易一起超时） */
+  function inBatches(list, n, fn) {
+    const rounds = [];
+    for (let i = 0; i < list.length; i += n) rounds.push(() => Promise.all(list.slice(i, i + n).map(fn)));
+    return rounds.reduce((p, next) => p.then(next), Promise.resolve());
+  }
+
+  /** 自选里快照过期的，后台补算一遍再刷新当前页（盘面在动时 2 分钟，收盘后半小时） */
   function ensureStale() {
-    const stale = st.watch.filter(s => !st.busy[s] && (!st.snaps[s] || Date.now() - st.snaps[s].ts > 120000));
+    const limit = S.isTradingTime() ? 120000 : 30 * 60000;
+    const stale = st.watch.filter(s => !st.busy[s] && (!st.snaps[s] || Date.now() - st.snaps[s].ts > limit));
     if (!stale.length) return;
-    Promise.all(stale.map(s => ensureSnap(s).catch(e => { st.snapErr[s] = "算不出来：" + errText(e); return null; })))
+    inBatches(stale, 3, s => ensureSnap(s).catch(e => { st.snapErr[s] = "算不出来：" + errText(e); return null; }))
       .then(() => { if (st.data) { renderTab(); if (st.current) renderSheet(); } });
   }
 
@@ -224,6 +240,7 @@
     chat.msgs.push({ role: "user", content: text });
     if (chat.ctx && !st.snaps[chat.ctx]) { try { await ensureSnap(chat.ctx); } catch (e) { /* 没快照也照常问 */ } }
     chat.busy = true;
+    chat.t0 = Date.now();
     renderChat();
     try {
       const reply = await dsChat([{ role: "system", content: sysPrompt() }].concat(chat.msgs.slice(-12)), 1200);
@@ -269,22 +286,38 @@
     const d = S.bjDate();
     $("#clock").textContent = "北京时间 " + [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, "0")).join(":");
     const s = S.marketSession();
-    const mm = Math.floor(s.countdown_s / 60);
-    const left = mm >= 60 ? Math.floor(mm / 60) + " 小时 " + (mm % 60) + " 分" : mm + " 分 " + String(s.countdown_s % 60).padStart(2, "0") + " 秒";
+    const t = s.countdown_s;
+    const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60;
+    const left = h ? h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0")
+      : m + ":" + String(sec).padStart(2, "0");
     const el = $("#session");
     el.className = "pill " + s.state;
-    el.textContent = s.label + (s.countdown_s ? " · " + s.nextLabel + " 还有 " + left : "");
+    // 「夜盘 21:00 还有 1 小时 18 分 05 秒」太长会被截断，压成「已收盘 · 1:18:05 后夜盘」
+    el.textContent = s.label + (t ? " · " + left + " 后" + s.nextLabel.replace(/ [0-9:]+$/, "") : "");
   }
 
   function renderAlert() {
     const el = $("#alert");
-    const hour = S.bjDate().getHours();
-    const bad = st.redline && (st.redline.bad_hours || []).find(x => x.hour === hour);
+    const d = S.bjDate();
+    const mins = d.getHours() * 60 + d.getMinutes();
+    const hours = (st.redline && st.redline.bad_hours) || [];
+    const bad = hours.find(x => x.hour === d.getHours());
     if (bad) {
       el.hidden = false;
       el.className = "alert red";
-      el.innerHTML = "<b>现在是 " + bad.hour + ":00</b>——你历史里统计上最亏的钟点：" + bad.n + " 笔开仓，合计 " + esc(yuan(bad.total_yuan)) + "。能不开就不开。";
-    } else if (st.qErr) {
+      el.innerHTML = "<b>现在是 " + bad.hour + " 点这个钟头</b>——你历史里统计上最亏的时段：" + bad.n + " 笔开仓，合计 " + esc(yuan(bad.total_yuan)) + "。能不开就不开。";
+      return;
+    }
+    // 开盘前 15 分钟先打招呼：冲动往往在钟点到来之前就开始了
+    const soon = hours.map(x => ({ x, left: x.hour * 60 - mins })).filter(o => o.left > 0 && o.left <= 15).sort((a, b) => a.left - b.left)[0];
+    if (soon) {
+      el.hidden = false;
+      el.className = "alert red";
+      el.innerHTML = "<b>再过 " + soon.left + " 分钟到 " + soon.x.hour + ":00</b>——那是你历史里统计上最亏的钟点（" + soon.x.n + " 笔开仓，合计 " +
+        esc(yuan(soon.x.total_yuan)) + "）。开盘前后这一小时，能不做就不做。";
+      return;
+    }
+    if (st.qErr) {
       el.hidden = false;
       el.className = "alert warn";
       el.textContent = st.qErr + (Object.keys(st.quotes).length ? "（下面显示的是上一次拿到的行情）" : "");
@@ -313,21 +346,48 @@
   // ---- 品种页
   function openSheet(sym) {
     st.current = sym;
+    const c = st.snaps[sym];
+    st.check = { dir: c && c.sig.direction === "short" ? "short" : "long", held: 0, stop: "" };
+    st.checkResult = null;
     $("#sheet").hidden = false;
     history.pushState({ sheet: 1 }, "");
     renderSheet();
     ensureSnap(sym).then(renderSheet).catch(e => { st.snapErr[sym] = "算不出来：" + errText(e); renderSheet(); });
   }
 
-  function renderSheet() {
+  /** force=false 时，如果用户正在表单里打字就不重绘（自动刷新每 8 秒来一次，别把输入框冲掉） */
+  function renderSheet(force) {
     if (!st.current) return;
     const el = $("#sheet");
+    if (force !== true && el.querySelector("input:focus")) return;
     const y = el.scrollTop;
     el.innerHTML = st.V.sheet();
     applyWidths(el);
     el.scrollTop = y;
     const cv = $("#chart");
     if (cv && st.snaps[st.current]) drawChart(cv, st.snaps[st.current].daily);
+  }
+
+  /** 跑一遍开仓前自检，并把这次记到本机记录里 */
+  function runCheckNow() {
+    const sym = st.current;
+    if (!sym || !st.check) return;
+    const c = st.snaps[sym];
+    const d = S.bjDate();
+    const res = window.SzdGuard.runCheck(
+      { symbol: sym, dir: st.check.dir, held: Number(st.check.held) || 0, stop: Number(String(st.check.stop).replace(/,/g, "")) },
+      { hour: d.getHours(), minute: d.getMinutes(), redline: st.redline, snap: c ? c.snap : null, sig: c ? c.sig : null,
+        prefixOf: pfxOf, multiplier: st.data.multiplier[pfxOf(sym)] || null });
+    st.checkResult = res;
+    st.checks.unshift({ ts: Date.now(), time: [String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-") + " " +
+      [d.getHours(), d.getMinutes()].map(x => String(x).padStart(2, "0")).join(":"), sym: sym, dir: st.check.dir, verdict: res.verdict,
+      titles: res.items.filter(x => x.level === "red" || x.level === "yellow").map(x => x.title) });
+    st.checks = st.checks.slice(0, 50);
+    LS.set("szd.checks", st.checks);
+    renderSheet(true);
+    // 把自检卡滚到标题栏正下方（sticky 的页头会盖住 scrollIntoView 对齐的位置）
+    const card = $("#checkCard"), head = $("#sheet .sheet-head");
+    if (card && head) $("#sheet").scrollTop = Math.max(0, card.offsetTop - head.offsetHeight - 8);
   }
 
   function drawChart(cv, daily) {
@@ -404,7 +464,7 @@
   function renderChat() {
     const box = $("#chat");
     box.innerHTML = chat.msgs.map(m => st.V.chatMsg(m)).join("")
-      + (chat.busy ? '<div class="msg assistant muted">思考中…</div>' : "");
+      + (chat.busy ? '<div class="msg assistant muted" id="thinking">思考中…</div>' : "");
     box.scrollTop = box.scrollHeight;
   }
 
@@ -455,6 +515,12 @@
       $(id).addEventListener("click", e => { const c = e.target.closest("[data-sym]"); if (c) openSheet(c.dataset.sym); });
     }
     $("#sheet").addEventListener("click", e => {
+      const segB = e.target.closest(".seg button");
+      if (segB && st.check) {
+        st.check[segB.dataset.k] = segB.dataset.k === "held" ? Number(segB.dataset.v) : segB.dataset.v;
+        renderSheet(true);
+        return;
+      }
       const b = e.target.closest("[data-act]");
       if (!b || !st.current) return;
       if (b.dataset.act === "back") history.back();
@@ -465,6 +531,18 @@
         ensureSnap(st.current, true).then(renderSheet).catch(er => { st.snapErr[st.current] = "算不出来：" + errText(er); renderSheet(); });
       }
     });
+    $("#sheet").addEventListener("input", e => { if (e.target.id === "stopInput" && st.check) st.check.stop = e.target.value; });
+    $("#sheet").addEventListener("submit", e => { if (e.target.id === "checkForm") { e.preventDefault(); runCheckNow(); } });
+    $("#page-redline").addEventListener("click", e => {
+      if (e.target.closest('[data-act="clearlog"]')) { st.checks = []; LS.set("szd.checks", []); renderTab(); }
+    });
+    $("#btnRefresh").addEventListener("click", refreshAll);
+    if (window.visualViewport) {
+      // 键盘弹出时可视高度明显变小：把底栏让出去，输入框不被顶出屏幕
+      const onVv = () => document.body.classList.toggle("kb", window.innerHeight - window.visualViewport.height > 150);
+      window.visualViewport.addEventListener("resize", onVv);
+      window.visualViewport.addEventListener("scroll", onVv);
+    }
     $("#settings").addEventListener("click", e => {
       const chip = e.target.closest("button[data-sym]");
       if (chip) { toggleWatch(chip.dataset.sym, false); renderSettings(); return; }
@@ -503,17 +581,56 @@
 
   // ---------------------------------------------------------------- 定时刷新
 
+  let loopTimer = 0;
+
+  /** 自选里有品种正在交易就 8 秒一刷；都休市了盘面不动，60 秒足够 */
+  function pollDelay() {
+    const active = st.watch.some(s => S.domesticSessionActive(pfxOf(s), st.data.night_close));
+    return active ? 8000 : 60000;
+  }
+
   async function loop() {
-    if (!st.data || document.hidden) return;
+    if (!st.data) return;
+    clearTimeout(loopTimer);
+    loopTimer = setTimeout(loop, pollDelay());
+    if (document.hidden) return;
     await refreshQuotes();
     renderTop();
     renderAlert();
     if (st.tab === "market" || st.tab === "signals") renderTab();
     if (st.current) {
       const c = st.snaps[st.current];
-      if (!c || Date.now() - c.ts > 60000) ensureSnap(st.current).then(renderSheet).catch(e => { st.snapErr[st.current] = "算不出来：" + errText(e); renderSheet(); });
+      if (!c || Date.now() - c.ts > snapTtl()) ensureSnap(st.current).then(renderSheet).catch(e => { st.snapErr[st.current] = "算不出来：" + errText(e); renderSheet(); });
       else renderSheet();
     }
+  }
+
+  /** 每秒：时钟、时段、红线提醒、教练等待计时（都不碰网络） */
+  function tick() {
+    if (!st.data) return;
+    renderTop();
+    renderAlert();
+    if (chat.busy) {
+      const t = $("#thinking");
+      if (t) t.textContent = "思考中… " + Math.round((Date.now() - chat.t0) / 1000) + " 秒";
+    }
+  }
+
+  /** 顶栏刷新按钮：行情 + 当前看到的品种全部重算 */
+  async function refreshAll() {
+    const btn = $("#btnRefresh");
+    btn.disabled = true;
+    try {
+      await refreshQuotes(true);
+      const targets = st.current ? [st.current] : st.watch.slice();
+      await inBatches(targets, 3, s => ensureSnap(s, true).catch(e => { st.snapErr[s] = "算不出来：" + errText(e); return null; }));
+    } finally {
+      btn.disabled = false;
+    }
+    renderTop();
+    renderAlert();
+    if (st.tab !== "coach") renderTab();
+    if (st.current) renderSheet();
   }
 
   // ---------------------------------------------------------------- 启动
@@ -545,8 +662,8 @@
     $("#keyInput2").value = st.key;
     await refreshQuotes(true);
     renderTab();
-    setInterval(() => { if (st.data) { renderTop(); renderAlert(); } }, 1000);
-    setInterval(loop, 8000);
+    setInterval(tick, 1000);
+    loop();
   }
 
   boot();

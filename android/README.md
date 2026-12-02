@@ -8,9 +8,13 @@ DeepSeek Key。电脑关机、不在同一个 WiFi 都能用。分析引擎与�
 | 能做 | 不能做（这些都在电脑版） |
 |---|---|
 | 自选行情、资金方向、60 日位置、阶段剧本、四方立场、陷阱警告 | 读同花顺持仓 / 成交回报、实时盯防拦截 |
+| **开仓前自检**：填方向、手里已有几笔同向仓、止损价 → 用你自己的成交数字给红/黄/绿灯，并记录在本机 | 冷静期、当日盈亏停手线（都要读真实持仓） |
 | 方向研判（多 / 空 / 观望 + 证据 + 短中长） | 席位、库存 / 基差两票（手机版没有这两项数据源） |
-| 红线：品种判停、21 点、叠加仓位、持时、行为画像（从电脑版导出） | 记账、模拟盘、晨夜报 |
+| 红线：品种判停、21 点（整点提醒 + 开盘前 15 分钟预警）、叠加仓位、持时、行为画像（从电脑版导出） | 记账、模拟盘、晨夜报 |
 | AI 教练对话（带上某个品种的快照） | 图片解读 |
+
+自检的每一条判定后面都有数字（「33 笔合计 −7,480 元」这类），数据里没有的品种不下结论；止损会按合约乘数折成「每手最多亏多少元」。
+它是提醒不是拦截——手机挡不住下单，但红灯之后硬开了，记录里会留下一笔。
 
 ## 目录
 
@@ -22,13 +26,16 @@ android/
     res/                           图标、主题、应用名
     assets/                        网页层（就是手机上看到的全部界面）
       index.html style.css         骨架与样式
+      boot-check.js                最先执行的环境自检（纯 ES5）：内核太旧时给人话提示，不白屏
       engine.js                    四方博弈引擎（psychology.py 的移植）+ 方向研判
       sources.js                   新浪行情解析、交易时段
+      guard.js                     开仓前自检（纯函数）
       views.js app.js              页面模板 / 数据层与交互
       data.json                    剧本、品种档案、人设提示词等代码常量（export_assets.py 生成，进 git）
       redline.json                 你自己成交的统计结论（export_assets.py 生成，不进 git）
-  export_assets.py                 从电脑版导出 data.json / redline.json
+  export_assets.py                 从电脑版导出 data.json / redline.json（build.bat 会自动先跑它）
   test_parity.py / .js             JS 引擎与 Python 引擎对拍
+  test_guard.js                    开仓前自检的逻辑测试（不需要网络）
   devserver.py                     电脑上调试网页层用的小服务器（模拟外壳的 /proxy）
   make_icons.py                    生成启动图标
   build.bat                        不用 Gradle 打包签名
@@ -42,10 +49,12 @@ android/
 放在 `%ANDROID_SDK%`（没设就是 `%USERPROFILE%\android-sdk`）。不需要 Android Studio / Gradle。
 
 ```bat
-.venv\Scripts\python.exe android\export_assets.py     :: 同步常量和红线（改了 psychology.py 或有新成交之后）
 .venv\Scripts\python.exe android\test_parity.py       :: 改过引擎时跑：16 个品种逐字段对拍，全部一致才继续
-android\build.bat                                     :: 产出 android\dist\szd.apk
+node android\test_guard.js                            :: 改过自检逻辑时跑
+android\build.bat                                     :: 自动先导出常量和红线，再产出 android\dist\szd.apk
 ```
+
+版本号在 `app/src/main/AndroidManifest.xml` 里改（`versionCode` 加 1）——清单里写着的版本号优先，构建脚本里不重复设。
 
 ## 安装到手机
 
@@ -62,9 +71,13 @@ android\build.bat                                     :: 产出 android\dist\szd
 
 ## 更新红线 / 引擎
 
-红线是你成交历史的统计结论的快照（页面上写着导出时间）。在电脑上有了新成交之后：
-重新运行 `export_assets.py` → `build.bat` → 覆盖安装。改了 `psychology.py`、`app._signal_from_snapshot`、
-品种档案或人设提示词，也照这个顺序走，并顺手跑一遍 `test_parity.py`。
+红线是你成交历史的统计结论的快照（页面上写着导出时间）。在电脑上有了新成交之后：`android\build.bat`（会自动重新导出）→ 覆盖安装。
+改了 `psychology.py`、`app._signal_from_snapshot`、品种档案或人设提示词，也照这个顺序走，并顺手跑一遍 `test_parity.py`。
+
+## 省电与流量
+
+- 自选里有品种在交易时 8 秒刷一次行情；都休市后 60 秒一次。切到后台完全停。
+- 盘面在动时快照 60 秒重算；收盘后半小时一次。日线首次每个品种约 120 KB（接口只提供全量历史，压缩后的大小），之后缓存在本机。
 
 ## 在电脑上调试网页层
 
