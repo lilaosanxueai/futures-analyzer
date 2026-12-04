@@ -42,7 +42,8 @@
       const open = b.open || [], closed = b.closed || [];
       const now = Date.now();
       const day = G.tradingDay(now);
-      const doneToday = closed.filter(x => G.tradingDay(x.ts) === day);
+      // 今天了结的按平仓时间算（和「今天最多亏」同一个口径）：昨天开的、今天平的也算今天
+      const doneToday = closed.filter(x => typeof x.closeTs === "number" && G.tradingDay(x.closeTs) === day);
       const cut = redConst("hold_cut_min", 30);
       if (!open.length && !doneToday.length && !st.note) return "";
       let html = `<div class="card"><div class="cardtitle">手里的单 <span class="tag">手动登记，不是期货通的真实持仓</span></div>`;
@@ -76,10 +77,13 @@
       const known = doneToday.filter(x => x.yuan !== null && x.yuan !== undefined);
       let foot = "";
       if (dmax > 0) foot += `今天已开 <b class="${openedToday >= dmax ? "up" : ""}">${openedToday}</b> 笔（你定的上限 ${dmax} 笔）`;
+      const sum = known.reduce((a, x) => a + x.yuan, 0);
       if (doneToday.length) {
-        const sum = known.reduce((a, x) => a + x.yuan, 0);
         foot += (foot ? "；" : "") + `已了结 ${doneToday.length} 笔` + (known.length ? `，合计 <b class="${cls(sum)}">${esc(yuan(sum))}</b>（不含手续费）` : "");
       }
+      // 手机上设了「今天最多亏」：把线摆在合计后面，到了标红
+      const lcap = Number(st.rules && st.rules.daily_loss_max) || 0;
+      if (lcap > 0 && known.length) foot += (foot ? "；" : "") + (sum <= -lcap ? `<span class="stophit">已到停手线 ${esc(yuan(-lcap))}</span>` : `停手线 ${esc(yuan(-lcap))}`);
       if (foot && (b.closed || []).length) foot += "；全部记录在「红线」页";
       if (foot) html += `<div class="muted small foot">${foot}</div>`;
       if (st.note) html += `<div class="small posnote">${esc(st.note)}</div>`;

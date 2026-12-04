@@ -79,6 +79,12 @@
     <div id="alertChips" class="chips"></div>
     <h3>显示</h3>
     <label class="switchrow"><span><b>交易时段屏幕常亮</b><small class="muted">自选里有品种在交易时屏幕不自动熄灭；休市后恢复系统的设置</small></span><input type="checkbox" id="keepOn"><i></i></label>
+    <h3>纪律（只在这台手机上）</h3>
+    <form id="ruleForm" class="row">
+      <input id="lossMax" type="number" inputmode="decimal" min="0" step="50" autocomplete="off" placeholder="今天最多亏多少元（留空 = 不设）" aria-label="今天最多亏多少元">
+      <button type="submit">保存</button>
+    </form>
+    <div id="ruleMsg" class="muted small">按手机上手动登记的了结单算（不含手续费）。今天亏到这个数：顶部横幅和开仓前自检亮红灯，提醒你不再开新仓。手机看不到期货通里的真实盈亏，没登记的不在里面。</div>
     <h3>AI 教练（DeepSeek）</h3>
     <div class="muted small">Key 只存在这台手机的应用数据里，不进安装包；请求直接发往 api.deepseek.com。没有 Key 也能用行情、信号和红线。</div>
     <form id="keyForm2" class="row">
@@ -86,6 +92,15 @@
       <button type="submit">保存并测试</button>
     </form>
     <div id="keyStatus2" class="small"></div>
+    <h3>备份与恢复</h3>
+    <div class="muted small">自选、手里的单、自检记录、到价提醒和上面的纪律设置都只存在这台手机的本应用里，卸载或换手机就没了。导出一段文字备份，存到备忘录或微信收藏；换机后粘贴回来点恢复（两边合并，不会冲掉后来新记的）。不含 DeepSeek Key。</div>
+    <div class="row btns">
+      <button type="button" id="btnExport">导出备份</button>
+      <button type="button" id="btnCopy">一键复制</button>
+    </div>
+    <textarea id="backupText" rows="5" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="点「导出备份」，文字出现在这里；恢复时把备份文字粘贴到这里" aria-label="备份文字"></textarea>
+    <button type="button" id="btnImport" class="wide">按上面的文字恢复</button>
+    <div id="backupMsg" class="small"></div>
     <h3>数据与说明</h3>
     <div class="muted small">
       行情来自新浪期货公开接口（约 3–5 秒延迟），日线与分钟线用主力连续合约。分析引擎与电脑版同一套代码逻辑，
@@ -101,6 +116,7 @@
 <script src="sources.js"></script>
 <script src="guard.js"></script>
 <script src="chart.js"></script>
+<script src="backup.js"></script>
 <script src="views.js"></script>
 <script src="app.js"></script>
 </body>

@@ -20,25 +20,32 @@
   }
 
   /**
-   * 手机上手动登记的开/平仓记录 → 自检要用的三个数。
+   * 手机上手动登记的开/平仓记录 → 自检要用的几个数。
    * book = { open: [{id, sym, dir, price, stop, lots, ts}], closed: [{…, closeTs, closePrice, pts, yuan}] }
-   * @returns {{sameDirHeld: number, openedToday: number, lastLossAgoMin: number|null}}
+   * realizedToday：这个交易日里了结的单合计盈亏（元，只认算得出金额的；算不出的记在 unknownN）。
+   * @returns {{sameDirHeld: number, openedToday: number, lastLossAgoMin: number|null, realizedToday: number, realizedN: number, unknownN: number}}
    */
   function posSummary(book, sym, dir, nowMs) {
     const open = (book && book.open) || [];
     const closed = (book && book.closed) || [];
     const day = tradingDay(nowMs);
-    let same = 0, today = 0, lastLoss = null;
+    let same = 0, today = 0, lastLoss = null, realized = 0, realizedN = 0, unknownN = 0;
     for (const p of open) {
       if (p.sym === sym && p.dir === dir) same++;
       if (tradingDay(p.ts) === day) today++;
     }
     for (const c of closed) {
       if (tradingDay(c.ts) === day) today++;
+      // 今天了结的：算了结盈亏。没有乘数的品种算不出金额（yuan 为 null），单独数，不当成 0
+      const known = c.yuan !== null && c.yuan !== undefined && isFinite(c.yuan);
+      if (typeof c.closeTs === "number" && tradingDay(c.closeTs) === day) {
+        if (known) { realized += c.yuan; realizedN++; } else unknownN++;
+      }
       // 没有乘数的品种算不出金额（yuan 为 null），不当成亏损
       if (c.yuan !== null && c.yuan !== undefined && c.yuan < 0 && c.closeTs <= nowMs && (lastLoss === null || c.closeTs > lastLoss)) lastLoss = c.closeTs;
     }
-    return { sameDirHeld: same, openedToday: today, lastLossAgoMin: lastLoss === null ? null : Math.floor((nowMs - lastLoss) / 60000) };
+    return { sameDirHeld: same, openedToday: today, lastLossAgoMin: lastLoss === null ? null : Math.floor((nowMs - lastLoss) / 60000),
+      realizedToday: E.pyRound(realized, 1), realizedN: realizedN, unknownN: unknownN };
   }
 
   /** 平仓结算：点数、金额（点数 × 乘数 × 手数）、拿了几分钟 */
@@ -91,16 +98,32 @@
   }
 
   /**
-   * 持仓提醒：止损价被打到、拿过时限、同向叠满、今天开到上限。每条都带着对应那条过了统计检验的结论原文。
-   * 传了 quotes 才判「止损价到了」（现价穿过登记时写的止损价：多单 ≤ 止损，空单 ≥ 止损）——它排在最前面。
+   * 今天亏到停手线没有。停手线是用户在手机上自己设的金额（rules.daily_loss_max，元），只按手动登记的了结单算、不含手续费。
+   * 没设、或者还没到，返回 null；到了返回一条排在最前面的红灯提醒。
    */
-  function positionAlerts(book, r, nowMs, nameOf, quotes) {
+  function lossAlert(book, disc, nowMs) {
+    const cap = Number(disc && disc.daily_loss_max);
+    if (!(cap > 0)) return null;
+    const s = posSummary(book, "", "", nowMs);
+    if (s.realizedToday > -cap) return null;
+    return { level: "red", kind: "loss",
+      text: `今天已经亏到停手线：${E.fmtYuan(s.realizedToday)}（你定的 ${E.fmtYuan(-cap)}）`,
+      detail: `按手机上手动登记的 ${s.realizedN} 笔了结单算，不含手续费${s.unknownN ? `；另有 ${s.unknownN} 笔没有乘数算不出` : ""}。停手线是你自己定的规则，到了今天就不再开新仓` };
+  }
+
+  /**
+   * 持仓提醒：止损价被打到、拿过时限、同向叠满、今天开到上限、亏到停手线。每条都带着对应那条过了统计检验的结论原文。
+   * 传了 quotes 才判「止损价到了」（现价穿过登记时写的止损价：多单 ≤ 止损，空单 ≥ 止损）——它排在最前面。
+   * rules 是手机上自己设的规则（目前只有 daily_loss_max），覆盖在 redline.discipline 之上。
+   */
+  function positionAlerts(book, r, nowMs, nameOf, quotes, rules) {
     const out = [];
     const open = (book && book.open) || [];
     const consts = (r && r.consts) || {};
     const cut = consts.hold_cut_min || 30;
     const limit = consts.stack_limit || 3;
     const hold = flawOf(r, "拿得越久越亏"), stack = flawOf(r, "叠加同向仓位"), over = flawOf(r, "超量交易");
+    const disc = Object.assign({}, (r && r.discipline) || {}, rules || {});
     const name = sym => (nameOf ? nameOf(sym) : sym);
     const dirTxt = p => (p.dir === "long" ? "多单" : "空单");
     for (const p of open) {
@@ -129,7 +152,7 @@
           detail: stack ? stack.antidote : "不再加" });
       }
     }
-    const dmax = r && r.discipline ? Number(r.discipline.daily_max_trades) : 0;
+    const dmax = Number(disc.daily_max_trades);
     if (dmax > 0) {
       const today = posSummary(book, "", "", nowMs).openedToday;
       if (today >= dmax) {
@@ -137,6 +160,8 @@
           detail: over ? over.antidote : "上限是你自己定的规则，到了就停" });
       }
     }
+    const loss = lossAlert(book, disc, nowMs);
+    if (loss) out.push(loss);
     return out;
   }
 
@@ -163,7 +188,8 @@
    *   held：开仓时手里已有的同品种同向仓位数（3 代表「3 笔以上」）
    * @param ctx   {{hour: number, minute: number, redline: object|null, snap: object|null, sig: object|null,
    *                prefixOf: (sym: string) => string, multiplier: number|null,
-   *                book: object|null（手机上登记的开/平仓）, nowMs: number}}
+   *                book: object|null（手机上登记的开/平仓）, nowMs: number,
+   *                rules: object（手机上自己设的规则，目前只有 daily_loss_max「今天最多亏」元；覆盖在 redline.discipline 之上）}}
    * @returns {{items: {level: string, title: string, detail: string}[], red: number, yellow: number,
    *            verdict: "red"|"yellow"|"green", summary: string}}
    */
@@ -216,12 +242,22 @@
       add("green", "空手进场", stack ? stack.tag : "没有叠加仓位");
     }
 
-    // ④b 今天开得够多了吗、是不是在冷静期里——都只看手机上手动登记的开/平仓记录，没登记就不知道
-    const disc = r && r.discipline ? r.discipline : null;
+    // ④b 今天开得够多了吗、是不是在冷静期里、今天亏到停手线没有——都只看手机上手动登记的开/平仓记录，没登记就不知道
+    const disc = Object.assign({}, (r && r.discipline) || {}, ctx.rules || {});
     const sum = posSummary(ctx.book || null, sym, dir, ctx.nowMs === undefined ? Date.now() : ctx.nowMs);
     if (disc && Number(disc.daily_max_trades) > 0 && sum.openedToday >= Number(disc.daily_max_trades)) {
       const over = flaw("超量交易");
       add("red", `今天已开 ${sum.openedToday} 笔，到你自己定的上限 ${disc.daily_max_trades} 笔`, over ? over.antidote : "上限是你自己定的规则，到了就停");
+    }
+    // 今天亏到停手线（手机上自己设的金额）：到了是红灯；没到也把数摆出来。它不是统计出来的结论，是你自己定的规则
+    const lcap = Number(disc.daily_loss_max);
+    if (lcap > 0) {
+      const counted = `按手机上手动登记的 ${sum.realizedN} 笔了结单算，不含手续费${sum.unknownN ? `；另有 ${sum.unknownN} 笔没有乘数算不出` : ""}。手机看不到期货通里的真实盈亏，没登记的不在里面`;
+      if (sum.realizedToday <= -lcap) {
+        add("red", `今天已经亏到停手线（${yuan(-lcap)}）`, `今天了结合计 ${yuan(sum.realizedToday)}。${counted}。停手线是你自己定的规则，到了今天就不再开新仓`);
+      } else {
+        add("info", `今天已了结 ${yuan(sum.realizedToday)}，停手线 ${yuan(-lcap)}`, counted);
+      }
     }
     if (disc && Number(disc.cooling_min) > 0 && sum.lastLossAgoMin !== null && sum.lastLossAgoMin < Number(disc.cooling_min)) {
       add("yellow", `冷静期内：上一笔亏损平仓才 ${sum.lastLossAgoMin} 分钟`,
@@ -317,5 +353,5 @@
   }
 
   return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit,
-    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats };
+    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, lossAlert: lossAlert };
 });

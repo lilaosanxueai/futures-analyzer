@@ -36,6 +36,10 @@
   const DS_URL = "https://api.deepseek.com/chat/completions";
   const SYM_RE = /^[A-Z]{1,3}\d{0,4}$/;
   const DIR_TXT = { long: "多", short: "空" };
+  const CHART_PERIODS = ["timeline", "1", "5", "15", "30", "60", "day", "week", "month"];   // 与 views.js 的 PERIODS 一致
+
+  /** 手机上自己设的纪律（只在本机）：只认大于 0 的数 */
+  function normRules(r) { return { daily_loss_max: Number(r && r.daily_loss_max) > 0 ? Number(r.daily_loss_max) : 0 }; }
 
   /** 手里的单（手动登记）：容错读取旧数据 */
   function normalizeBook(b) {
@@ -78,8 +82,10 @@
     alerts: (LS.get("szd.alerts", []) || []).filter(a => a && typeof a.sym === "string" && a.price > 0),   // 到价提醒 [{id, sym, side: "below"|"above", price, ts}]（只在本机）
     alertForm: { side: "below", price: "", msg: "" },   // 品种页里到价提醒那一行
     alertLog: [], alertAck: {},          // 这次运行里触发的到价提醒、其中点过「知道了」的（不跨启动）
-    stopHit: [],                         // 止损价正在被打到的持仓 id：横幅一直在，新出现的那一下才震
+    hitKeys: [],                         // 正在被打到的「止损价到了」「亏到停手线」：横幅一直在，新出现的那一下才震
+    alertPin: "",                        // 顶部横幅里被点开的那条提醒（排第一，直到它消失）
     keepOn: LS.get("szd.keepon", true) !== false,   // 交易时段屏幕常亮
+    rules: normRules(LS.get("szd.rules", null)),    // 今天最多亏（元），0 = 不设；到了顶部横幅和开仓前自检亮红灯
   };
   const chat = { msgs: LS.get("szd.chat", []) || [], ctx: "", busy: false };
 
@@ -393,63 +399,67 @@
     const mins = d.getHours() * 60 + d.getMinutes();
     const hours = (st.redline && st.redline.bad_hours) || [];
     const G = window.SzdGuard;
-    // 把行情一起传进去才会判「止损价到了」——只看手里登记过、写了止损价的单
-    const posAlerts = G ? G.positionAlerts(st.book, st.redline, now, helpers().symName, st.quotes) : [];
-    // 止损价新被打到：震一下 + 最上面飘一条。横幅之后一直在，不重复震；价格回到止损另一侧、再被打到时会再震
-    let freshStop = false;
+    // 把行情一起传进去才会判「止损价到了」——只看手里登记过、写了止损价的单；手机上设的停手线也一起传
+    const posAlerts = G ? G.positionAlerts(st.book, st.redline, now, helpers().symName, st.quotes, st.rules) : [];
+    // 止损价 / 停手线新被打到：震一下 + 最上面飘一条。横幅之后一直在，不重复震；价格回到止损另一侧、再被打到时会再震
+    let fresh = false;
     for (const x of posAlerts) {
-      if (x.kind !== "stop" || st.stopHit.includes(x.id)) continue;
-      freshStop = true;
-      toast("<b>" + esc(x.text) + "</b>　到线离场要你自己动手", x.sym);
+      if (x.kind !== "stop" && x.kind !== "loss") continue;
+      if (st.hitKeys.includes(x.kind + ":" + (x.id || ""))) continue;
+      fresh = true;
+      toast("<b>" + esc(x.text) + "</b>　" + (x.kind === "stop" ? "到线离场要你自己动手" : "今天不再开新仓"), x.sym);
     }
-    if (freshStop) buzz([120, 80, 120, 80, 240]);
-    st.stopHit = posAlerts.filter(x => x.kind === "stop").map(x => x.id);
-    const show = (html, extra, where) => {
-      el.hidden = false;
-      el.className = "alert red";
-      el.innerHTML = html + (extra > 0 ? '<br><span class="small">另有 ' + extra + " 条提醒" + (where ? "，" + where : "") + "</span>" : "");
-    };
-    // ① 手里的单：止损价到了（排最前）/ 拿了太久 / 同向叠满——正在冒的风险，排在「别开新仓」前面
-    const urgent = posAlerts.filter(x => x.kind !== "over");
-    if (urgent.length) {
-      const a = urgent[0];
-      show("<b>" + esc(a.text) + "</b>——" + esc(a.detail) +
-        (a.kind === "stop" ? ' <button class="smallbtn" data-open="' + esc(a.sym) + '">看盘</button>' : ""), urgent.length - 1, "见「行情」页手里的单");
-      return;
-    }
-    // ② 这次运行里触发的到价提醒（还没点「知道了」的）
+    if (fresh) buzz([120, 80, 120, 80, 240]);
+    st.hitKeys = posAlerts.filter(x => x.kind === "stop" || x.kind === "loss").map(x => x.kind + ":" + (x.id || ""));
+    // 按优先级把此刻的提醒排成一列：正在冒的风险（止损、拿太久、叠满）→ 到价提醒（触发了就一直在，点「知道了」才走，所以得排得靠前、
+    // 不能被一直在的提醒压在后面）→ 停手线、开到上限 → 失血钟点。
+    // 第一条连着说明展开，其余几条的标题并列在下面（都能点开）——不然拿久的单、整点提醒会把「亏到停手线」一直盖住
+    const list = [];
+    const posItem = x => ({ id: "pos:" + x.kind + ":" + (x.id || ""), kind: x.kind, text: x.text, detail: x.detail, sym: x.sym });
+    for (const x of posAlerts) if (x.kind !== "over" && x.kind !== "loss") list.push(posItem(x));
+    // 这次运行里触发的到价提醒（还没点「知道了」的）
     const fired = st.alertLog.filter(x => !st.alertAck[x.key]);
     if (fired.length) {
       const a = fired[0];
-      show("<b>⏰ " + esc(helpers().symName(a.sym)) + (a.side === "below" ? " 跌到 " : " 涨到 ") + esc(String(a.price)) + "：现价 " + esc(String(a.last)) +
-        '</b>——到价提醒 <button class="smallbtn" data-ack="' + esc(a.key) + '">知道了</button>' +
-        ' <button class="smallbtn" data-open="' + esc(a.sym) + '">看盘</button>', fired.length - 1, "点「知道了」逐条看");
-      return;
+      list.push({ kind: "fired", id: "fired:" + a.key, sym: a.sym, key: a.key,
+        text: "⏰ " + helpers().symName(a.sym) + (a.side === "below" ? " 跌到 " : " 涨到 ") + a.price + "：现价 " + a.last,
+        short: "到价提醒：" + helpers().symName(a.sym) + (a.side === "below" ? " 跌到 " : " 涨到 ") + a.price + (fired.length > 1 ? " 等 " + fired.length + " 条" : ""),
+        detail: "到价提醒" });
     }
-    // ② 失血钟点：整点，以及开盘前 15 分钟先打招呼（冲动往往在钟点到来之前就开始了）
+    for (const x of posAlerts) if (x.kind === "loss" || x.kind === "over") list.push(posItem(x));
+    // 失血钟点：整点，以及开盘前 15 分钟先打招呼（冲动往往在钟点到来之前就开始了）
     const bad = hours.find(x => x.hour === d.getHours());
-    if (bad) {
-      show("<b>现在是 " + bad.hour + " 点这个钟头</b>——你历史里统计上最亏的时段：" + bad.n + " 笔开仓，合计 " + esc(yuan(bad.total_yuan)) + "。能不开就不开。", 0);
-      return;
-    }
+    if (bad) list.push({ kind: "hour", id: "hour:" + bad.hour, text: "现在是 " + bad.hour + " 点这个钟头",
+      detail: "你历史里统计上最亏的时段：" + bad.n + " 笔开仓，合计 " + yuan(bad.total_yuan) + "。能不开就不开。" });
     const soon = hours.map(x => ({ x, left: x.hour * 60 - mins })).filter(o => o.left > 0 && o.left <= 15).sort((a, b) => a.left - b.left)[0];
-    if (soon) {
-      show("<b>再过 " + soon.left + " 分钟到 " + soon.x.hour + ":00</b>——那是你历史里统计上最亏的钟点（" + soon.x.n + " 笔开仓，合计 " +
-        esc(yuan(soon.x.total_yuan)) + "）。开盘前后这一小时，能不做就不做。", 0);
+    if (soon && !bad) list.push({ kind: "soon", id: "soon:" + soon.x.hour, text: "再过 " + soon.left + " 分钟到 " + soon.x.hour + ":00",
+      detail: "那是你历史里统计上最亏的钟点（" + soon.x.n + " 笔开仓，合计 " + yuan(soon.x.total_yuan) + "）。开盘前后这一小时，能不做就不做。" });
+    if (!list.length) {
+      if (st.qErr) {
+        el.hidden = false;
+        el.className = "alert warn";
+        el.textContent = st.qErr + (Object.keys(st.quotes).length ? "（下面显示的是上一次拿到的行情）" : "");
+      } else {
+        el.hidden = true;
+      }
       return;
     }
-    // ③ 今天开到上限
-    if (posAlerts.length) {
-      show("<b>" + esc(posAlerts[0].text) + "</b>——" + esc(posAlerts[0].detail), 0);
-      return;
+    // 点开过的那条排第一；它不在列表里了（比如单子平掉了）就解除
+    const at = list.findIndex(x => x.id === st.alertPin);
+    if (at > 0) list.unshift(list.splice(at, 1)[0]);
+    else if (at < 0) st.alertPin = "";
+    const a = list[0];
+    let html = "<b>" + esc(a.text) + "</b>——" + esc(a.detail);
+    if (a.kind === "stop" || a.kind === "fired") html += ' <button class="smallbtn" data-open="' + esc(a.sym) + '">看盘</button>';
+    if (a.kind === "fired") html += ' <button class="smallbtn" data-ack="' + esc(a.key) + '">知道了</button>';
+    const rest = list.slice(1, 4);
+    if (rest.length) {
+      html += '<br><span class="small">另有：' + rest.map(x => '<button class="linkbtn" data-pin="' + esc(x.id) + '">' + esc(x.short || x.text) + "</button>").join(" · ") +
+        (list.length > 4 ? " 等 " + (list.length - 1) + " 条" : "") + "</span>";
     }
-    if (st.qErr) {
-      el.hidden = false;
-      el.className = "alert warn";
-      el.textContent = st.qErr + (Object.keys(st.quotes).length ? "（下面显示的是上一次拿到的行情）" : "");
-    } else {
-      el.hidden = true;
-    }
+    el.hidden = false;
+    el.className = "alert red";
+    el.innerHTML = html;
   }
 
   // ---- 重绘原则：手指在滑动时不整块重绘（会打断惯性滚动、看着闪）；内容没变不动 DOM；会变的只改那几个文字节点
@@ -707,7 +717,7 @@
     const res = window.SzdGuard.runCheck(
       { symbol: sym, dir: st.check.dir, held: Number(st.check.held) || 0, stop: Number(String(st.check.stop).replace(/,/g, "")) },
       { hour: d.getHours(), minute: d.getMinutes(), redline: st.redline, snap: c ? c.snap : null, sig: c ? c.sig : null,
-        prefixOf: pfxOf, multiplier: st.data.multiplier[pfxOf(sym)] || null, book: st.book, nowMs: now });
+        prefixOf: pfxOf, multiplier: st.data.multiplier[pfxOf(sym)] || null, book: st.book, nowMs: now, rules: st.rules });
     st.checkResult = res;
     st.checks.unshift({ ts: Date.now(), time: [String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-") + " " +
       [d.getHours(), d.getMinutes()].map(x => String(x).padStart(2, "0")).join(":"), sym: sym, dir: st.check.dir, verdict: res.verdict,
@@ -995,6 +1005,8 @@
       (st.redline ? "红线导出于 " + st.redline.exported_at + "（" + st.redline.based_on + " 笔）" : "红线未导出");
     $("#alertChips").innerHTML = st.V.alertChips() || '<div class="muted small">还没有提醒。打开某个品种，在走势图下面那一行加。</div>';
     $("#keepOn").checked = st.keepOn;
+    const lossInp = $("#lossMax");
+    if (document.activeElement !== lossInp) lossInp.value = st.rules.daily_loss_max > 0 ? st.rules.daily_loss_max : "";
     // 自选顺序：两个以上才有得排。点和箭头上下挪一格
     const h = helpers();
     $("#orderWrap").hidden = st.watch.length < 2;
@@ -1030,6 +1042,69 @@
     if (st.tab === "coach") { renderCtxSel(); renderQuick(); }
     if (st.current === sym) renderSheet(true);   // 品种页的星标和切换条要跟着变
   }
+
+  // ---- 纪律与备份（设置里）
+
+  /** 保存「今天最多亏」（元）：留空 = 不设。它不是统计出来的结论，是用户自己给自己定的规则 */
+  function saveLossMax(raw, msgEl) {
+    const text = String(raw || "").replace(/,/g, "").trim();
+    const v = Number(text);
+    if (text && !(v > 0)) { msgEl.textContent = "没填对：要填一个大于 0 的金额（元）；留空表示不设"; return; }
+    st.rules = { daily_loss_max: text ? Math.round(v * 100) / 100 : 0 };
+    LS.set("szd.rules", st.rules);
+    blurInput();
+    msgEl.textContent = text ? "已保存：今天亏到 " + st.rules.daily_loss_max + " 元就停手（按手动登记的了结单算，不含手续费）" : "已清除停手线";
+    renderAlert();
+    if (st.tab !== "coach") renderTab(true);
+  }
+
+  /** 备份里装的东西：都是这台手机上自己攒的数据。不含 Key、对话、行情缓存 */
+  function backupSrc() {
+    return { watch: st.watch, book: st.book, checks: st.checks, alerts: st.alerts, rules: st.rules, keepon: st.keepOn, chart: st.chart, hint: st.hint };
+  }
+  const BACKUP_OPT = { symOk: s => SYM_RE.test(s), periods: CHART_PERIODS };
+  const countText = n => "自选 " + n.watch + " 个、手里的单 " + n.open + " 笔、已了结 " + n.closed + " 笔、自检记录 " + n.checks + " 条、到价提醒 " + n.alerts + " 条";
+
+  function exportBackup() {
+    const B = window.SzdBackup, d = S.bjDate(), ta = $("#backupText");
+    const pad = x => String(x).padStart(2, "0");
+    ta.value = B.make(backupSrc(), d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()));
+    backupMsg("备份已生成（约 " + Math.ceil(ta.value.length / 1024) + " KB）：" + countText(B.count(backupSrc())) +
+      "。长按下面的文字 → 全选 → 复制，存到备忘录或微信收藏。不含 DeepSeek Key。");
+    ta.focus();
+    ta.select();
+  }
+
+  /** 一键复制（要系统允许；不允许就把文字选好，让人长按复制） */
+  function copyBackup() {
+    const ta = $("#backupText");
+    if (!ta.value) { backupMsg("先点「导出备份」，文字会出现在下面"); return; }
+    const fallback = () => { ta.focus(); ta.select(); backupMsg("这个环境不允许一键复制：长按下面的文字 → 全选 → 复制"); };
+    let p = null;
+    try { p = navigator.clipboard ? navigator.clipboard.writeText(ta.value) : null; } catch (e) { p = null; }
+    if (!p) { fallback(); return; }
+    p.then(() => backupMsg("已复制到剪贴板")).catch(fallback);
+  }
+
+  /** 从粘贴进来的备份文字恢复：两边合并（不冲掉这台手机上后来的记录），然后重新加载 */
+  function importBackup() {
+    const B = window.SzdBackup;
+    try {
+      const m = B.merge(backupSrc(), B.parse($("#backupText").value), BACKUP_OPT);
+      // 停手线、常亮、周期照备份的写；首次提示反过来存：本机存的是「1 = 看过了」，备份里记的是「1 = 还要显示」
+      const saved = [LS.set("szd.watch", m.watch), LS.set("szd.pos", m.book), LS.set("szd.checks", m.checks), LS.set("szd.alerts", m.alerts),
+        LS.set("szd.rules", m.rules), LS.set("szd.keepon", m.keepon),
+        m.chart ? LS.set("szd.chart", m.chart) : true, m.hint === null ? true : LS.set("szd.hint", m.hint ? 0 : 1)];
+      if (!saved.every(Boolean)) throw new Error("本机存储写不进去（空间满了）。清一下再试一次，重复恢复不会出重复记录");
+      backupMsg("已恢复：现在这台手机上有" + countText(B.count(m)) + "。正在重新加载…");
+      blurInput();
+      setTimeout(() => location.reload(), 1500);
+    } catch (e) {
+      backupMsg("没恢复：" + (e && e.message ? e.message : "未知错误"));
+    }
+  }
+
+  function backupMsg(text) { const el = $("#backupMsg"); if (el) el.textContent = text; }
 
   // ---------------------------------------------------------------- 事件
 
@@ -1141,10 +1216,20 @@
       }
     });
     $("#keepOn").addEventListener("change", e => { st.keepOn = e.target.checked; LS.set("szd.keepon", st.keepOn); updateKeepOn(); });
-    // 顶部横幅：到价提醒的「知道了」；止损价到了 / 到价之后的「看盘」
+    // 纪律：今天最多亏
+    $("#ruleMsg").dataset.def = $("#ruleMsg").textContent;
+    $("#ruleForm").addEventListener("submit", e => { e.preventDefault(); saveLossMax($("#lossMax").value, $("#ruleMsg")); });
+    $("#lossMax").addEventListener("input", () => { const m = $("#ruleMsg"); if (m.dataset.def) m.textContent = m.dataset.def; });
+    // 备份与恢复
+    $("#btnExport").addEventListener("click", exportBackup);
+    $("#btnCopy").addEventListener("click", copyBackup);
+    $("#btnImport").addEventListener("click", importBackup);
+    // 顶部横幅：「另有」里点哪条哪条排第一；到价提醒的「知道了」；止损价到了 / 到价之后的「看盘」
     $("#alert").addEventListener("click", e => {
+      const pin = e.target.closest("[data-pin]");
+      if (pin) { st.alertPin = pin.dataset.pin; renderAlert(); return; }
       const ack = e.target.closest("[data-ack]");
-      if (ack) { st.alertAck[ack.dataset.ack] = true; renderAlert(); return; }
+      if (ack) { st.alertAck[ack.dataset.ack] = true; st.alertPin = ""; renderAlert(); return; }
       const open = e.target.closest("[data-open]");
       if (open) openSheet(open.dataset.open);
     });

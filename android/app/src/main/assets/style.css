@@ -45,6 +45,7 @@ button, .qcard, .symtab { touch-action: manipulation; }   /* 快速连点不触�
 .alert.red { background: #3b1118; border: 1px solid #7f1d1d; color: #fecaca; }
 .alert.warn { background: #3a2a10; border: 1px solid #78350f; color: #fde68a; }
 .alert .smallbtn { margin-left: 8px; vertical-align: middle; }
+.alert .linkbtn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-decoration: underline dotted; vertical-align: baseline; }   /* 「另有」里的每条都能点开 */
 /* 提醒触发时最上面飘的一条（品种页、设置弹层都盖着顶部横幅） */
 .toast { position: fixed; top: calc(var(--sat) + 10px); left: 50%; transform: translateX(-50%); z-index: 45; width: max-content; max-width: calc(100% - 24px);
   background: #3b1118; border: 1px solid #ef4444; color: #fecaca; border-radius: 12px; padding: 9px 12px; font-size: 13.5px; line-height: 1.45;
@@ -278,6 +279,15 @@ input, select {
   border-radius: 10px; padding: 9px 11px; font-size: 14.5px; outline: none;
 }
 input:focus, select:focus { border-color: var(--accent); }
+.row.btns button { flex: 1; }
+#backupText {
+  width: 100%; flex: none; background: var(--card2); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 10px; padding: 9px 11px; font-size: 12px; line-height: 1.5; outline: none; resize: vertical; min-height: 96px;
+  font-family: ui-monospace, Menlo, Consolas, monospace; word-break: break-all;
+  -webkit-user-select: text; user-select: text; -webkit-touch-callout: default;   /* 备份文字要能长按全选、复制、粘贴 */
+}
+#backupText:focus { border-color: var(--accent); }
+#backupMsg { margin-top: 6px; color: #c9d6ee; }
 button { background: var(--card2); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 13px; font-size: 14px; cursor: pointer; }
 button:disabled { opacity: .5; }
 button:active:not(:disabled) { filter: brightness(1.35); }   /* 按下去要有反馈 */
