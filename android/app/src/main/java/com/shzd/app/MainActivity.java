@@ -120,7 +120,7 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- 网页层可调用的桥（只有这一个方法）
+    // ---------------------------------------------------------------- 网页层可调用的桥
 
     private final class Bridge {
         @JavascriptInterface
@@ -128,6 +128,15 @@ public class MainActivity extends Activity {
             if (id == null || payload == null || payload.isEmpty() || payload.length() > 1_000_000) return;
             if (bodies.size() > 32) bodies.clear();   // 正常情况下一个请求用完就取走，这里只是兜底防止堆积
             bodies.put(id, payload);
+        }
+
+        /**
+         * 交易时段屏幕常亮。页面按「开关开着 + 自选里有品种正在交易」来调，离开交易时段会调回 false；
+         * 这里不自己判断时段，免得两边口径不一致。
+         */
+        @JavascriptInterface
+        public void keepOn(final boolean on) {
+            runOnUiThread(() -> web.setKeepScreenOn(on));
         }
     }
 

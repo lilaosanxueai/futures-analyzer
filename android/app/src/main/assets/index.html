@@ -21,6 +21,7 @@
 </header>
 
 <div id="alert" class="alert" hidden></div>
+<div id="toast" class="toast" hidden></div>
 <div id="ptr" class="ptr" hidden>下拉刷新</div>
 
 <main>
@@ -70,6 +71,10 @@
       <input id="customSym" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done" placeholder="其它代码，如 CU0、IF2606">
       <button type="submit">添加</button>
     </form>
+    <h3>到价提醒</h3>
+    <div id="alertChips" class="chips"></div>
+    <h3>显示</h3>
+    <label class="switchrow"><span><b>交易时段屏幕常亮</b><small class="muted">自选里有品种在交易时屏幕不自动熄灭；休市后恢复系统的设置</small></span><input type="checkbox" id="keepOn"><i></i></label>
     <h3>AI 教练（DeepSeek）</h3>
     <div class="muted small">Key 只存在这台手机的应用数据里，不进安装包；请求直接发往 api.deepseek.com。没有 Key 也能用行情、信号和红线。</div>
     <form id="keyForm2" class="row">

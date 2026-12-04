@@ -404,7 +404,31 @@
         `<div class="qcell"><span class="k">${c.k}</span><span class="v${vol && c.cls ? " " + c.cls : ""}" data-f="${c.f}">${vol ? esc(c.text) : ""}</span></div>`).join("") + `</div>`;
     }
 
-    /** 走势图那块：周期切换（分时 / 1分 / 5分 / 15分 / 60分 / 日K）+ 图上方那行读数 + 画布。没有对应数据的周期按钮置灰 */
+    const PERIODS = [["timeline", "分时"], ["1", "1分"], ["5", "5分"], ["15", "15分"], ["30", "30分"], ["60", "60分"], ["day", "日K"], ["week", "周K"], ["month", "月K"]];
+    const isDailyKind = p => p === "day" || p === "week" || p === "month";   // 日 / 周 / 月线用日线数据，其余用分钟线
+
+    /**
+     * 图下面的多周期动能：最近 5 / 15 / 30 分钟各走了多少（引擎算的 chg5m / chg15m / chg30m）。
+     * 零轴在中间，向右涨向左跌；满格取这三个里最大的那个（下限 0.3%），写在下面那一行。
+     * 只说刚走过的路——不下方向结论。
+     */
+    function momentumBlock(c) {
+      const it = c.snap.intraday;
+      const rows = [["5 分钟", it.chg5m], ["15 分钟", it.chg15m], ["30 分钟", it.chg30m]];
+      const known = rows.filter(r => r[1] !== null && r[1] !== undefined);
+      if (!known.length) return "";
+      const scale = Math.max(0.3, ...known.map(r => Math.abs(r[1])));
+      const up = known.filter(r => r[1] > 0.08).length, down = known.filter(r => r[1] < -0.08).length;
+      const all = known.length === 3 ? "三个周期都" : "都";
+      const read = up === known.length ? all + "在涨" : down === known.length ? all + "在跌" : up && down ? "几个周期方向不一致" : "基本走平";
+      return `<div class="mom">` + rows.map(r => {
+        const v = r[1], dir = cls(v), w = v === null || v === undefined ? 0 : Math.min(50, Math.abs(v) / scale * 50);
+        return `<div class="momcol"><div class="momlab"><span>${r[0]}</span><b class="${dir}">${esc(pctTxt(v))}</b></div>
+          <div class="mtrack"><i class="${dir}" data-w="${w.toFixed(1)}"></i></div></div>`;
+      }).join("") + `<div class="momfoot muted small">${read} · 满格 ${esc(num(scale.toFixed(2)))}% · 刚走出来的，不是预判</div></div>`;
+    }
+
+    /** 走势图那块：周期切换（分时 / 1、5、15、30、60 分 / 日K / 周K / 月K）+ 图上方那行读数 + 画布 + 多周期动能。没有对应数据的周期按钮置灰 */
     function chartCard() {
       const sym = st.current;
       const hasMin = !!(st.min[sym] && st.min[sym].rows && st.min[sym].rows.length > 2);
@@ -412,11 +436,36 @@
       const hasDay = !!(c && c.daily && c.daily.length > 2);
       if (!hasMin && !hasDay) return "";
       let period = (st.chart && st.chart.period) || "timeline";
-      if (period !== "timeline" && !(period === "day" ? hasDay : hasMin)) period = "timeline";
-      return `<div class="card chartcard"><div class="ptabs">${[["timeline", "分时"], ["1", "1分"], ["5", "5分"], ["15", "15分"], ["60", "60分"], ["day", "日K"]].map(p => {
-        const off = p[0] === "day" ? !hasDay : !hasMin;
+      if (period !== "timeline" && !(isDailyKind(period) ? hasDay : hasMin)) period = "timeline";
+      return `<div class="card chartcard"><div class="ptabs">${PERIODS.map(p => {
+        const off = isDailyKind(p[0]) ? !hasDay : !hasMin;
         return `<button class="ptab${String(p[0]) === String(period) ? " on" : ""}" data-period="${p[0]}"${off ? " disabled" : ""}>${p[1]}</button>`;
-      }).join("")}</div><div class="chartinfo" id="chartInfo"></div><canvas class="chart" id="chart"></canvas></div>`;
+      }).join("")}</div><div class="chartinfo" id="chartInfo"></div><canvas class="chart" id="chart"></canvas>${c ? momentumBlock(c) : ""}</div>`;
+    }
+
+    const ALERT_HINT = "只在开着 App 时盯着（约 8 秒看一次行情），切到后台不会响。";
+
+    /** 到价提醒：跌到 / 涨到某个价就提醒，价格留空 = 现价。下面列着这个品种已有的提醒，点 ✕ 删掉 */
+    function alertBar() {
+      const sym = st.current;
+      const f = st.alertForm || { side: "below", price: "", msg: "" };
+      const mine = (st.alerts || []).filter(a => a.sym === sym);
+      return `<div class="alertbar"><form class="row" id="alertForm">${seg("aside", [["below", "跌到"], ["above", "涨到"]], f.side)}
+          <input name="price" id="alertPrice" autocomplete="off" inputmode="decimal" placeholder="价格（留空 = 现价）" value="${esc(f.price || "")}">
+          <button type="submit" class="smallbtn">提醒我</button></form>
+        ${mine.length ? `<div class="chips">${mine.map(a => alertChip(a, false)).join("")}</div>` : ""}
+        <div class="muted small" id="alertMsg" data-def="${esc(ALERT_HINT)}">${esc(f.msg || ALERT_HINT)}</div></div>`;
+    }
+
+    /** 一条已有提醒的胶囊。带品种名（设置页里跨品种列）还是不带（品种页里） */
+    function alertChip(a, withName) {
+      return `<span class="alertchip ${a.side === "below" ? "down" : "up"}">${withName ? esc(symName(a.sym)) + " " : ""}${a.side === "below" ? "跌到" : "涨到"} ${esc(String(a.price))}` +
+        `<button type="button" ${withName ? 'data-del="' : 'data-act="del-alert" data-id="'}${esc(a.id)}" aria-label="删除提醒">✕</button></span>`;
+    }
+
+    /** 设置里的到价提醒清单（所有品种的） */
+    function alertChips() {
+      return (st.alerts || []).map(a => alertChip(a, true)).join("");
     }
 
     /** opts.volatile === false 时把上面那几个数留空——得到的是「去掉易变部分」的页面，用来判断其余内容变没变 */
@@ -442,7 +491,7 @@
       if (stop) {
         html += `<div class="card stopcard"><div class="risk stop">G12 判停：${v.n} 笔合计 ${esc(yuan(v.total_yuan))}——你在这个品种上实亏，实盘禁开仓。下面的分析拿来看盘可以，别拿来做开仓理由。</div></div>`;
       }
-      html += chartCard() + quoteGrid(vol) + checkCard(vol);
+      html += chartCard() + quoteGrid(vol) + alertBar() + checkCard(vol);
       if (!c) {
         html += `<div class="card empty">${esc(st.snapErr[sym] || "正在拉取日线、分钟线并计算…")}${st.snapErr[sym] ? `<div class="ask"><button data-act="refresh" class="primary">重试</button></div>` : ""}</div></div>`;
         return html;
@@ -493,7 +542,6 @@
           <span class="k">当日区间</span><span>${it.day_low === null ? "—" : esc(num(it.day_low)) + " ~ " + esc(num(it.day_high))}</span>
           <span class="k">区间位置</span><span>${it.pos_pct === null ? "—" : esc(num(it.pos_pct)) + "% 分位"}</span>
           <span class="k">VWAP</span><span>${it.vwap === null ? "—" : esc(num(it.vwap)) + "（偏离 " + esc(pctTxt(it.vwap_dev)) + "）"}</span>
-          <span class="k">5 / 15 / 30 分钟</span><span class="${cls(it.chg15m)}">${esc(pctTxt(it.chg5m))} / ${esc(pctTxt(it.chg15m))} / ${esc(pctTxt(it.chg30m))}</span>
           <span class="k">15 分钟持仓</span><span>${it.pos_chg15 === null ? "—" : (it.pos_chg15 > 0 ? "+" : "") + esc(num(it.pos_chg15)) + " 手（" + esc(it.state || "—") + "）"}</span>
           <span class="k">量能</span><span>${it.vol_ratio === null ? "—" : esc(num(it.vol_ratio)) + "× 日均"} · 连续 ${Math.abs(it.streak || 0)} 根${it.streak >= 0 ? "阳" : "阴"}线</span>
         </div>
@@ -573,7 +621,7 @@
     return {
       redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus, movers: movers,
       signals: signals, redline: redline, sheet: sheet, sheetVolatile: sheetVolatile, chatMsg: chatMsg, mdLite: mdLite,
-      quickPrompts: quickPrompts, positionsCard: positionsCard, fmtDur: fmtDur,
+      quickPrompts: quickPrompts, positionsCard: positionsCard, fmtDur: fmtDur, alertChips: alertChips,
     };
   };
 })();

@@ -110,5 +110,33 @@ const won = { open: [], closed: [{ sym: "M0", dir: "long", ts: now - 40 * 60000,
 r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign(ctx("M0", 15, snap("趋势上行", "增仓上行", 3240)), { book: won, nowMs: now }));
 expect("盈利平仓后不算冷静期", r.items.every(x => !/冷静期/.test(x.title)), titles(r, "yellow"));
 
+// 12 止损价被打到：多单现价 ≤ 止损、空单现价 ≥ 止损；不传行情就不判；排在其它持仓提醒前面
+const q = last => ({ last: last });
+const withStop = { open: [Object.assign(p("MA0", "long", 5), { stop: 98 }), Object.assign(p("V0", "short", 5), { stop: 102 }), Object.assign(p("M0", "long", 5), { stop: null })], closed: [] };
+al = G.positionAlerts(withStop, redline, now, s => s, { MA0: q(98), V0: q(103), M0: q(50) });
+expect("多单现价等于止损 → 止损价到了", al.some(x => x.kind === "stop" && x.id === "MA0long5" && /现价 98/.test(x.text) && /止损 98/.test(x.text)), al.map(x => x.text).join(" | "));
+expect("空单现价穿过止损 → 止损价到了", al.some(x => x.kind === "stop" && x.id === "V0short5"));
+expect("没写止损价的不判", !al.some(x => x.kind === "stop" && /M0/.test(x.text)));
+expect("止损价到了排在最前面", al[0].kind === "stop", al.map(x => x.kind).join(","));
+expect("不传行情就不判止损", G.positionAlerts(withStop, redline, now, s => s).every(x => x.kind !== "stop"));
+expect("现价没到止损不提醒", G.positionAlerts({ open: [Object.assign(p("MA0", "long", 5), { stop: 98 })], closed: [] }, redline, now, s => s, { MA0: q(98.01) }).every(x => x.kind !== "stop"));
+
+// 13 到价提醒：涨到 = ≥，跌到 = ≤；已触发过的不再报；没有行情的、价格无效的不报
+const alerts = [
+  { id: "a", sym: "MA0", side: "above", price: 100 },
+  { id: "b", sym: "MA0", side: "below", price: 90 },
+  { id: "c", sym: "V0", side: "above", price: 50, fired: 1 },
+  { id: "d", sym: "ZZ0", side: "above", price: 1 },
+  { id: "e", sym: "SA0", side: "below", price: 0 },
+];
+let hits = G.priceAlertsHit(alerts, { MA0: q(100), V0: q(60), SA0: q(1010) });
+expect("涨到：现价等于提醒价也算到", hits.some(x => x.id === "a" && x.last === 100), JSON.stringify(hits));
+expect("跌的没到不报", !hits.some(x => x.id === "b"));
+expect("已触发过的不再报", !hits.some(x => x.id === "c"));
+expect("没有行情的、价格无效的不报", !hits.some(x => x.id === "d" || x.id === "e"), JSON.stringify(hits));
+hits = G.priceAlertsHit(alerts, { MA0: q(89.5) });
+expect("跌到：现价低于提醒价", hits.some(x => x.id === "b") && !hits.some(x => x.id === "a"));
+expect("空列表 / 空行情不报", G.priceAlertsHit([], { MA0: q(1) }).length === 0 && G.priceAlertsHit(null, null).length === 0);
+
 console.log(fails ? `\n${fails} 条没过` : "\n自检逻辑全部通过");
 process.exit(fails ? 1 : 0);

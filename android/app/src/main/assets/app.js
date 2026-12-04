@@ -25,7 +25,13 @@
   const errText = e => (e && e.name === "AbortError" ? "请求超时" : e && e.message ? e.message : "未知错误");
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 存不下就算了 */ } },
+    /** 存不下（多半是日线缓存把 localStorage 占满了）：把日线缓存清掉再试一次——自选、提醒这些小东西不能跟着存不进去 */
+    set(k, v) {
+      const s = JSON.stringify(v);
+      try { localStorage.setItem(k, s); return true; } catch (e) { /* 下面再试一次 */ }
+      if (k === "szd.daily") return false;
+      try { localStorage.removeItem("szd.daily"); localStorage.setItem(k, s); return true; } catch (e) { return false; }
+    },
   };
   const DS_URL = "https://api.deepseek.com/chat/completions";
   const SYM_RE = /^[A-Z]{1,3}\d{0,4}$/;
@@ -69,6 +75,11 @@
     closeId: null, note: "", noteTs: 0,
     key: LS.get("szd.key", "") || "",
     keyOk: LS.get("szd.key_ok", false) === true,   // Key 是否实测连通过
+    alerts: (LS.get("szd.alerts", []) || []).filter(a => a && typeof a.sym === "string" && a.price > 0),   // 到价提醒 [{id, sym, side: "below"|"above", price, ts}]（只在本机）
+    alertForm: { side: "below", price: "", msg: "" },   // 品种页里到价提醒那一行
+    alertLog: [], alertAck: {},          // 这次运行里触发的到价提醒、其中点过「知道了」的（不跨启动）
+    stopHit: [],                         // 止损价正在被打到的持仓 id：横幅一直在，新出现的那一下才震
+    keepOn: LS.get("szd.keepon", true) !== false,   // 交易时段屏幕常亮
   };
   const chat = { msgs: LS.get("szd.chat", []) || [], ctx: "", busy: false };
 
@@ -126,6 +137,8 @@
     // 自选 + 核心品种一次请求拉完（新浪支持批量，多十几个代码几乎不增加流量）
     const want = st.watch.slice();
     for (const s of coreList()) if (!want.includes(s)) want.push(s);
+    // 到价提醒、手里登记的单涉及的品种也要有行情——不然没人盯着它们到没到价
+    for (const s of st.alerts.map(a => a.sym).concat(st.book.open.map(p => p.sym))) if (!want.includes(s)) want.push(s);
     if (!want.length) return Promise.resolve();
     // 4 秒内刚拿到过行情就不重复拉；从没拿到过（启动时断网）按上一次尝试的时间节流，免得空转
     if (!force && Date.now() - (st.qTs || st.qTry) < 4000) return Promise.resolve();
@@ -140,6 +153,7 @@
         const missing = st.watch.filter(s => !q[s]);
         st.qMissing = missing;
         st.qErr = missing.length ? missing.join("、") + " 没有行情（代码可能不对）" : "";
+        checkAlerts();
       } catch (e) {
         st.qErr = "行情获取失败：" + errText(e);
       } finally {
@@ -157,8 +171,12 @@
     try {
       const rows = S.parseDaily(await sinaText(S.DAY_URL + sym + "&type=2021_04_12", "utf-8"));
       if (!rows || rows.length < 30) throw new Error("日线为空");
-      st.daily[sym] = { ts: now, rows: rows.slice(-160) };   // 引擎最多用最近 120 根
-      LS.set("szd.daily", st.daily);
+      // 引擎最多用最近 120 根；留到 1000 根（约四年）是为了周K / 月线画得开
+      st.daily[sym] = { ts: now, rows: rows.slice(-1000) };
+      // 只把自选品种的缓存落到本地：看过一眼就移出自选的品种，别让它一直占着 localStorage
+      const keep = {};
+      for (const s of st.watch) if (st.daily[s]) keep[s] = st.daily[s];
+      LS.set("szd.daily", keep);
       return st.daily[sym].rows;
     } catch (e) {
       if (mem && mem.rows && mem.rows.length) return mem.rows;  // 新的拿不到就先用旧的
@@ -358,16 +376,38 @@
     const d = S.bjDate(now);
     const mins = d.getHours() * 60 + d.getMinutes();
     const hours = (st.redline && st.redline.bad_hours) || [];
-    const posAlerts = window.SzdGuard ? window.SzdGuard.positionAlerts(st.book, st.redline, now, helpers().symName) : [];
-    const show = (html, extra) => {
+    const G = window.SzdGuard;
+    // 把行情一起传进去才会判「止损价到了」——只看手里登记过、写了止损价的单
+    const posAlerts = G ? G.positionAlerts(st.book, st.redline, now, helpers().symName, st.quotes) : [];
+    // 止损价新被打到：震一下 + 最上面飘一条。横幅之后一直在，不重复震；价格回到止损另一侧、再被打到时会再震
+    let freshStop = false;
+    for (const x of posAlerts) {
+      if (x.kind !== "stop" || st.stopHit.includes(x.id)) continue;
+      freshStop = true;
+      toast("<b>" + esc(x.text) + "</b>　到线离场要你自己动手", x.sym);
+    }
+    if (freshStop) buzz([120, 80, 120, 80, 240]);
+    st.stopHit = posAlerts.filter(x => x.kind === "stop").map(x => x.id);
+    const show = (html, extra, where) => {
       el.hidden = false;
       el.className = "alert red";
-      el.innerHTML = html + (extra > 0 ? '<br><span class="small">另有 ' + extra + " 条提醒，见「行情」页手里的单</span>" : "");
+      el.innerHTML = html + (extra > 0 ? '<br><span class="small">另有 ' + extra + " 条提醒" + (where ? "，" + where : "") + "</span>" : "");
     };
-    // ① 手里已有的单拿了太久 / 同向叠满：正在冒的风险，排在「别开新仓」前面
+    // ① 手里的单：止损价到了（排最前）/ 拿了太久 / 同向叠满——正在冒的风险，排在「别开新仓」前面
     const urgent = posAlerts.filter(x => x.kind !== "over");
     if (urgent.length) {
-      show("<b>" + esc(urgent[0].text) + "</b>——" + esc(urgent[0].detail), urgent.length - 1);
+      const a = urgent[0];
+      show("<b>" + esc(a.text) + "</b>——" + esc(a.detail) +
+        (a.kind === "stop" ? ' <button class="smallbtn" data-open="' + esc(a.sym) + '">看盘</button>' : ""), urgent.length - 1, "见「行情」页手里的单");
+      return;
+    }
+    // ② 这次运行里触发的到价提醒（还没点「知道了」的）
+    const fired = st.alertLog.filter(x => !st.alertAck[x.key]);
+    if (fired.length) {
+      const a = fired[0];
+      show("<b>⏰ " + esc(helpers().symName(a.sym)) + (a.side === "below" ? " 跌到 " : " 涨到 ") + esc(String(a.price)) + "：现价 " + esc(String(a.last)) +
+        '</b>——到价提醒 <button class="smallbtn" data-ack="' + esc(a.key) + '">知道了</button>' +
+        ' <button class="smallbtn" data-open="' + esc(a.sym) + '">看盘</button>', fired.length - 1, "点「知道了」逐条看");
       return;
     }
     // ② 失血钟点：整点，以及开盘前 15 分钟先打招呼（冲动往往在钟点到来之前就开始了）
@@ -538,6 +578,7 @@
     st.current = sym;
     st.check = { dir: dir, held: Math.min(3, same), stop: "", lots: 1 };
     st.checkResult = null;
+    st.alertForm.msg = "";
   }
 
   function loadSnap(sym) {
@@ -637,6 +678,68 @@
     try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) { /* 不支持就算了 */ }
   }
 
+  /** 收起键盘：提交表单后要重建页面，输入框还带着焦点的话重建会被跳过 */
+  function blurInput() {
+    const a = document.activeElement;
+    if (a && a !== document.body && a.blur) a.blur();
+  }
+
+  // ---- 到价提醒
+
+  let toastTimer = 0;
+  /** 最上面飘一条，6 秒后消失（品种页和设置弹层都盖着顶部的横幅，不飘出来就看不到）；点一下进那个品种 */
+  function toast(html, sym) {
+    const el = $("#toast");
+    if (!el) return;
+    el.innerHTML = html;
+    el.dataset.sym = sym || "";
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 6000);
+  }
+
+  /** 每拿到一次新行情就对一遍到价提醒。提醒是一次性的：到价就从清单里拿掉、记进这次的触发记录，并震一下 */
+  function checkAlerts() {
+    if (!window.SzdGuard || !st.alerts.length) return;
+    const hits = window.SzdGuard.priceAlertsHit(st.alerts, st.quotes);
+    if (!hits.length) return;
+    const h = helpers();
+    for (const x of hits) {
+      st.alertLog.unshift({ key: bodyId(), sym: x.sym, side: x.side, price: x.price, last: x.last, at: Date.now() });
+      toast("<b>⏰ " + esc(h.symName(x.sym)) + (x.side === "below" ? " 跌到 " : " 涨到 ") + esc(String(x.price)) + "</b>　现价 " + esc(String(x.last)), x.sym);
+    }
+    st.alertLog = st.alertLog.slice(0, 6);
+    st.alerts = st.alerts.filter(a => !hits.some(x => x.id === a.id));
+    LS.set("szd.alerts", st.alerts);
+    buzz([90, 70, 90, 70, 200]);
+    if (st.current && hits.some(x => x.sym === st.current)) renderSheet(true);
+    renderAlert();
+  }
+
+  /** 加一条到价提醒：价格留空就用现价。加完立刻对一遍——现价已经过线的马上就响 */
+  function addAlert(raw) {
+    const sym = st.current, f = st.alertForm;
+    if (!sym || !f) return;
+    const text = String(raw || "").replace(/,/g, "").trim();
+    const price = text ? Number(text) : st.quotes[sym] && st.quotes[sym].last;
+    if (!(price > 0)) { f.msg = "价格没填对：要填一个大于 0 的数，或者留空用现价"; renderSheet(true); return; }
+    if (st.alerts.some(a => a.sym === sym && a.side === f.side && a.price === price)) { f.msg = "这个提醒已经有了"; renderSheet(true); return; }
+    st.alerts.push({ id: bodyId(), sym: sym, side: f.side, price: price, ts: Date.now() });
+    LS.set("szd.alerts", st.alerts);
+    f.price = "";
+    f.msg = "";
+    renderSheet(true);
+    buzz(30);
+    refreshQuotes(true).then(renderAlert);
+  }
+
+  function removeAlert(id) {
+    st.alerts = st.alerts.filter(a => a.id !== id);
+    LS.set("szd.alerts", st.alerts);
+    if (st.current) renderSheet(true);
+    renderAlert();
+  }
+
   // ---- 手里的单（手动登记）
 
   /** 行情页顶部的一条状态提示（已登记 / 已了结），30 秒后自动消失 */
@@ -717,7 +820,8 @@
     chartCtl = window.SzdChart.mount(cv, { onInfo: showChartInfo, buzz: buzz });
     chartCtl.restore(st.chart);
     const hasMin = !!(st.min[st.current] && st.min[st.current].rows && st.min[st.current].rows.length > 2);
-    if (st.chart.period !== "timeline" && st.chart.period !== "day" && !hasMin) chartCtl.setPeriod("timeline");
+    // 日 / 周 / 月线吃日线数据，其余周期吃分钟线；数据没到位的周期退回分时
+    if (st.chart.period !== "timeline" && st.chart.period !== "day" && st.chart.period !== "week" && st.chart.period !== "month" && !hasMin) chartCtl.setPeriod("timeline");
     updateChartData();
   }
 
@@ -819,6 +923,8 @@
     $("#keyStatus2").textContent = st.key ? "已保存 Key（" + st.key.slice(0, 5) + "…" + st.key.slice(-3) + "）" + (st.keyOk ? "" : "——还没测通") : "未设置";
     $("#aboutLine").textContent = "引擎常量同步于 " + st.data.exported_at + "；" +
       (st.redline ? "红线导出于 " + st.redline.exported_at + "（" + st.redline.based_on + " 笔）" : "红线未导出");
+    $("#alertChips").innerHTML = st.V.alertChips() || '<div class="muted small">还没有提醒。打开某个品种，在走势图下面那一行加。</div>';
+    $("#keepOn").checked = st.keepOn;
   }
 
   function toggleWatch(sym, add) {
@@ -829,6 +935,7 @@
       ensureSnap(sym).then(renderTab).catch(e => { noteFail(sym, e); renderTab(); });
     }
     LS.set("szd.watch", st.watch);
+    updateKeepOn();
     refreshQuotes(true).then(renderTab);
     if (st.tab === "coach") { renderCtxSel(); renderQuick(); }
     if (st.current === sym) renderSheet(true);   // 品种页的星标和切换条要跟着变
@@ -860,6 +967,13 @@
       const segB = e.target.closest(".seg button");
       if (segB && st.check) {
         const key = segB.dataset.k;
+        // 到价提醒的「跌到 / 涨到」：只挪高亮，不重建页面（重建会把正在输的价格冲掉）
+        if (key === "aside") {
+          st.alertForm.side = segB.dataset.v;
+          document.querySelectorAll("#sheet .seg button[data-k=aside]").forEach(x => x.classList.toggle("on", x === segB));
+          $("#sheet")._key = st.V.sheet({ volatile: false });
+          return;
+        }
         st.check[key] = key === "held" || key === "lots" ? Number(segB.dataset.v) : segB.dataset.v;
         renderSheet(true);
         return;
@@ -868,6 +982,8 @@
       if (!b || !st.current) return;
       if (b.dataset.act === "back") history.back();
       else if (b.dataset.act === "ask") askCoach(st.current);
+      else if (b.dataset.act === "register") registerOpen();
+      else if (b.dataset.act === "del-alert") removeAlert(b.dataset.id);
       else if (b.dataset.act === "register") registerOpen();
       else if (b.dataset.act === "star") toggleWatch(st.current, !st.watch.includes(st.current));
       else if (b.dataset.act === "refresh") {
@@ -885,8 +1001,23 @@
       LS.set("szd.chart", { period: st.chart.period });   // 只记住用的哪个周期；缩放和平移不跨启动保留（否则下次打开只剩几根 K 线）
       document.querySelectorAll("#sheet .ptab").forEach(x => x.classList.toggle("on", x === pt));
     });
-    $("#sheet").addEventListener("input", e => { if (e.target.id === "stopInput" && st.check) st.check.stop = e.target.value; });
-    $("#sheet").addEventListener("submit", e => { if (e.target.id === "checkForm") { e.preventDefault(); runCheckNow(); } });
+    $("#sheet").addEventListener("input", e => {
+      if (e.target.id === "stopInput" && st.check) st.check.stop = e.target.value;
+      // 到价提醒的价格：记下状态，顺手把上一条的出错提示换回说明（重建页面会打断输入，所以只改这一行）
+      if (e.target.id === "alertPrice" && st.alertForm) {
+        st.alertForm.price = e.target.value;
+        if (st.alertForm.msg) {
+          st.alertForm.msg = "";
+          const m = $("#alertMsg");
+          if (m) m.textContent = m.dataset.def;
+          $("#sheet")._key = st.V.sheet({ volatile: false });
+        }
+      }
+    });
+    $("#sheet").addEventListener("submit", e => {
+      if (e.target.id === "checkForm") { e.preventDefault(); runCheckNow(); }
+      if (e.target.id === "alertForm") { e.preventDefault(); blurInput(); addAlert(e.target.querySelector("input[name=price]").value); }
+    });
     $("#page-redline").addEventListener("click", e => {
       if (e.target.closest('[data-act="clearlog"]')) { st.checks = []; LS.set("szd.checks", []); renderTab(true); }
     });
@@ -904,9 +1035,25 @@
     $("#settings").addEventListener("click", e => {
       const chip = e.target.closest("button[data-sym]");
       if (chip) { toggleWatch(chip.dataset.sym, false); renderSettings(); return; }
+      const del = e.target.closest("[data-del]");
+      if (del) { removeAlert(del.dataset.del); renderSettings(); return; }
       if (e.target.closest("#btnCloseSettings")) {
         if (history.state && history.state.settings) history.back(); else $("#settings").hidden = true;
       }
+    });
+    $("#keepOn").addEventListener("change", e => { st.keepOn = e.target.checked; LS.set("szd.keepon", st.keepOn); updateKeepOn(); });
+    // 顶部横幅：到价提醒的「知道了」；止损价到了 / 到价之后的「看盘」
+    $("#alert").addEventListener("click", e => {
+      const ack = e.target.closest("[data-ack]");
+      if (ack) { st.alertAck[ack.dataset.ack] = true; renderAlert(); return; }
+      const open = e.target.closest("[data-open]");
+      if (open) openSheet(open.dataset.open);
+    });
+    $("#toast").addEventListener("click", () => {
+      const el = $("#toast"), s = el.dataset.sym;
+      el.hidden = true;
+      if (!s || !$("#settings").hidden) return;
+      if (st.current) { if (st.watch.includes(s)) gotoSheet(s); } else openSheet(s);
     });
     $("#addForm").addEventListener("submit", e => {
       e.preventDefault();
@@ -987,6 +1134,16 @@
     document.addEventListener("touchcancel", end);
   }
 
+  let lastKeep = null;
+  /** 交易时段屏幕常亮：开关开着、且自选里有品种正在交易，才不让屏幕睡着；别的时候交回系统（只有安卓外壳有这个能力） */
+  function updateKeepOn() {
+    if (!st.data || !window.SzdNative || !window.SzdNative.keepOn) return;
+    const on = st.keepOn && st.watch.some(s => S.domesticSessionActive(pfxOf(s), st.data.night_close));
+    if (on === lastKeep) return;
+    lastKeep = on;
+    try { window.SzdNative.keepOn(on); } catch (e) { /* 旧外壳没有这个方法 */ }
+  }
+
   // ---------------------------------------------------------------- 定时刷新
 
   let loopTimer = 0;
@@ -1006,6 +1163,7 @@
     if (st.tab === "market") await getIntl();   // 市场概览里的外盘（函数自带 30 秒缓存）
     renderTop();
     renderAlert();
+    updateKeepOn();
     if (st.tab === "market" || st.tab === "signals") renderTab();
     if (st.current) {
       const c = st.snaps[st.current];

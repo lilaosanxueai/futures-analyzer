@@ -16,7 +16,7 @@
   const MA_COLORS = { 5: "#facc15", 10: "#60a5fa", 20: "#c084fc", 60: "#fb923c" };
   const PRICE_LINE = "#93c5fd", AVG_LINE = "#fbbf24", OI_LINE = "#a78bfa";
   const DAY = 86400000, BJ = 8 * 3600000;
-  const MIN_BAR_W = 2, MAX_BAR_W = 28;
+  const MIN_BAR_W = 2, MAX_BAR_W = 28, DEF_BAR_W = 8;
 
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const pad2 = n => (n < 10 ? "0" : "") + n;
@@ -124,6 +124,7 @@
       if (k !== key) { key = k; cur = null; }
       if (!cur) {
         cur = { ms: k * n * 60000, span: n, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume || 0, position: r.position };
+        cur.pend = (cur.pstart = cur.ms) + n * 60000;
         out.push(cur);
       } else {
         if (r.high > cur.high) cur.high = r.high;
@@ -136,14 +137,52 @@
     return out;
   }
 
-  /** 日线行 → 与分钟合成后同一种 bar（ms 取当天 UTC 零点，span = 0 表示「这是一天」） */
+  /** "2026-12-03"（日线行只有日期）→ 这一天的 UTC 零点；日期格式不对返回 null */
+  function parseDay(s) {
+    const m = String(s || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null;
+  }
+
+  /**
+   * 日线行 → 与分钟合成后同一种 bar。span 是这一根覆盖多少分钟；日线 span = 0、周线 "w"、月线 "m"。
+   * ms 是这一根里第一个交易日的 UTC 零点，end 是最后一个交易日的；pstart / pend 是覆盖的时间范围 [pstart, pend)，
+   * 判断实时价属于哪一根时用。
+   */
   function dailyBars(rows) {
     const out = [];
     for (const r of rows || []) {
-      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(r.date || ""));
-      if (!m || typeof r.close !== "number") continue;
-      out.push({ ms: Date.UTC(+m[1], +m[2] - 1, +m[3]), span: 0, open: r.open, high: r.high, low: r.low, close: r.close,
-        volume: r.volume || 0, position: r.hold });
+      const ms = parseDay(r.date);
+      if (ms === null || typeof r.close !== "number") continue;
+      const b = { ms: ms, span: 0, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume || 0, position: r.hold };
+      b.end = ms;
+      b.pend = (b.pstart = ms) + DAY;
+      out.push(b);
+    }
+    return out;
+  }
+
+  /** 周线 / 月线：周从周一起算，月线按自然月（都按北京时间的日历日）。第一根的开盘、中间的最高最低、最后一根的收盘和持仓、全部的成交量之和 */
+  function periodic(rows, unit) {
+    const out = [];
+    let cur = null, key = null;
+    for (const r of dailyBars(rows)) {
+      const d = new Date(r.ms);
+      const start = unit === "week" ? r.ms - ((d.getUTCDay() + 6) % 7) * DAY : Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+      if (start !== key) {
+        key = start;
+        cur = { ms: r.ms, span: unit === "week" ? "w" : "m", open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume, position: r.position };
+        cur.pstart = start;
+        cur.pend = unit === "week" ? start + 7 * DAY : Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+        cur.end = r.ms;
+        out.push(cur);
+      } else {
+        if (r.high > cur.high) cur.high = r.high;
+        if (r.low < cur.low) cur.low = r.low;
+        cur.close = r.close;
+        cur.volume += r.volume;
+        cur.position = r.position;
+        cur.end = r.ms;
+      }
     }
     return out;
   }
@@ -181,28 +220,42 @@
 
   /**
    * 把实时价并进最后一根 K 线。分钟线的最新价可以并进收盘（并更新持仓）；
-   * 日线还能并进当天的最高 / 最低 / 成交量——分钟 K 线不能，因为行情里的高低是「当日」的，不是这一根的。
+   * 日 / 周 / 月线还能并进当天的最高 / 最低——分钟 K 线不能，因为行情里的高低是「当日」的，不是这一根的。
+   * span：大于 0 是分钟数，0 是日线，"week" / "month" 是周线 / 月线。
    */
   function applyLive(bars, q, qMs, span) {
     if (!bars.length || q.last === null || q.last === undefined) return bars;
     const last = bars[bars.length - 1];
-    // 实时价按真实时刻落在哪一根里（分钟线标签减一分钟的分桶规则在这里不适用）
-    const inside = span === 0 ? parseDay(q.date) === last.ms : Math.floor(qMs / (span * 60000)) * span * 60000 === last.ms;
+    const minute = typeof span === "number" && span > 0;
+    // 实时价按真实时刻落在哪一根里：分钟线看它所在的 N 分钟桶；日 / 周 / 月线看它这一天在不在这一根的时间范围内
+    const day = parseDay(q.date);
+    const inside = minute ? Math.floor(qMs / (span * 60000)) * span * 60000 === last.ms
+      : day !== null && day >= last.pstart && day < last.pend;
     if (!inside) return bars;
     last.close = q.last;
     if (q.position !== null && q.position !== undefined) last.position = q.position;
-    if (span === 0) {
+    if (!minute) {
       if (q.high !== null && q.high !== undefined && q.high > last.high) last.high = q.high;
       if (q.low !== null && q.low !== undefined && q.low < last.low) last.low = q.low;
-      if (q.volume !== null && q.volume !== undefined) last.volume = q.volume;
+      // 成交量只有日线能直接替换：周 / 月线的量是好几天的合计，用当天的量替换会漏掉前几天
+      if (span === 0 && q.volume !== null && q.volume !== undefined) last.volume = q.volume;
+      if (day > last.end) last.end = day;   // 这一根还在走，标签跟着最新的交易日
     }
     return bars;
   }
 
-  /** "2026-12-03" → 当天 UTC 零点（与 tradingDayId 同一种 id） */
-  function parseDay(s) {
-    const m = String(s || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
-    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null;
+  /** bar 上显示用的时间：分钟线是这一根结束的时刻；日 / 周 / 月线是这一根里最后一个交易日的 MM-DD */
+  function barTime(b) {
+    if (typeof b.span === "number" && b.span > 0) {
+      const w = wallParts(b.ms + b.span * 60000);
+      return pad2(w.hh) + ":" + pad2(w.mm);
+    }
+    return dayLabel(b.end);
+  }
+  /** 十字光标上的时间：分钟线带上交易日（MM-DD HH:MM）；日 / 周 / 月线是这一根覆盖的日期范围 */
+  function fullTime(b) {
+    if (typeof b.span === "number" && b.span > 0) return dayLabel(tradingDayId(b.ms)) + " " + barTime(b);
+    return b.pstart !== undefined && b.pstart !== b.end ? dayLabel(b.pstart) + "~" + dayLabel(b.end) : dayLabel(b.end);
   }
 
   /** 这一天分时图的「昨结」：日线里该交易日之前最后一根的结算价；找不到就用行情里的昨结 */
@@ -233,19 +286,13 @@
   }
   const fmtPct = pct => (pct === null || pct === undefined || !isFinite(pct) ? "--" : (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%");
 
-  /** bar 上显示用的时间：分钟线是这一根结束的时刻，日线是 MM-DD */
-  function barTime(b) {
-    const w = wallParts(b.ms + (b.span ? b.span * 60000 : 0));
-    return b.span ? pad2(w.hh) + ":" + pad2(w.mm) : dayLabel(b.ms);
-  }
-
-  // ---------------------------------------------------------------- 画图 + 手势
+// ---------------------------------------------------------------- 画图 + 手势
 
   function mount(canvas, hooks) {
     const h = hooks || {};
     const g = canvas.getContext("2d");
     const st = { period: "timeline", minute: null, daily: null, quote: null, prefix: "", nightClose: null,
-      bars: [], mas: [], tl: null, settle: null, dec: 1, barW: 8, offset: 0, cross: -1, crossY: 0, raf: 0, W: 0, H: 0, dpr: 0 };
+      bars: [], mas: [], tl: null, settle: null, dec: 1, barW: DEF_BAR_W, offset: 0, cross: -1, crossY: 0, raf: 0, W: 0, H: 0, dpr: 0 };
 
     // ---- 准备数据
     function prepare() {
@@ -257,8 +304,9 @@
         st.settle = settleFor(st.tl.tday, st.daily, q && q.prev_settle !== undefined ? q.prev_settle : null);
         if (hasLast && qMs !== null) appendLive(st.tl, q, qMs);
       } else {
-        const span = st.period === "day" ? 0 : Number(st.period);
-        st.bars = span === 0 ? dailyBars(st.daily) : aggregate(st.minute, span);
+        // span：分钟数（1/5/15/30/60）、0（日K）、"week" / "month"
+        const span = st.period === "day" ? 0 : st.period === "week" || st.period === "month" ? st.period : Number(st.period);
+        st.bars = span === 0 ? dailyBars(st.daily) : typeof span === "string" ? periodic(st.daily, span) : aggregate(st.minute, span);
         if (hasLast && qMs !== null) applyLive(st.bars, q, qMs, span);
         st.mas = [5, 10, 20, 60].map(n => maSeries(st.bars.map(b => b.close), n));
         // K 线用行情里的昨结当「今天涨跌」的基准；日线图上它同时是最新那根的参照
@@ -433,8 +481,9 @@
 
     function drawK() {
       const v = view(), a = v.a, bars = st.bars;
-      if (bars.length < 2) { text(st.period === "day" ? "没有日线数据" : "没有分钟数据", st.W / 2, st.H / 2, AXIS, "center", 12); return; }
+      if (bars.length < 2) { text(st.period === "timeline" ? "没有分钟数据" : "没有日线数据", st.W / 2, st.H / 2, AXIS, "center", 12); return; }
       const x = i => a.plotL + (i - v.start) * v.w + v.w / 2;
+      const isMin = b => typeof b.span === "number" && b.span > 0;
       let hi = -Infinity, lo = Infinity;
       for (let i = v.start; i < v.end; i++) {
         const b = bars[i];
@@ -456,8 +505,8 @@
       // 时间刻度：等间隔取 5 个位置；一根是一天里第一根时写 MM-DD，否则写 HH:MM
       for (let k = 0; k <= 4; k++) {
         const i = v.start + Math.round(k * (v.end - v.start - 1) / 4);
-        const dayStart = i === 0 || bars[i].span !== 0 && tradingDayId(bars[i].ms) !== tradingDayId(bars[i - 1].ms);
-        const lab = bars[i].span === 0 ? dayLabel(bars[i].ms) : dayStart ? dayLabel(tradingDayId(bars[i].ms)) : barTime(bars[i]);
+        // 分钟线：一根是一天里第一根时写 MM-DD，否则写 HH:MM；日 / 周 / 月线写这一根最后一个日历日
+        const lab = isMin(bars[i]) ? (i === 0 || tradingDayId(bars[i].ms) !== tradingDayId(bars[i - 1].ms) ? dayLabel(tradingDayId(bars[i].ms)) : barTime(bars[i])) : barTime(bars[i]);
         text(lab, clamp(x(i), a.plotL + 20, a.plotR - 20), st.H - 9, AXIS, "center", 10);
       }
       // 竖网格线
@@ -504,7 +553,7 @@
         line(cx, a.T, cx, a.bottom, CROSS, [3, 3]);
         line(a.plotL, cy, a.plotR, cy, CROSS, [3, 3]);
         box(a.plotR + 50, cy, fmtP(hi - (cy - a.T) / a.priceH * (hi - lo), st.dec), "#334155", "right");
-        box(clamp(cx, a.plotL + 30, a.plotR - 30), st.H - 9, (bars[st.cross].span === 0 ? "" : dayLabel(tradingDayId(bars[st.cross].ms)) + " ") + barTime(bars[st.cross]), "#334155", "center");
+        box(clamp(cx, a.plotL + 30, a.plotR - 30), st.H - 9, fullTime(bars[st.cross]), "#334155", "center");
       }
     }
 
@@ -521,7 +570,7 @@
       const b = st.bars[st.cross];
       if (!b) return null;
       const prev = st.cross > 0 ? st.bars[st.cross - 1].close : st.settle;
-      return { type: "k", time: (b.span === 0 ? "" : dayLabel(tradingDayId(b.ms)) + " ") + barTime(b), open: b.open, high: b.high, low: b.low, close: b.close,
+      return { type: "k", time: fullTime(b), open: b.open, high: b.high, low: b.low, close: b.close,
         pct: prev ? (b.close - prev) / prev * 100 : null, vol: b.volume, oi: b.position, ma: { 5: st.mas[0][st.cross], 10: st.mas[1][st.cross], 20: st.mas[2][st.cross], 60: st.mas[3][st.cross] } };
     }
     /** 没有十字光标时显示在图上方的那行：K 线是最新一根的均线值，分时是这一天的日期 */
@@ -550,7 +599,7 @@
       for (let k = i; k >= 0; k--) if (st.tl.close[k] !== null) return k;
       return i;
     };
-    let mode = "", x0 = 0, y0 = 0, pinch0 = 1, barW0 = 8, offset0 = 0, lpTimer = 0;
+    let mode = "", x0 = 0, y0 = 0, pinch0 = 1, barW0 = DEF_BAR_W, offset0 = 0, lpTimer = 0, downAt = 0, dragged = false, lastTap = 0;
 
     function down(e) {
       if (!e.touches || !e.touches.length) return;
@@ -562,6 +611,7 @@
       }
       const p = px(e);
       x0 = p.x; y0 = p.y;
+      downAt = Date.now(); dragged = false;
       if (st.period === "timeline") { mode = "cross"; st.cross = slotNear(p.x); st.crossY = p.y; request(); return; }
       mode = "wait"; offset0 = st.offset;
       lpTimer = setTimeout(() => {
@@ -579,7 +629,8 @@
         return;
       }
       const p = px(e);
-      if (mode === "wait" && (Math.abs(p.x - x0) > 6 || Math.abs(p.y - y0) > 6)) { mode = "pan"; clearTimeout(lpTimer); st.cross = -1; }
+      if (!dragged && (Math.abs(p.x - x0) > 6 || Math.abs(p.y - y0) > 6)) dragged = true;
+      if (mode === "wait" && dragged) { mode = "pan"; clearTimeout(lpTimer); st.cross = -1; }
       if (mode === "pan") {
         const v = view();
         st.offset = clamp(offset0 + (p.x - x0) / st.barW, 0, Math.max(0, v.len - v.count));
@@ -592,6 +643,13 @@
     function up(e) {
       clearTimeout(lpTimer);
       if (e.touches && e.touches.length) return;   // 还有一根手指按着
+      // 双击复位：轻点（没拖动、没按成长按）320ms 内连着两下，缩放和位置恢复默认；分时图没有缩放，双击是收起十字光标
+      const now = Date.now();
+      const tap = !dragged && now - downAt < 320 && (mode === "wait" || (mode === "cross" && st.period === "timeline"));
+      if (tap && now - lastTap < 320) {
+        st.barW = DEF_BAR_W; st.offset = 0; st.cross = -1; lastTap = 0;
+        request();
+      } else lastTap = tap ? now : 0;
       mode = "";
     }
     function onResize() { st.W = 0; request(); }
@@ -654,6 +712,7 @@
     applyLive: applyLive,
     aggregate: aggregate,
     dailyBars: dailyBars,
+    periodic: periodic,
     maSeries: maSeries,
     settleFor: settleFor,
     decimalsOf: decimalsOf,
@@ -661,6 +720,7 @@
     fmtWan: fmtWan,
     fmtPct: fmtPct,
     barTime: barTime,
+    fullTime: fullTime,
     mount: mount,
   };
 });

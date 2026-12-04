@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.shzd.app"
-    android:versionCode="5"
-    android:versionName="1.4">
+    android:versionCode="6"
+    android:versionName="1.5">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- 自检亮红灯时震一下（navigator.vibrate）；普通权限，安装时不用问 -->
+    <!-- 自检亮红灯、到价提醒、止损价被打到时震一下（navigator.vibrate）；普通权限，安装时不用问 -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <application

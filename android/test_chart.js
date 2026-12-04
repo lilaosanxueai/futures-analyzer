@@ -53,8 +53,8 @@ const k5 = C.aggregate([
   row("2026-12-03", "09:06", 9, 13, 9, 13, 30, 540),
 ], 5);
 assert.strictEqual(k5.length, 2);
-assert.deepStrictEqual(k5[0], { ms: bj("2026-12-03", "09:00"), span: 5, open: 10, high: 15, low: 8, close: 9, volume: 220, position: 530 });
-assert.deepStrictEqual(k5[1], { ms: bj("2026-12-03", "09:05"), span: 5, open: 9, high: 13, low: 9, close: 13, volume: 30, position: 540 });
+assert.deepStrictEqual(k5[0], { ms: bj("2026-12-03", "09:00"), span: 5, open: 10, high: 15, low: 8, close: 9, volume: 220, position: 530, pstart: bj("2026-12-03", "09:00"), pend: bj("2026-12-03", "09:05") });
+assert.deepStrictEqual(k5[1], { ms: bj("2026-12-03", "09:05"), span: 5, open: 9, high: 13, low: 9, close: 13, volume: 30, position: 540, pstart: bj("2026-12-03", "09:05"), pend: bj("2026-12-03", "09:10") });
 assert.strictEqual(C.barTime(k5[1]), "09:10");                 // 显示用：这一根结束的时刻（09:05 那根覆盖 09:05~09:09）
 assert.strictEqual(C.barTime(k5[0]), "09:05");
 assert.strictEqual(C.aggregate(null, 15).length, 0);
@@ -75,9 +75,52 @@ assert.deepStrictEqual(C.maSeries([1, 2, 3, 4], 2), [null, 1.5, 2.5, 3.5]);
 assert.deepStrictEqual(C.maSeries([1, 2], 5), [null, null]);
 const db = C.dailyBars([{ date: "2026-12-03", open: 1, high: 2, low: 0.5, close: 1.5, volume: 9, hold: 77, settle: 1.4 }, { date: "坏", close: 1 }]);
 assert.strictEqual(db.length, 1);
-assert.deepStrictEqual(db[0], { ms: Date.UTC(2026, 11, 3), span: 0, open: 1, high: 2, low: 0.5, close: 1.5, volume: 9, position: 77 });
+assert.deepStrictEqual(db[0], { ms: Date.UTC(2026, 11, 3), span: 0, open: 1, high: 2, low: 0.5, close: 1.5, volume: 9, position: 77, end: Date.UTC(2026, 11, 3), pstart: Date.UTC(2026, 11, 3), pend: Date.UTC(2026, 11, 4) });
 assert.strictEqual(C.barTime(db[0]), "12-03");
+assert.strictEqual(C.fullTime(db[0]), "12-03");
+assert.strictEqual(C.fullTime(k5[1]), "12-03 09:10");         // 分钟线的十字光标时间带上交易日
 ok("均线与日线：前 n-1 根为空，坏行被丢掉");
+
+// ---- 周线 / 月线：周从周一起算，月线按自然月（2026-11-30 是周一，12-03 是周四，12-28 是周一，2027-01-04 是周一）
+const dr = (date, o, h, l, c, v, hold) => ({ date, open: o, high: h, low: l, close: c, volume: v, hold });
+const days = [
+  dr("2026-11-30", 10, 12, 9, 11, 100, 1000), dr("2026-12-01", 11, 13, 10, 12, 110, 1100), dr("2026-12-02", 12, 14, 11, 13, 120, 1200),
+  dr("2026-12-03", 13, 15, 12, 14, 130, 1300), dr("2026-12-04", 14, 16, 13, 15, 140, 1400), dr("2026-12-07", 15, 17, 14, 16, 150, 1500),
+  dr("2026-12-08", 16, 18, 15, 17, 160, 1600), dr("2026-12-28", 20, 22, 19, 21, 200, 2000), dr("2026-12-29", 21, 23, 20, 22, 210, 2100),
+  dr("2026-12-30", 22, 24, 21, 23, 220, 2200), dr("2026-12-31", 23, 25, 22, 24, 230, 2300), dr("2027-01-04", 24, 26, 23, 25, 240, 2400),
+  dr("2027-01-05", 25, 27, 24, 26, 250, 2500),
+];
+const wk = C.periodic(days, "week");
+assert.strictEqual(wk.length, 4);
+assert.deepStrictEqual(wk[0], { ms: id("2026-11-30"), span: "w", open: 10, high: 16, low: 9, close: 15, volume: 600, position: 1400, end: id("2026-12-04"), pstart: id("2026-11-30"), pend: id("2026-12-07") });
+assert.deepStrictEqual(wk[1], { ms: id("2026-12-07"), span: "w", open: 15, high: 18, low: 14, close: 17, volume: 310, position: 1600, end: id("2026-12-08"), pstart: id("2026-12-07"), pend: id("2026-12-14") });
+assert.deepStrictEqual([wk[2].pstart, wk[2].pend, wk[2].end, wk[2].volume], [id("2026-12-28"), id("2027-01-04"), id("2026-12-31"), 860]);   // 跨年的一周
+assert.deepStrictEqual([wk[3].pstart, wk[3].pend, wk[3].end], [id("2027-01-04"), id("2027-01-11"), id("2027-01-05")]);
+const mo = C.periodic(days, "month");
+assert.strictEqual(mo.length, 3);
+assert.deepStrictEqual(mo[0], { ms: id("2026-11-30"), span: "m", open: 10, high: 12, low: 9, close: 11, volume: 100, position: 1000, end: id("2026-11-30"), pstart: id("2026-11-01"), pend: id("2026-12-01") });
+assert.deepStrictEqual(mo[1], { ms: id("2026-12-01"), span: "m", open: 11, high: 25, low: 10, close: 24, volume: 1670, position: 2300, end: id("2026-12-31"), pstart: id("2026-12-01"), pend: id("2027-01-01") });
+assert.deepStrictEqual([mo[2].pstart, mo[2].pend, mo[2].end], [id("2027-01-01"), id("2027-02-01"), id("2027-01-05")]);
+assert.strictEqual(C.barTime(wk[0]), "12-04");                // 周线标签 = 这一周最后一个交易日
+assert.strictEqual(C.fullTime(wk[1]), "12-07~12-08");         // 十字光标上显示这一根覆盖的日期范围
+assert.strictEqual(C.barTime(mo[1]), "12-31");
+assert.strictEqual(C.fullTime(mo[0]), "11-01~11-30");
+assert.strictEqual(C.periodic([], "week").length, 0);
+ok("周线 / 月线：周从周一起算、月按自然月，开高低收/量/持仓取法正确，标签与日期范围");
+// 实时价并进周线 / 月线：只并收盘、当日高低、持仓；成交量不替换（是好几天的合计）。只并最后一根
+let wb = C.periodic(days.slice(0, 7), "week");
+C.applyLive(wb, { date: "2026-12-08", time: "15:00:00", last: 19, high: 19, low: 13, volume: 999, position: 1700 }, bj("2026-12-08", "15:00"), "week");
+assert.deepStrictEqual([wb[1].close, wb[1].high, wb[1].low, wb[1].volume, wb[1].position, wb[1].end], [19, 19, 13, 310, 1700, id("2026-12-08")]);
+C.applyLive(wb, { date: "2026-12-05", time: "15:00:00", last: 99, position: 1 }, bj("2026-12-05", "15:00"), "week");
+assert.strictEqual(wb[1].close, 19);                        // 周六的行情不在这一周的范围里 → 不并
+// 这一周只走了周一，周二的实时价并进来后标签跟着走到周二
+wb = C.periodic(days.slice(0, 6), "week");
+C.applyLive(wb, { date: "2026-12-08", time: "10:00:00", last: 17, position: 1600 }, bj("2026-12-08", "10:00"), "week");
+assert.deepStrictEqual([wb[1].close, wb[1].end, C.barTime(wb[1]), C.fullTime(wb[1])], [17, id("2026-12-08"), "12-08", "12-07~12-08"]);
+let mb = C.periodic(days, "month");
+C.applyLive(mb, { date: "2027-01-06", time: "10:00:00", last: 28, high: 28, low: 20, volume: 1, position: 2600 }, bj("2027-01-06", "10:00"), "month");
+assert.deepStrictEqual([mb[2].close, mb[2].high, mb[2].low, mb[2].volume, mb[2].position, mb[2].end], [28, 28, 20, 490, 2600, id("2027-01-06")]);
+ok("周线 / 月线的最后一根跟着实时价走（不替换成交量）");
 
 // ---- 分时数据：取最近一个交易日，铺到时间轴上，均价累计
 const D1 = "2026-12-02", D2 = "2026-12-03";

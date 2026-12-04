@@ -56,8 +56,11 @@
     return r && (r.flaws || []).filter(f => f.name === name)[0] || null;
   }
 
-  /** 持仓提醒：拿过时限、同向叠满、今天开到上限。每条都带着对应那条过了统计检验的结论原文 */
-  function positionAlerts(book, r, nowMs, nameOf) {
+  /**
+   * 持仓提醒：止损价被打到、拿过时限、同向叠满、今天开到上限。每条都带着对应那条过了统计检验的结论原文。
+   * 传了 quotes 才判「止损价到了」（现价穿过登记时写的止损价：多单 ≤ 止损，空单 ≥ 止损）——它排在最前面。
+   */
+  function positionAlerts(book, r, nowMs, nameOf, quotes) {
     const out = [];
     const open = (book && book.open) || [];
     const consts = (r && r.consts) || {};
@@ -65,11 +68,22 @@
     const limit = consts.stack_limit || 3;
     const hold = flawOf(r, "拿得越久越亏"), stack = flawOf(r, "叠加同向仓位"), over = flawOf(r, "超量交易");
     const name = sym => (nameOf ? nameOf(sym) : sym);
+    const dirTxt = p => (p.dir === "long" ? "多单" : "空单");
+    for (const p of open) {
+      if (!(p.stop > 0) || !quotes) continue;
+      const q = quotes[p.sym];
+      if (!q || q.last === null || q.last === undefined) continue;
+      if (p.dir === "long" ? q.last <= p.stop : q.last >= p.stop) {
+        out.push({ level: "red", kind: "stop", id: p.id, sym: p.sym,
+          text: `${name(p.sym)}${dirTxt(p)}的止损价到了：现价 ${q.last}，你登记的止损 ${p.stop}`,
+          detail: "这是你开仓时自己写的价。手机挡不住下单，到线离场要你自己动手" });
+      }
+    }
     for (const p of open) {
       const min = (nowMs - p.ts) / 60000;
       if (min >= cut) {
         out.push({ level: "red", kind: "hold", id: p.id,
-          text: `${name(p.sym)}${p.dir === "long" ? "多单" : "空单"}已经拿了 ${Math.floor(min)} 分钟`,
+          text: `${name(p.sym)}${dirTxt(p)}已经拿了 ${Math.floor(min)} 分钟`,
           detail: hold ? hold.antidote : `${cut} 分钟内没按预期走出来就离场` });
       }
     }
@@ -91,6 +105,24 @@
       if (today >= dmax) {
         out.push({ level: "red", kind: "over", text: `今天已开 ${today} 笔，到你自己定的上限 ${dmax} 笔`,
           detail: over ? over.antidote : "上限是你自己定的规则，到了就停" });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 到价提醒。alerts = [{id, sym, side: "above"|"below", price, ts, fired?}]，只看还没触发过的。
+   * 「涨到」= 最新价 ≥ price；「跌到」= 最新价 ≤ price（等于也算到）。
+   * @returns 命中的那几条 [{id, sym, side, price, last}]
+   */
+  function priceAlertsHit(alerts, quotes) {
+    const out = [];
+    for (const a of alerts || []) {
+      if (!a || !a.sym || !(a.price > 0) || a.fired) continue;
+      const q = quotes && quotes[a.sym];
+      if (!q || q.last === null || q.last === undefined) continue;
+      if (a.side === "below" ? q.last <= a.price : q.last >= a.price) {
+        out.push({ id: a.id, sym: a.sym, side: a.side === "below" ? "below" : "above", price: a.price, last: q.last });
       }
     }
     return out;
@@ -254,5 +286,5 @@
     return { items: items, red: red, yellow: yellow, verdict: verdict, summary: summary };
   }
 
-  return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts };
+  return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit };
 });
