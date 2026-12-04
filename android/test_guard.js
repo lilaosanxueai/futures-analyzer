@@ -113,13 +113,13 @@ expect("盈利平仓后不算冷静期", r.items.every(x => !/冷静期/.test(x.
 // 12 止损价被打到：多单现价 ≤ 止损、空单现价 ≥ 止损；不传行情就不判；排在其它持仓提醒前面
 const q = last => ({ last: last });
 const withStop = { open: [Object.assign(p("MA0", "long", 5), { stop: 98 }), Object.assign(p("V0", "short", 5), { stop: 102 }), Object.assign(p("M0", "long", 5), { stop: null })], closed: [] };
-al = G.positionAlerts(withStop, redline, now, s => s, { MA0: q(98), V0: q(103), M0: q(50) });
+al = G.positionAlerts(withStop, redline, now, { quotes: { MA0: q(98), V0: q(103), M0: q(50) } });
 expect("多单现价等于止损 → 止损价到了", al.some(x => x.kind === "stop" && x.id === "MA0long5" && /现价 98/.test(x.text) && /止损 98/.test(x.text)), al.map(x => x.text).join(" | "));
 expect("空单现价穿过止损 → 止损价到了", al.some(x => x.kind === "stop" && x.id === "V0short5"));
 expect("没写止损价的不判", !al.some(x => x.kind === "stop" && /M0/.test(x.text)));
 expect("止损价到了排在最前面", al[0].kind === "stop", al.map(x => x.kind).join(","));
-expect("不传行情就不判止损", G.positionAlerts(withStop, redline, now, s => s).every(x => x.kind !== "stop"));
-expect("现价没到止损不提醒", G.positionAlerts({ open: [Object.assign(p("MA0", "long", 5), { stop: 98 })], closed: [] }, redline, now, s => s, { MA0: q(98.01) }).every(x => x.kind !== "stop"));
+expect("不传行情就不判止损", G.positionAlerts(withStop, redline, now).every(x => x.kind !== "stop"));
+expect("现价没到止损不提醒", G.positionAlerts({ open: [Object.assign(p("MA0", "long", 5), { stop: 98 })], closed: [] }, redline, now, { quotes: { MA0: q(98.01) } }).every(x => x.kind !== "stop"));
 
 // 13 到价提醒：涨到 = ≥，跌到 = ≤；已触发过的不再报；没有行情的、价格无效的不报
 const alerts = [
@@ -157,29 +157,59 @@ expect("离场价相对止损线：线内为负、过线为正、没写为止", 
 expect("空单：平仓价高于止损才是过线", G.stopOutcome({ dir: "short", stop: 100, closePrice: 103 }) === 3 && G.stopOutcome({ dir: "short", stop: 100, closePrice: 97 }) === -3);
 expect("空清单 / 没设时间线", G.closedStats([], 30).n === 0 && G.closedStats(null, 0).avgMin === null);
 
-// 15 今天最多亏（手机上自己设的停手线）：按「这个交易日里了结的单」的合计盈亏算（元）；没乘数算不出金额的不当成 0
+// 15 今天最多亏（手机上自己设的停手线）：这个交易日里了结的单的合计盈亏 + 手里的单按最新价的浮动盈亏（元）；算不出金额的不当成 0
 // 四笔都是昨天开的：-150 元（40 分钟前平）、+60 元（45 分钟前平）、-500 元（24 小时前平 → 不算今天）、算不出金额的（35 分钟前平）
 const rec = (id, sym, yuanV, closedMinAgo) => ({ id, sym, dir: "long", price: 100, stop: 99, lots: 1, ts: now - 26 * 3600000, closeTs: now - closedMinAgo * 60000, closePrice: 90, yuan: yuanV });
 const lostBook = { open: [], closed: [rec("c1", "M0", -150, 40), rec("c2", "M0", 60, 45), rec("c3", "M0", -500, 1440), rec("c4", "ZZ9", null, 35)] };
 let ps = G.posSummary(lostBook, "", "", now);
 expect("今天了结的合计：-150 + 60 = -90 元，算不出的那笔单独数，昨天的算不进来", ps.realizedToday === -90 && ps.realizedN === 2 && ps.unknownN === 1, JSON.stringify(ps));
-let la = G.lossAlert(lostBook, { daily_loss_max: 80 }, now);
-expect("亏到停手线 → 红灯提醒，带着两边的金额", !!la && la.kind === "loss" && la.level === "red" && /-90 元/.test(la.text) && /-80 元/.test(la.text) && /2 笔了结单/.test(la.detail) && /1 笔没有乘数算不出/.test(la.detail), JSON.stringify(la));
-expect("没到停手线 / 没设 → 不提", G.lossAlert(lostBook, { daily_loss_max: 100 }, now) === null && G.lossAlert(lostBook, null, now) === null && G.lossAlert(lostBook, { daily_loss_max: 0 }, now) === null);
-expect("正好亏到线也算到", G.lossAlert({ open: [], closed: [rec("x", "M0", -100, 40)] }, { daily_loss_max: 100 }, now) !== null);
-expect("今天赚着的不算亏到线", G.lossAlert({ open: [], closed: [rec("x", "M0", 300, 40)] }, { daily_loss_max: 100 }, now) === null);
-expect("全是算不出金额的：合计是 0，不碰线", G.lossAlert({ open: [], closed: [rec("x", "ZZ9", null, 40)] }, { daily_loss_max: 1 }, now) === null);
-al = G.positionAlerts(lostBook, redline, now, s => s, {}, { daily_loss_max: 80 });
-expect("持仓提醒里带着它（排在开到上限之后）", al.length === 1 && al[0].kind === "loss", al.map(x => x.kind).join(","));
-expect("不传手机上设的规则就不判停手线（红线文件里没有这一项）", G.positionAlerts(lostBook, redline, now, s => s, {}).every(x => x.kind !== "loss"));
+// 手里三笔（5 分钟前开的）：豆粕多 100、2 手，现价 98（-2 点 × 10 元 × 2 手 = -40 元）；甲醇多 100、1 手，现价 102（+20 元）；没乘数的算不出
+const pos = (id, sym, lots) => ({ id, sym, dir: "long", price: 100, lots, ts: now - 5 * 60000 });
+const multOf = sym => ({ M0: 10, MA0: 10 })[sym] || null;
+const quotes = { M0: q(98), MA0: q(102), ZZ9: q(50) };
+let fl = G.floatingSum({ open: [pos("a", "M0", 2), pos("b", "MA0", 1), pos("c", "ZZ9", 1)] }, multOf, quotes);
+expect("浮动：现价 × 乘数 × 手数，算不出的单独数", fl.yuan === -20 && fl.n === 2 && fl.unknownN === 1, JSON.stringify(fl));
+expect("没有行情的单算不出浮动", G.floatingSum({ open: [pos("a", "M0", 1)] }, multOf, {}).yuan === 0 && G.floatingSum({ open: [pos("a", "M0", 1)] }, multOf, {}).unknownN === 1);
+let ls = G.lossState(lostBook, { daily_loss_max: 80 }, now, { multOf, quotes });
+expect("只算了结的 -90 元，过了 80 元的停手线", ls.hit && ls.over && ls.total === -90 && ls.floatingN === 0, JSON.stringify(ls));
+expect("没到停手线：hit 是 false；没设：null", G.lossState(lostBook, { daily_loss_max: 100 }, now).hit === false && G.lossState(lostBook, null, now) === null && G.lossState(lostBook, { daily_loss_max: 0 }, now) === null);
+expect("正好亏到线也算到", G.lossState({ open: [], closed: [rec("x", "M0", -100, 40)] }, { daily_loss_max: 100 }, now).over);
+expect("全是算不出金额的：合计是 0，不碰线", G.lossState({ open: [pos("c", "ZZ9", 1)], closed: [rec("x", "ZZ9", null, 40)] }, { daily_loss_max: 1 }, now, { multOf, quotes }).hit === false);
+// 了结 -90 + 浮动 -20 = -110：只看了结没到 100 元的线，加上浮动就到了
+const mixed = { open: [pos("a", "M0", 2), pos("b", "MA0", 1), pos("c", "ZZ9", 1)], closed: lostBook.closed };
+ls = G.lossState(mixed, { daily_loss_max: 100 }, now, { multOf, quotes });
+expect("了结 + 浮动一起算：-90 + -20 = -110 元", ls.total === -110 && ls.over && ls.hit && ls.floating === -20 && ls.floatingN === 2, JSON.stringify(ls));
+let lt = G.lossText(ls);
+expect("过线时的话：了结、浮动、合计、你定的线都有", /今天已经亏到停手线：了结 -90 元 \+ 手里浮动 -20 元 = -110 元（你定的 -100 元）/.test(lt.text) && /今天了结 2 笔、手里 2 笔按最新价算浮动/.test(lt.detail) && /另有 2 笔没有行情或乘数/.test(lt.detail) && /你自己定的规则/.test(lt.detail), JSON.stringify(lt));
+expect("手里没有单时不说浮动", /今天已经亏到停手线：了结 -90 元 = -90 元（你定的 -80 元）/.test(G.lossText(G.lossState(lostBook, { daily_loss_max: 80 }, now)).text));
+// 锁：今天到过线之后，浮动回到线内也算到了；换一个交易日就失效
+const back = { open: [pos("b", "MA0", 1)], closed: lostBook.closed };   // 手里只剩赚着的甲醇：-90 + 20 = -70
+ls = G.lossState(back, { daily_loss_max: 100 }, now, { multOf, quotes });
+expect("浮动回到线内：没上锁就不算到了", ls.hit === false && ls.over === false && ls.total === -70, JSON.stringify(ls));
+ls = G.lossState(back, { daily_loss_max: 100 }, now, { multOf, quotes, stopDay: { day: G.tradingDay(now) } });
+lt = G.lossText(ls);
+expect("上过锁：浮动回来了也算到了，话里说明是「到过」并摆出现在的数", ls.hit && ls.over === false && /今天已经亏到过停手线（你定的 -100 元）/.test(lt.text) && /现在合计 了结 -90 元 \+ 手里浮动 \+20 元 = -70 元/.test(lt.detail), JSON.stringify(lt));
+expect("锁只在那个交易日内有效", G.lossState(back, { daily_loss_max: 100 }, now, { multOf, quotes, stopDay: { day: "1999-01-01" } }).hit === false);
+expect("今天赚着的不算亏到线", G.lossState({ open: [], closed: [rec("x", "M0", 300, 40)] }, { daily_loss_max: 100 }, now).hit === false);
+// 持仓提醒
+al = G.positionAlerts(lostBook, redline, now, { rules: { daily_loss_max: 80 } });
+expect("持仓提醒里带着它（排在开到上限之后）", al.length === 1 && al[0].kind === "loss" && al[0].level === "red" && /-90 元/.test(al[0].text), al.map(x => x.kind + ":" + x.text).join(","));
+expect("不传手机上设的规则就不判停手线（红线文件里没有这一项）", G.positionAlerts(lostBook, redline, now).every(x => x.kind !== "loss"));
+expect("不传乘数和行情就算不了浮动", !G.positionAlerts({ open: [pos("a", "M0", 2)], closed: [] }, redline, now, { rules: { daily_loss_max: 15 } }).some(x => x.kind === "loss"));
+al = G.positionAlerts({ open: [pos("a", "M0", 2)], closed: [] }, redline, now, { rules: { daily_loss_max: 15 }, multOf, quotes });
+expect("传了就算得出：浮动 -40 元过了 15 元的线", al.some(x => x.kind === "loss" && /手里浮动 -40 元 = -40 元/.test(x.text)), al.map(x => x.text).join(" | "));
 
 // 16 自检接入停手线：到了红灯、没到把数摆出来（info）、没设不提
-const bkCtx = Object.assign(ctx("M0", 15, snap("趋势上行", "增仓上行", 3240)), { book: lostBook, nowMs: now });
+const bkCtx = Object.assign(ctx("M0", 15, snap("趋势上行", "增仓上行", 3240)), { book: lostBook, nowMs: now, multOf, quotes });
 r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign({}, bkCtx, { rules: { daily_loss_max: 80 } }));
-expect("亏到停手线 = 红灯，写明按几笔算的", r.verdict === "red" && r.items.some(x => x.level === "red" && /亏到停手线（-80 元）/.test(x.title) && /-90 元/.test(x.detail) && /2 笔了结单/.test(x.detail) && /没登记的不在里面/.test(x.detail)), titles(r, "red"));
+expect("亏到停手线 = 红灯，写明按几笔算的", r.verdict === "red" && r.items.some(x => x.level === "red" && /今天已经亏到停手线：了结 -90 元 = -90 元（你定的 -80 元）/.test(x.title) && /今天了结 2 笔/.test(x.detail) && /没登记的不在里面/.test(x.detail)), titles(r, "red"));
 expect("停手线的说明里不冒充统计结论，写的是「你自己定的规则」", r.items.filter(x => /停手线/.test(x.title)).every(x => /你自己定的规则/.test(x.detail) && !/标准误/.test(x.detail)), titles(r, "red"));
 r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign({}, bkCtx, { rules: { daily_loss_max: 300 } }));
-expect("没到停手线 = 不亮灯，只把数摆出来", r.verdict === "green" && r.red === 0 && r.yellow === 0 && r.items.some(x => x.level === "info" && /今天已了结 -90 元，停手线 -300 元/.test(x.title)), r.items.map(x => x.level + ":" + x.title).join(" | "));
+expect("没到停手线 = 不亮灯，只把数摆出来", r.verdict === "green" && r.red === 0 && r.yellow === 0 && r.items.some(x => x.level === "info" && /今天合计 -90 元（了结 -90 元），停手线 -300 元/.test(x.title)), r.items.map(x => x.level + ":" + x.title).join(" | "));
+r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign({}, bkCtx, { book: mixed, rules: { daily_loss_max: 100 } }));
+expect("了结没到线、加上浮动到了 = 红灯", r.items.some(x => x.level === "red" && /了结 -90 元 \+ 手里浮动 -20 元 = -110 元（你定的 -100 元）/.test(x.title)), titles(r, "red"));
+r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, Object.assign({}, bkCtx, { book: back, rules: { daily_loss_max: 100 }, stopDay: { day: G.tradingDay(now) } }));
+expect("今天到过线（已上锁）= 红灯，哪怕浮动回来了", r.items.some(x => x.level === "red" && /今天已经亏到过停手线/.test(x.title) && /现在合计 了结 -90 元 \+ 手里浮动 \+20 元 = -70 元/.test(x.detail)), r.items.map(x => x.level + ":" + x.title + "／" + x.detail).join(" | "));
 r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, bkCtx);
 expect("没设停手线 = 不提", r.items.every(x => !/停手线/.test(x.title)), r.items.map(x => x.title).join(" | "));
 

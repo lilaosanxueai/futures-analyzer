@@ -218,4 +218,58 @@ assert.deepStrictEqual(lay.map(x => [x.edge || "", x.y]), [["up", 8], ["", 24], 
 assert.strictEqual(C.layoutLevels(null, yOf, 0, 1, 0, 1).length, 0);
 ok("标线摆位：坏数据不画，标签挤在一起时错开、贴底不出界，范围外的贴边提示");
 
+// ---- 下单标记：某一时刻落在哪一根 K 线 / 分时图的哪个槽位；牌子叠在一起时挪开
+// 5 分钟线两根：21:00~21:04、22:55~22:59（标签是结束时刻 21:05、23:00）
+const nB = C.aggregate([
+  row("2026-12-03", "21:01", 1, 2, 0, 1, 1, 1), row("2026-12-03", "21:02", 1, 2, 0, 1, 1, 1), row("2026-12-03", "21:03", 1, 2, 0, 1, 1, 1),
+  row("2026-12-03", "21:04", 1, 2, 0, 1, 1, 1), row("2026-12-03", "21:05", 1, 2, 0, 1, 1, 1),
+  row("2026-12-03", "22:56", 1, 2, 0, 1, 1, 1), row("2026-12-03", "22:57", 1, 2, 0, 1, 1, 1), row("2026-12-03", "22:58", 1, 2, 0, 1, 1, 1),
+  row("2026-12-03", "22:59", 1, 2, 0, 1, 1, 1), row("2026-12-03", "23:00", 1, 2, 0, 1, 1, 1),
+], 5);
+assert.strictEqual(nB.length, 2);
+assert.strictEqual(C.barIndexAt(nB, C.parseBarTime("2026-12-03 21:03:20")), 0);   // 带秒的时刻落在它所在的那一根
+assert.strictEqual(C.barIndexAt(nB, C.parseBarTime("2026-12-03 22:59:30")), 1);
+assert.strictEqual(C.barIndexAt(nB, C.parseBarTime("2026-12-03 21:05:00")), -1);  // 两根之间没有数据 → 不在任何一根里
+assert.strictEqual(C.barIndexAt(nB, C.parseBarTime("2026-12-03 23:00:00")), -1); // 23:00 那一下已经属于下一根（不存在）
+assert.strictEqual(C.barIndexAt(nB, C.parseBarTime("2026-12-03 20:59:00")), -1);
+// 日线：周四晚上的单子属于周五那一根（夜盘归下一交易日）；周五凌晨也在周五这一根里
+const dRows = [{ date: "2026-12-03", open: 1, high: 2, low: 0, close: 1 }, { date: "2026-12-04", open: 1, high: 2, low: 0, close: 1 }];
+const dB = C.dailyBars(dRows);
+assert.strictEqual(C.barIndexAt(dB, bj("2026-12-03", "15:00")), 0);
+assert.strictEqual(C.barIndexAt(dB, bj("2026-12-03", "21:30")), 1);
+assert.strictEqual(C.barIndexAt(dB, bj("2026-12-04", "02:00")), 1);
+assert.strictEqual(C.barIndexAt(dB, bj("2026-12-05", "10:00")), -1);
+assert.strictEqual(C.barIndexAt(dB, bj("2026-12-01", "10:00")), -1);
+// 周线 / 月线：按这一根覆盖的日期范围算
+const wB = C.periodic(dRows, "week"), mB = C.periodic(dRows, "month");
+assert.strictEqual(wB.length, 1);
+assert.strictEqual(C.barIndexAt(wB, bj("2026-12-03", "21:30")), 0);
+assert.strictEqual(C.barIndexAt(wB, bj("2026-12-08", "10:00")), -1);
+assert.strictEqual(C.barIndexAt(mB, bj("2026-12-04", "10:00")), 0);
+assert.strictEqual(C.barIndexAt([], bj("2026-12-04", "10:00")), -1);
+assert.strictEqual(C.barIndexAt(null, Date.now()), -1);
+ok("下单落在哪一根 K 线：分钟线按所在的桶、日线按交易日（夜盘归次日）、周月线按覆盖范围");
+
+const tlN = C.timelineData([
+  row("2026-12-03", "21:01", 1, 2, 0, 1, 1, 1), row("2026-12-03", "21:02", 1, 2, 0, 1, 1, 1), row("2026-12-03", "21:03", 1, 2, 0, 1, 1, 1),
+  row("2026-12-04", "09:30", 1, 2, 0, 1, 1, 1),
+], "MA", 23 * 60);
+assert.strictEqual(C.timelineSlot(tlN, C.parseBarTime("2026-12-03 21:03:20")), 2);    // 21:01 是 0，21:03 是 2；秒不进位
+assert.strictEqual(C.timelineSlot(tlN, bj("2026-12-04", "09:30")), 149);              // 日盘 09:01 是第 120 个槽
+assert.strictEqual(C.timelineSlot(tlN, bj("2026-12-04", "10:20")), -1);              // 小节休息不在时间轴上
+assert.strictEqual(C.timelineSlot(tlN, bj("2026-12-04", "21:03")), -1);              // 不是图上这个交易日的不画
+assert.strictEqual(C.timelineSlot(null, Date.now()), -1);
+ok("下单落在分时图的哪个槽位：只画图上这个交易日的，休市的钟点不算");
+
+// 牌子叠在一起时挪开：先往下、再往上；传了上下边界就不挪出图
+let mk = C.layoutMarks([{ x: 10, y: 10 }, { x: 10, y: 10 }, { x: 10, y: 10 }], 8, 192);
+assert.deepStrictEqual(mk.map(m => m.y), [10, 31, 52]);                               // 往上会出界（-11）→ 继续往下
+mk = C.layoutMarks([{ x: 10, y: 10 }, { x: 10, y: 10 }, { x: 10, y: 10 }]);
+assert.deepStrictEqual(mk.map(m => m.y), [10, 31, -11]);                              // 没有边界时先下后上
+mk = C.layoutMarks([{ x: 200, y: 100 }, { x: 12, y: 12 }, { x: 10, y: 10 }, { x: 10, y: 10 }, { x: 10, y: 10 }], 8, 192);
+assert.deepStrictEqual(mk.map(m => [m.x, m.y]), [[10, 10], [10, 31], [10, 52], [12, 75], [200, 100]]);   // 按 x 再按 y 排；离得远的不动
+assert.deepStrictEqual(C.layoutMarks([]), []);
+assert.deepStrictEqual(C.layoutMarks(null), []);
+ok("下单标记的摆位：叠在一起时上下躲开，有边界就不出界");
+
 console.log("\n走势图数据整理全部通过（" + n + " 组）");

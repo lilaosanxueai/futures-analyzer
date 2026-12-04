@@ -86,6 +86,7 @@
     alertPin: "",                        // 顶部横幅里被点开的那条提醒（排第一，直到它消失）
     keepOn: LS.get("szd.keepon", true) !== false,   // 交易时段屏幕常亮
     rules: normRules(LS.get("szd.rules", null)),    // 今天最多亏（元），0 = 不设；到了顶部横幅和开仓前自检亮红灯
+    stopDay: LS.get("szd.stopday", null) || null,   // 今天合计亏到过停手线：{ day: 交易日, at, total }。到了就一直算到了（当天）
   };
   const chat = { msgs: LS.get("szd.chat", []) || [], ctx: "", busy: false };
 
@@ -392,6 +393,21 @@
     el.textContent = s.label + (t ? " · " + left + " 后" + s.nextLabel.replace(/ [0-9:]+$/, "") : "");
   }
 
+  /** 算停手线要用的：乘数、行情（手里单子的浮动按最新价算）、今天到没到过线的锁 */
+  function lossOpt() {
+    return { multOf: sym => (st.data && st.data.multiplier[pfxOf(sym)]) || null, quotes: st.quotes, stopDay: st.stopDay };
+  }
+
+  /**
+   * 今天合计（了结 + 手里的浮动）亏到停手线：上锁，这个交易日内一直算到了。
+   * 浮动会在上下两边来回穿线，不上锁的话红灯会一闪一闪、每穿一次震一次；到过线就是到过线。
+   */
+  function latchStop(ls) {
+    if (!ls || !ls.over || (st.stopDay && st.stopDay.day === ls.day)) return;
+    st.stopDay = { day: ls.day, at: Date.now(), total: ls.total };
+    LS.set("szd.stopday", st.stopDay);
+  }
+
   function renderAlert() {
     const el = $("#alert");
     const now = Date.now();
@@ -399,8 +415,9 @@
     const mins = d.getHours() * 60 + d.getMinutes();
     const hours = (st.redline && st.redline.bad_hours) || [];
     const G = window.SzdGuard;
-    // 把行情一起传进去才会判「止损价到了」——只看手里登记过、写了止损价的单；手机上设的停手线也一起传
-    const posAlerts = G ? G.positionAlerts(st.book, st.redline, now, helpers().symName, st.quotes, st.rules) : [];
+    // 把行情和乘数一起传进去才会判「止损价到了」和浮动；手机上设的停手线、今天到没到过线也一起传
+    const posAlerts = G ? (latchStop(G.lossState(st.book, st.rules, now, lossOpt())),
+      G.positionAlerts(st.book, st.redline, now, Object.assign({ nameOf: helpers().symName, rules: st.rules }, lossOpt()))) : [];
     // 止损价 / 停手线新被打到：震一下 + 最上面飘一条。横幅之后一直在，不重复震；价格回到止损另一侧、再被打到时会再震
     let fresh = false;
     for (const x of posAlerts) {
@@ -717,7 +734,8 @@
     const res = window.SzdGuard.runCheck(
       { symbol: sym, dir: st.check.dir, held: Number(st.check.held) || 0, stop: Number(String(st.check.stop).replace(/,/g, "")) },
       { hour: d.getHours(), minute: d.getMinutes(), redline: st.redline, snap: c ? c.snap : null, sig: c ? c.sig : null,
-        prefixOf: pfxOf, multiplier: st.data.multiplier[pfxOf(sym)] || null, book: st.book, nowMs: now, rules: st.rules });
+        prefixOf: pfxOf, multiplier: st.data.multiplier[pfxOf(sym)] || null, book: st.book, nowMs: now, rules: st.rules,
+        quotes: st.quotes, multOf: sym2 => st.data.multiplier[pfxOf(sym2)] || null, stopDay: st.stopDay });
     st.checkResult = res;
     st.checks.unshift({ ts: Date.now(), time: [String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-") + " " +
       [d.getHours(), d.getMinutes()].map(x => String(x).padStart(2, "0")).join(":"), sym: sym, dir: st.check.dir, verdict: res.verdict,
@@ -903,12 +921,23 @@
     return out.slice(0, 8).map(lv => ({ kind: lv.kind, price: lv.price, label: lv.label + (lv.n > 1 ? " ×" + lv.n : "") }));
   }
 
+  /** 图上的下单标记：这个品种登记过的开仓（和已了结的平仓）各在什么时刻、什么价位。最多 16 个——再多就成了芝麻饼 */
+  function chartTrades(sym) {
+    const out = [];
+    for (const p of st.book.open) if (p.sym === sym) out.push({ ts: p.ts, price: p.price, dir: p.dir, kind: "open" });
+    for (const c of st.book.closed) if (c.sym === sym) {
+      out.push({ ts: c.ts, price: c.price, dir: c.dir, kind: "open" });
+      if (c.closePrice > 0) out.push({ ts: c.closeTs, price: c.closePrice, dir: c.dir, kind: "close" });
+    }
+    return out.sort((a, b) => a.ts - b.ts).slice(-16);
+  }
+
   /** 把当前品种的分钟线、日线、行情交给走势图（每次刷新行情后调一次） */
   function updateChartData() {
     if (!chartCtl || !st.current) return;
     const pfx = pfxOf(st.current), m = st.min[st.current], c = st.snaps[st.current];
     chartCtl.setData({ prefix: pfx, nightClose: S.nightCloseMin(pfx, st.data.night_close), minute: m ? m.rows : null,
-      daily: c ? c.daily : null, quote: st.quotes[st.current] || null, levels: chartLevels(st.current) });
+      daily: c ? c.daily : null, quote: st.quotes[st.current] || null, levels: chartLevels(st.current), trades: chartTrades(st.current) });
     st.chart = chartCtl.save();
   }
 

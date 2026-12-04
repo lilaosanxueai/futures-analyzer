@@ -22,6 +22,9 @@
   const LEVEL_DASH = { entry: [6, 3], stop: [2, 3], alert: [4, 4] };
   const LEVEL_TEXT = { stop: "#0b1220" };   // 标签底色是白的时候字用深色
   const LEVEL_GAP = 16;                     // 两个标签之间至少隔这么多像素
+  // 自己下单的位置：带一个字的小圆牌。开仓（多 / 空）用青色——和开仓价那条标线同色；平仓用浅灰白
+  const MARK_COLOR = { open: "#2dd4bf", close: "#cbd5e1" };
+  const MARK_GAP = 21;                      // 两个圆牌的圆心至少隔这么多像素（牌子直径 19）
 
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const pad2 = n => (n < 10 ? "0" : "") + n;
@@ -285,6 +288,56 @@
     return out;
   }
 
+  /**
+   * 某一时刻落在哪一根 K 线上（下标；不在任何一根里返回 -1）。分钟线按它所在的 N 分钟桶算；
+   * 日 / 周 / 月线按「交易日」算——夜盘属于下一个交易日，和日线的日期是同一个口径。
+   */
+  function barIndexAt(bars, ts) {
+    const day = tradingDayId(ts);
+    for (let i = 0; i < (bars || []).length; i++) {
+      const b = bars[i];
+      if (typeof b.span === "number" && b.span > 0) {
+        if (b.ms > ts) break;
+        if (ts < b.ms + b.span * 60000) return i;
+        continue;
+      }
+      // 夜盘的时刻比这一根的 ms（交易日零点）早，所以要拿交易日去比，不能拿时刻去比
+      if (b.ms > day) break;
+      if (day >= (b.pstart === undefined ? b.ms : b.pstart) && day < (b.pend === undefined ? b.ms + DAY : b.pend)) return i;
+    }
+    return -1;
+  }
+
+  /**
+   * 某一时刻落在分时图的第几个槽位（-1 = 不在图上这一天 / 不在时间轴里）。只画图上这个交易日的；
+   * 和实时价同一个口径：按真实时刻所在的那一分钟（带秒的不进位），中间没成交的分钟、休市的钟点都不在轴上。
+   */
+  function timelineSlot(tl, ts) {
+    if (!tl || tl.tday === null || tl.tday === undefined || tradingDayId(ts) !== tl.tday) return -1;
+    return tl.slots.indexOf(Math.floor((ts + BJ) % DAY / 60000));
+  }
+
+  /**
+   * 图上的小标记（自己下单的位置）叠在一起时挪开：按 x 再按 y 排好，和前面任何一个挨得太近（MARK_GAP 以内）就上下躲，
+   * 先往下、再往上、再往远处。传了上下边界就不挪出图；实在躲不开，就用第一个没出界的位置。纯函数，方便测。
+   */
+  function layoutMarks(marks, top, bottom) {
+    const out = (marks || []).slice().sort((a, b) => a.x - b.x || a.y - b.y);
+    const bounded = typeof top === "number" && typeof bottom === "number";
+    for (let i = 0; i < out.length; i++) {
+      const m = out[i], y0 = m.y;
+      let first = null;
+      for (let k = 0; k <= 6; k++) {
+        const cy = y0 + (k === 0 ? 0 : (k % 2 ? 1 : -1) * Math.ceil(k / 2) * MARK_GAP);
+        if (bounded && (cy < top || cy > bottom)) continue;
+        if (first === null) first = cy;
+        if (!out.slice(0, i).some(o => Math.abs(o.x - m.x) < MARK_GAP && Math.abs(o.y - cy) < MARK_GAP)) { first = cy; break; }
+      }
+      m.y = first === null ? y0 : first;
+    }
+    return out;
+  }
+
   /** 这一天分时图的「昨结」：日线里该交易日之前最后一根的结算价；找不到就用行情里的昨结 */
   function settleFor(tday, daily, fallback) {
     let best = null, settle = null;
@@ -319,7 +372,7 @@
     const h = hooks || {};
     const g = canvas.getContext("2d");
     const st = { period: "timeline", minute: null, daily: null, quote: null, prefix: "", nightClose: null,
-      bars: [], mas: [], tl: null, settle: null, dec: 1, barW: DEF_BAR_W, offset: 0, cross: -1, crossY: 0, raf: 0, W: 0, H: 0, dpr: 0, levels: [] };
+      bars: [], mas: [], tl: null, settle: null, dec: 1, barW: DEF_BAR_W, offset: 0, cross: -1, crossY: 0, raf: 0, W: 0, H: 0, dpr: 0, levels: [], trades: [] };
 
     // ---- 准备数据
     function prepare() {
@@ -433,6 +486,32 @@
       }
     }
 
+    /** 带一个字的小圆牌（自己下单的位置）：深底、彩色描边 */
+    function badge(cx, cy, txt, color) {
+      g.beginPath(); g.arc(cx, cy, 9.5, 0, Math.PI * 2);
+      g.fillStyle = "#0b1220"; g.fill();
+      g.strokeStyle = color; g.lineWidth = 1.2; g.stroke(); g.lineWidth = 1;
+      text(txt, cx, cy + 0.5, color, "center", 10.5, true);
+    }
+
+    /**
+     * 自己下单的位置（数据由 app.js 给：开仓 / 平仓的时刻和价格）。分时图只画它显示的那个交易日的；
+     * K 线画落在某一根里的。不在可见范围里的（时间上、价格上）不画。牌子和牌子叠在一起时上下躲开。
+     */
+    function drawTrades(xOf, y, top, bottom, left, right) {
+      if (!st.trades.length) return;
+      const marks = [];
+      for (const t of st.trades) {
+        if (!t || !(t.price > 0)) continue;
+        const i = st.period === "timeline" ? timelineSlot(st.tl, t.ts) : barIndexAt(st.bars, t.ts);
+        if (i < 0) continue;
+        const xx = xOf(i), yy = y(t.price);
+        if (xx < left || xx > right || yy < top || yy > bottom) continue;
+        marks.push({ x: xx, y: yy, label: t.kind === "close" ? "平" : t.dir === "short" ? "空" : "多", color: MARK_COLOR[t.kind === "close" ? "close" : "open"] });
+      }
+      for (const m of layoutMarks(marks, top, bottom)) badge(m.x, m.y, m.label, m.color);
+    }
+
     // ---- 分时
     function drawTimeline() {
       const d = st.tl;
@@ -483,6 +562,7 @@
       poly(d.close, PRICE_LINE, 1.5);
       poly(d.avg, AVG_LINE, 1);
       drawLevels(y, settle - dev, settle + dev, a.plotL, a.plotR, a.T, a.volTop - a.GAP);
+      drawTrades(x, y, a.T + 8, a.volTop - a.GAP - 8, a.plotL + 8, a.plotR - 8);
 
       // 成交量 + 持仓
       const xs = [], vols = [], dirs = [], ois = [];
@@ -578,6 +658,7 @@
         g.stroke();
       }
       drawLevels(y, lo, hi, a.plotL, a.plotR, a.T, a.T + a.priceH);
+      drawTrades(x, y, a.T + 8, a.T + a.priceH - 8, a.plotL + 8, a.plotR - 8);
       volumePane(a, xs, vols, dirs, ois);
       const lastBar = bars[v.end - 1];
       text("量 " + fmtWan(lastBar.volume), a.plotL + 2, a.volTop + 7, AXIS, "left", 9.5);
@@ -710,6 +791,7 @@
         st.prefix = spec.prefix;
         st.nightClose = spec.nightClose === undefined ? null : spec.nightClose;
         st.levels = Array.isArray(spec.levels) ? spec.levels : [];
+        st.trades = Array.isArray(spec.trades) ? spec.trades : [];
         st.tl = null;
         prepare();
         if (st.period !== "timeline" && st.cross >= st.bars.length) st.cross = -1;
@@ -766,6 +848,9 @@
     barTime: barTime,
     fullTime: fullTime,
     layoutLevels: layoutLevels,
+    barIndexAt: barIndexAt,
+    timelineSlot: timelineSlot,
+    layoutMarks: layoutMarks,
     mount: mount,
   };
 });

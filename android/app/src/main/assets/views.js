@@ -81,9 +81,12 @@
       if (doneToday.length) {
         foot += (foot ? "；" : "") + `已了结 ${doneToday.length} 笔` + (known.length ? `，合计 <b class="${cls(sum)}">${esc(yuan(sum))}</b>（不含手续费）` : "");
       }
-      // 手机上设了「今天最多亏」：把线摆在合计后面，到了标红
-      const lcap = Number(st.rules && st.rules.daily_loss_max) || 0;
-      if (lcap > 0 && known.length) foot += (foot ? "；" : "") + (sum <= -lcap ? `<span class="stophit">已到停手线 ${esc(yuan(-lcap))}</span>` : `停手线 ${esc(yuan(-lcap))}`);
+      // 手机上设了「今天最多亏」：今天的合计（了结 + 手里的浮动）和线摆出来，到了标红
+      const ls = G.lossState(b, st.rules, now, { multOf: s => st.data.multiplier[pfxOf(s)] || null, quotes: st.quotes, stopDay: st.stopDay });
+      if (ls) {
+        const total = `今天合计 <b class="${cls(ls.total)}">${esc(yuan(ls.total))}</b>` + (ls.floatingN ? `（了结 ${esc(yuan(ls.realized))} + 浮动 ${esc(yuan(ls.floating))}）` : "");
+        foot += (foot ? "；" : "") + (ls.hit ? `<span class="stophit">已到停手线 ${esc(yuan(-ls.cap))}</span>（${total}）` : `${total}，停手线 ${esc(yuan(-ls.cap))}`);
+      }
       if (foot && (b.closed || []).length) foot += "；全部记录在「红线」页";
       if (foot) html += `<div class="muted small foot">${foot}</div>`;
       if (st.note) html += `<div class="small posnote">${esc(st.note)}</div>`;

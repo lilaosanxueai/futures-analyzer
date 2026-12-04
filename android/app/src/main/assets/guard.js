@@ -97,34 +97,65 @@
       avgMin: rows.length ? Math.round(minSum / rows.length) : null, lateN: lateN, stopN: stopN, overN: overN };
   }
 
+  /** 手里的单按最新价算的浮动盈亏合计（元）。没有行情的、没有乘数的算不出，单独记在 unknownN */
+  function floatingSum(book, multOf, quotes) {
+    let sum = 0, n = 0, unknownN = 0;
+    for (const p of (book && book.open) || []) {
+      const q = quotes && quotes[p.sym], mult = multOf ? multOf(p.sym) : null;
+      if (!q || !(q.last > 0) || !mult) { unknownN++; continue; }
+      sum += closeCalc(p, q.last, mult, 0).yuan;
+      n++;
+    }
+    return { yuan: E.pyRound(sum, 1), n: n, unknownN: unknownN };
+  }
+
   /**
-   * 今天亏到停手线没有。停手线是用户在手机上自己设的金额（rules.daily_loss_max，元），只按手动登记的了结单算、不含手续费。
-   * 没设、或者还没到，返回 null；到了返回一条排在最前面的红灯提醒。
+   * 今天亏到停手线没有。停手线是用户在手机上自己设的金额（disc.daily_loss_max，元），不含手续费。
+   * 口径：这个交易日里了结的单的合计盈亏 + 手里还拿着的单按最新价算的浮动盈亏——和电脑版的日亏停手一样，浮动也是钱。
+   * 浮动会在上下两边来回穿线，所以有一把锁：opt.stopDay = { day } 记着「这个交易日已经到过线」，到过就一直算到了（当天有效）。
+   * 没设停手线返回 null；否则返回各项数（hit：现在算不算到了；over：此刻的数过没过线）。
+   * opt = { multOf: (sym) => 乘数|null, quotes, stopDay }
    */
-  function lossAlert(book, disc, nowMs) {
+  function lossState(book, disc, nowMs, opt) {
     const cap = Number(disc && disc.daily_loss_max);
     if (!(cap > 0)) return null;
+    const o = opt || {};
     const s = posSummary(book, "", "", nowMs);
-    if (s.realizedToday > -cap) return null;
-    return { level: "red", kind: "loss",
-      text: `今天已经亏到停手线：${E.fmtYuan(s.realizedToday)}（你定的 ${E.fmtYuan(-cap)}）`,
-      detail: `按手机上手动登记的 ${s.realizedN} 笔了结单算，不含手续费${s.unknownN ? `；另有 ${s.unknownN} 笔没有乘数算不出` : ""}。停手线是你自己定的规则，到了今天就不再开新仓` };
+    const fl = floatingSum(book, o.multOf, o.quotes);
+    const total = E.pyRound(s.realizedToday + fl.yuan, 1);
+    const over = total <= -cap;
+    return { cap: cap, day: tradingDay(nowMs), over: over, hit: over || !!(o.stopDay && o.stopDay.day === tradingDay(nowMs)),
+      total: total, realized: s.realizedToday, realizedN: s.realizedN, floating: fl.yuan, floatingN: fl.n, unknownN: s.unknownN + fl.unknownN };
+  }
+
+  /** 停手线那条提醒怎么说：此刻过线是一种说法；浮动回到线内、但今天到过线，是另一种说法 */
+  function lossText(ls) {
+    const counted = `按手机上手动登记的单算（今天了结 ${ls.realizedN} 笔${ls.floatingN ? `、手里 ${ls.floatingN} 笔按最新价算浮动` : ""}），不含手续费` +
+      (ls.unknownN ? `；另有 ${ls.unknownN} 笔没有行情或乘数，算不出` : "") + "。手机看不到期货通里的真实盈亏，没登记的不在里面";
+    const parts = `了结 ${E.fmtYuan(ls.realized)}` + (ls.floatingN ? ` + 手里浮动 ${E.fmtYuan(ls.floating)}` : "") + ` = ${E.fmtYuan(ls.total)}`;
+    if (!ls.over) return { text: `今天已经亏到过停手线（你定的 ${E.fmtYuan(-ls.cap)}）`,
+      detail: `浮动盈亏会在上下两边来回走，到过线就算到了。现在合计 ${parts}。${counted}` };
+    return { text: `今天已经亏到停手线：${parts}（你定的 ${E.fmtYuan(-ls.cap)}）`,
+      detail: `${counted}。停手线是你自己定的规则，到了今天就不再开新仓` };
   }
 
   /**
    * 持仓提醒：止损价被打到、拿过时限、同向叠满、今天开到上限、亏到停手线。每条都带着对应那条过了统计检验的结论原文。
-   * 传了 quotes 才判「止损价到了」（现价穿过登记时写的止损价：多单 ≤ 止损，空单 ≥ 止损）——它排在最前面。
-   * rules 是手机上自己设的规则（目前只有 daily_loss_max），覆盖在 redline.discipline 之上。
+   * opts = { nameOf, quotes, rules, multOf, stopDay }。
+   * 传了 quotes 才判「止损价到了」（现价穿过登记时写的止损价：多单 ≤ 止损，空单 ≥ 止损）——它排在最前面；
+   * rules 是手机上自己设的规则（覆盖在 redline.discipline 之上，目前只有 daily_loss_max），multOf / stopDay 是算停手线要用的。
    */
-  function positionAlerts(book, r, nowMs, nameOf, quotes, rules) {
+  function positionAlerts(book, r, nowMs, opts) {
+    const o = opts || {};
+    const quotes = o.quotes || null;
     const out = [];
     const open = (book && book.open) || [];
     const consts = (r && r.consts) || {};
     const cut = consts.hold_cut_min || 30;
     const limit = consts.stack_limit || 3;
     const hold = flawOf(r, "拿得越久越亏"), stack = flawOf(r, "叠加同向仓位"), over = flawOf(r, "超量交易");
-    const disc = Object.assign({}, (r && r.discipline) || {}, rules || {});
-    const name = sym => (nameOf ? nameOf(sym) : sym);
+    const disc = Object.assign({}, (r && r.discipline) || {}, o.rules || {});
+    const name = sym => (o.nameOf ? o.nameOf(sym) : sym);
     const dirTxt = p => (p.dir === "long" ? "多单" : "空单");
     for (const p of open) {
       if (!quotes || !stopHit(p, quotes[p.sym])) continue;
@@ -160,8 +191,8 @@
           detail: over ? over.antidote : "上限是你自己定的规则，到了就停" });
       }
     }
-    const loss = lossAlert(book, disc, nowMs);
-    if (loss) out.push(loss);
+    const ls = lossState(book, disc, nowMs, { multOf: o.multOf, quotes: quotes, stopDay: o.stopDay });
+    if (ls && ls.hit) out.push(Object.assign({ level: "red", kind: "loss" }, lossText(ls)));
     return out;
   }
 
@@ -189,7 +220,8 @@
    * @param ctx   {{hour: number, minute: number, redline: object|null, snap: object|null, sig: object|null,
    *                prefixOf: (sym: string) => string, multiplier: number|null,
    *                book: object|null（手机上登记的开/平仓）, nowMs: number,
-   *                rules: object（手机上自己设的规则，目前只有 daily_loss_max「今天最多亏」元；覆盖在 redline.discipline 之上）}}
+   *                rules: object（手机上自己设的规则，目前只有 daily_loss_max「今天最多亏」元；覆盖在 redline.discipline 之上）,
+   *                quotes: object, multOf: (sym) => 乘数|null, stopDay: {day}|null（算停手线用：手里单子的浮动、今天到没到过线）}}
    * @returns {{items: {level: string, title: string, detail: string}[], red: number, yellow: number,
    *            verdict: "red"|"yellow"|"green", summary: string}}
    */
@@ -250,14 +282,11 @@
       add("red", `今天已开 ${sum.openedToday} 笔，到你自己定的上限 ${disc.daily_max_trades} 笔`, over ? over.antidote : "上限是你自己定的规则，到了就停");
     }
     // 今天亏到停手线（手机上自己设的金额）：到了是红灯；没到也把数摆出来。它不是统计出来的结论，是你自己定的规则
-    const lcap = Number(disc.daily_loss_max);
-    if (lcap > 0) {
-      const counted = `按手机上手动登记的 ${sum.realizedN} 笔了结单算，不含手续费${sum.unknownN ? `；另有 ${sum.unknownN} 笔没有乘数算不出` : ""}。手机看不到期货通里的真实盈亏，没登记的不在里面`;
-      if (sum.realizedToday <= -lcap) {
-        add("red", `今天已经亏到停手线（${yuan(-lcap)}）`, `今天了结合计 ${yuan(sum.realizedToday)}。${counted}。停手线是你自己定的规则，到了今天就不再开新仓`);
-      } else {
-        add("info", `今天已了结 ${yuan(sum.realizedToday)}，停手线 ${yuan(-lcap)}`, counted);
-      }
+    const ls = lossState(ctx.book || null, disc, ctx.nowMs === undefined ? Date.now() : ctx.nowMs, { multOf: ctx.multOf, quotes: ctx.quotes, stopDay: ctx.stopDay });
+    if (ls) {
+      const t = lossText(ls);
+      if (ls.hit) add("red", t.text, t.detail);
+      else add("info", `今天合计 ${yuan(ls.total)}（${ls.floatingN ? `了结 ${yuan(ls.realized)} + 浮动 ${yuan(ls.floating)}` : `了结 ${yuan(ls.realized)}`}），停手线 ${yuan(-ls.cap)}`, t.detail.replace(/。停手线是你自己定的规则.*$/, ""));
     }
     if (disc && Number(disc.cooling_min) > 0 && sum.lastLossAgoMin !== null && sum.lastLossAgoMin < Number(disc.cooling_min)) {
       add("yellow", `冷静期内：上一笔亏损平仓才 ${sum.lastLossAgoMin} 分钟`,
@@ -353,5 +382,5 @@
   }
 
   return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit,
-    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, lossAlert: lossAlert };
+    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, floatingSum: floatingSum, lossState: lossState, lossText: lossText };
 });
