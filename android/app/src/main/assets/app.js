@@ -288,14 +288,30 @@
     return txt;
   }
 
+  /** 手动登记的单：手里还拿着的 + 今天了结的。给教练当事实（写明了可能不全），别让它凭空猜用户的持仓 */
+  function bookContext() {
+    const G = window.SzdGuard;
+    if (!G) return "";
+    const now = Date.now(), h = helpers(), day = G.tradingDay(now);
+    const open = st.book.open, done = st.book.closed.filter(c => G.tradingDay(c.closeTs) === day);
+    if (!open.length && !done.length) return "";
+    const txt = p => h.symName(p.sym) + (p.dir === "long" ? " 多 " : " 空 ") + (p.lots || 1) + " 手 @" + p.price + (p.stop > 0 ? "，止损 " + p.stop : "，没写止损");
+    let s = "\n\n【用户在手机上手动登记的单（可能不全，没登记的不等于没有）】";
+    if (open.length) s += "\n手里还拿着：" + open.map(p => txt(p) + "，已拿 " + Math.max(0, Math.round((now - p.ts) / 60000)) + " 分钟").join("；");
+    if (done.length) s += "\n今天了结：" + done.map(c => txt(c) + "，" + c.closePrice + " 离场，" +
+      (c.yuan === null || c.yuan === undefined ? "算不出金额" : E.fmtYuan(c.yuan)) + "，拿了 " + Math.max(0, Math.round((c.closeTs - c.ts) / 60000)) + " 分钟").join("；");
+    return s;
+  }
+
   function sysPrompt() {
     let s = st.data.system_prompt;
     if (st.redline) {
       if (st.redline.profile_context) s += "\n\n" + st.redline.profile_context;
       if (st.redline.flaw_context) s += "\n\n" + st.redline.flaw_context;
     }
-    s += "\n\n【运行环境】现在是手机独立版：没有用户的实时持仓、当日盈亏、席位与库存数据；只有在他选择「带上快照」时才附带品种快照。" +
-      "看不到的数据不要假装看到。手机屏幕小：回答控制在 300 字内，先给结论。";
+    s += "\n\n【运行环境】现在是手机独立版：读不到期货通里的真实持仓、当日盈亏、席位与库存数据；" +
+      "只有在手机上手动登记过的单才看得到（可能不全，没登记的不等于没有）。选择「带上快照」时才附带品种快照。" +
+      "看不到的数据不要假装看到。手机屏幕小：回答控制在 300 字内，先给结论。" + bookContext();
     const c = st.snaps[chat.ctx];
     if (c) s += "\n\n【用户当前正在看的品种】\n" + E.toContextText(c.snap) + intlContext();
     return s.length > 9500 ? s.slice(0, 9500) + "\n\n（上下文因长度限制截断：尾部的内容被省略，回答时不要假装看到过被截掉的部分）" : s;
@@ -547,6 +563,11 @@
     }
     const chip = card.querySelector('[data-f="chip"]');
     if (chip && chip.innerHTML !== f.chip) chip.innerHTML = f.chip;
+    // 「持仓」「提醒」小标记：有就亮、没有就藏
+    for (const name of ["mkpos", "mkal"]) {
+      const n = card.querySelector('[data-f="' + name + '"]');
+      if (n) n.hidden = !(name === "mkpos" ? f.posN : f.alN);
+    }
     const bar = card.querySelector(".pos i");
     if (bar) bar.style.width = Math.max(0, Math.min(100, f.pct60)) + "%";
   }
@@ -825,16 +846,35 @@
     updateChartData();
   }
 
+  /**
+   * 图上的标线：这个品种手里登记的开仓价 / 止损价 + 到价提醒价。同一价位合并成一条（标签后面写 ×几）。
+   * 最多画 8 条——再多就分不清哪条是哪条了。
+   */
+  function chartLevels(sym) {
+    const out = [], seen = new Map();
+    const push = (kind, price, label) => {
+      const k = kind + "|" + price;
+      if (seen.has(k)) seen.get(k).n++;
+      else { const lv = { kind: kind, price: price, label: label, n: 1 }; seen.set(k, lv); out.push(lv); }
+    };
+    for (const p of st.book.open) if (p.sym === sym) {
+      push("entry", p.price, "开仓 " + p.price);
+      if (p.stop > 0) push("stop", p.stop, "止损 " + p.stop);
+    }
+    for (const a of st.alerts) if (a.sym === sym) push("alert", a.price, (a.side === "below" ? "跌到 " : "涨到 ") + a.price);
+    return out.slice(0, 8).map(lv => ({ kind: lv.kind, price: lv.price, label: lv.label + (lv.n > 1 ? " ×" + lv.n : "") }));
+  }
+
   /** 把当前品种的分钟线、日线、行情交给走势图（每次刷新行情后调一次） */
   function updateChartData() {
     if (!chartCtl || !st.current) return;
     const pfx = pfxOf(st.current), m = st.min[st.current], c = st.snaps[st.current];
     chartCtl.setData({ prefix: pfx, nightClose: S.nightCloseMin(pfx, st.data.night_close), minute: m ? m.rows : null,
-      daily: c ? c.daily : null, quote: st.quotes[st.current] || null });
+      daily: c ? c.daily : null, quote: st.quotes[st.current] || null, levels: chartLevels(st.current) });
     st.chart = chartCtl.save();
   }
 
-  /** 图上方那行：有十字光标时读那一根的数，没有时 K 线显示均线值、分时显示这是哪一天 */
+  /** 图下面那行：有十字光标时读那一根的数，没有时 K 线显示均线值、分时显示这是哪一天。K 线的读数分两行（时间 + 开高低 / 收 + 涨跌幅 + 量仓） */
   function showChartInfo(info) {
     const el = $("#chartInfo");
     if (!el) return;
@@ -850,7 +890,7 @@
         "  量 " + C.fmtWan(info.vol) + "  仓 " + C.fmtWan(info.oi);
     } else {
       el.textContent = info.time + "  开 " + C.fmtP(info.open, dec) + "  高 " + C.fmtP(info.high, dec) + "  低 " + C.fmtP(info.low, dec) +
-        "  收 " + C.fmtP(info.close, dec) + "  " + C.fmtPct(info.pct) + "  量 " + C.fmtWan(info.vol) + "  仓 " + C.fmtWan(info.oi);
+        "\n收 " + C.fmtP(info.close, dec) + "  " + C.fmtPct(info.pct) + "  量 " + C.fmtWan(info.vol) + "  仓 " + C.fmtWan(info.oi);
     }
   }
 
@@ -925,6 +965,26 @@
       (st.redline ? "红线导出于 " + st.redline.exported_at + "（" + st.redline.based_on + " 笔）" : "红线未导出");
     $("#alertChips").innerHTML = st.V.alertChips() || '<div class="muted small">还没有提醒。打开某个品种，在走势图下面那一行加。</div>';
     $("#keepOn").checked = st.keepOn;
+    // 自选顺序：两个以上才有得排。点和箭头上下挪一格
+    const h = helpers();
+    $("#orderWrap").hidden = st.watch.length < 2;
+    $("#orderStrip").innerHTML = st.watch.map((s, i) => {
+      const dis = d => (i + d < 0 || i + d >= st.watch.length) ? " disabled" : "";
+      return '<span class="orderchip">' + esc(h.symName(s)) + ' <span class="code">' + esc(s) + '</span>' +
+        '<button type="button" data-mv="-1" data-s="' + esc(s) + '" aria-label="上移"' + dis(-1) + '>↑</button>' +
+        '<button type="button" data-mv="1" data-s="' + esc(s) + '" aria-label="下移"' + dis(1) + '>↓</button></span>';
+    }).join("");
+  }
+
+  /** 调自选顺序：把某个品种往上 / 下挪一格。行情页、信号页、品种页的切换条都按这个顺序 */
+  function moveWatch(sym, dir) {
+    const i = st.watch.indexOf(sym), j = i + dir;
+    if (i < 0 || j < 0 || j >= st.watch.length) return;
+    st.watch[i] = st.watch[j];
+    st.watch[j] = sym;
+    LS.set("szd.watch", st.watch);
+    if (st.tab !== "coach") renderTab(true);
+    if (st.current) renderSheet(true);
   }
 
   function toggleWatch(sym, add) {
@@ -1033,6 +1093,8 @@
       window.visualViewport.addEventListener("scroll", onVv);
     }
     $("#settings").addEventListener("click", e => {
+      const mv = e.target.closest("[data-mv]");
+      if (mv) { moveWatch(mv.dataset.s, Number(mv.dataset.mv)); renderSettings(); return; }
       const chip = e.target.closest("button[data-sym]");
       if (chip) { toggleWatch(chip.dataset.sym, false); renderSettings(); return; }
       const del = e.target.closest("[data-del]");

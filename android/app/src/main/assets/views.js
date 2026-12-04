@@ -36,6 +36,7 @@
         const calc = q && q.last ? G.closeCalc(p, q.last, mult, now) : null;
         const held = now - p.ts;
         const late = held >= cut * 60000;
+        const hit = G.stopHit(p, q);   // 止损价被打到了：这一行直接标出来，不用等顶部横幅
         if (st.closeId === p.id) {
           html += `<form class="row closing" data-form="close" data-id="${esc(p.id)}"><span class="muted small">${esc(name)}${p.dir === "long" ? "多" : "空"}平在</span>
             <input name="exit" autocomplete="off" inputmode="decimal" value="${q && q.last ? esc(String(q.last)) : ""}" placeholder="平仓价">
@@ -46,9 +47,9 @@
           ? `<div class="${cls(calc.pts)}">${calc.pts === 0 ? "0" : esc(sgnTxt(calc.pts))} 点</div>
              <div class="muted small ${cls(calc.yuan || 0)}">${calc.yuan === null ? "这个品种没有乘数，算不出金额" : esc(yuan(calc.yuan))}</div>`
           : '<div class="muted small">没有行情</div>';
-        html += `<div class="posrow${late ? " late" : ""}" data-id="${esc(p.id)}">
+        html += `<div class="posrow${late ? " late" : ""}${hit ? " hitstop" : ""}" data-id="${esc(p.id)}">
           <div class="l"><b>${esc(name)}</b><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span><span class="code">${p.lots || 1} 手 @${esc(p.price)}</span>
-            <div class="muted small">止损 ${p.stop ? esc(String(p.stop)) : "—"} · 已拿 <span class="elapsed${late ? " late" : ""}">${fmtDur(held)}</span></div></div>
+            <div class="muted small">${hit ? `<span class="stophit">止损价到了（${esc(String(p.stop))}）</span>` : "止损 " + (p.stop ? esc(String(p.stop)) : "—")} · 已拿 <span class="elapsed${late ? " late" : ""}">${fmtDur(held)}</span></div></div>
           <div class="r">${pnl}</div>
           <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
         </div>`;
@@ -62,6 +63,7 @@
         const sum = known.reduce((a, x) => a + x.yuan, 0);
         foot += (foot ? "；" : "") + `已了结 ${doneToday.length} 笔` + (known.length ? `，合计 <b class="${cls(sum)}">${esc(yuan(sum))}</b>（不含手续费）` : "");
       }
+      if (foot && (b.closed || []).length) foot += "；全部记录在「红线」页";
       if (foot) html += `<div class="muted small foot">${foot}</div>`;
       if (st.note) html += `<div class="small posnote">${esc(st.note)}</div>`;
       html += `</div>`;
@@ -120,6 +122,9 @@
       f.low = fmtPrice(q && q.low); f.lowCls = vs(q && q.low);
       f.vol = fmtWan(q && q.volume);
       f.oi = fmtWan(q && q.position);
+      // 这个品种有没有手里登记的单、有没有到价提醒：卡片名字旁边的小标记
+      f.posN = ((st.book && st.book.open) || []).filter(p => p.sym === sym).length;
+      f.alN = ((st.alerts || []).filter(a => a.sym === sym)).length;
       return f;
     }
 
@@ -128,7 +133,7 @@
       const active = S.domesticSessionActive(pfxOf(sym), st.data.night_close);
       return `<div class="card qcard${active ? "" : " idle"}" data-sym="${esc(sym)}">
         <div class="q1">
-          <div class="nm"><b data-f="name" class="${f.nameCls}">${esc(f.name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>
+          <div class="nm"><b data-f="name" class="${f.nameCls}">${esc(f.name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}<span class="mk pos" data-f="mkpos"${f.posN ? "" : " hidden"}>持仓</span><span class="mk al" data-f="mkal"${f.alN ? "" : " hidden"}>提醒</span></div>
           <div class="${f.pxCls}" data-f="pxwrap"><span data-f="last">${esc(f.last)}</span><small data-f="pct">${esc(f.pct)}</small></div>
         </div>
         <div class="row2">
@@ -287,6 +292,9 @@
         html += `</div>`;
       }
 
+      // 最近了结的单（手机上手动登记的）
+      html += closedBlock();
+
       // 开仓自检记录（只在本机）
       const logs = st.checks || [];
       if (logs.length) {
@@ -304,6 +312,35 @@
       html += `<div class="card muted small"><div class="cardtitle inherit">怎么判的</div>` +
         Object.keys(rules).map(k => `<div>${esc(rules[k])}</div>`).join("") + `</div>`;
       return html;
+    }
+
+    // ---------------------------------------------------------------- 最近了结的单
+
+    /** 手机上手动登记、已经平掉的单：逐笔列事实，上面给几个合计数。没有记录就整块不画 */
+    function closedBlock() {
+      const closed = (((st.book || {}).closed) || []).filter(c => c && c.ts && c.closeTs).slice().reverse();
+      if (!closed.length) return "";
+      const cut = redConst("hold_cut_min", 30);
+      const s = G.closedStats(closed, cut);
+      const time = ms => { const d = S.bjDate(ms); return String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0") + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+      const rows = closed.slice(0, 12).map(c => {
+        const min = Math.max(0, Math.round((c.closeTs - c.ts) / 60000));
+        const late = cut > 0 && min >= cut;
+        const b = G.stopOutcome(c);
+        const stopTxt = b === null ? "没写止损" : b > 0 ? `止损 ${esc(String(c.stop))}，离场价已过线 ${esc(String(b))} 点`
+          : b === 0 ? `正好平在止损价 ${esc(String(c.stop))} 上` : `止损线以内离场（止损 ${esc(String(c.stop))}）`;
+        return `<div class="closedrow${late ? " late" : ""}${b !== null && b > 0 ? " over" : ""}">
+          <div class="c1"><span class="ct">${time(c.closeTs)}</span><b>${esc(symName(c.sym))}</b><span class="chip ${c.dir === "long" ? "up" : "down"}">${c.dir === "long" ? "多" : "空"}</span>
+            <span class="code">${c.lots || 1} 手</span><span class="cpx">${esc(String(c.price))} → ${esc(String(c.closePrice))}</span>
+            <span class="cpts ${cls(c.pts)}">${c.pts === 0 ? "0" : esc(sgnTxt(c.pts))} 点</span>
+            <span class="cyuan ${cls(c.yuan || 0)}">${c.yuan === null || c.yuan === undefined ? "没有乘数，算不出金额" : esc(yuan(c.yuan))}</span></div>
+          <div class="c2 muted small">拿了 <span class="${late ? "late" : ""}">${min} 分钟</span>${late ? `（过你的 ${cut} 分钟线）` : ""} · ${stopTxt}</div>
+        </div>`;
+      }).join("");
+      return `<div class="card"><div class="cardtitle">最近了结的单 <span class="tag">手机上手动登记的，不是期货通的成交</span></div>
+        <div class="muted small">共 ${s.n} 笔${s.yuanN ? `，合计 <b class="${cls(s.yuanSum)}">${esc(yuan(s.yuanSum))}</b>（不含手续费${s.yuanN < s.n ? `；${s.n - s.yuanN} 笔没有乘数算不出` : ""}）` : ""}${s.avgMin !== null ? ` · 平均拿 ${s.avgMin} 分钟` : ""}；
+          拿过 ${cut} 分钟线的 ${s.lateN} 笔；写了止损的 ${s.stopN} 笔里 ${s.overN} 笔离场价已经过线。只是把你登记的数字数一遍，不是结论。</div>
+        ${rows}${closed.length > 12 ? '<div class="muted small center">只列最近 12 笔</div>' : ""}</div>`;
     }
 
     // ---------------------------------------------------------------- 开仓前自检
@@ -408,9 +445,19 @@
     const isDailyKind = p => p === "day" || p === "week" || p === "month";   // 日 / 周 / 月线用日线数据，其余用分钟线
 
     /**
+     * 多周期动能那一句怎么读。「同向」的口径和电脑版的「多周期共振」一致：5 / 15 / 30 分钟全同向，且 15 分钟那一下超过 0.08%
+     * （电脑版的自动模拟还要顺 5 日资金等条件才进场，这里只说刚走过的路）。纯函数，node 里也能测（test_views.js）。
+     */
+    function momentumRead(c5, c15, c30) {
+      if ([c5, c15, c30].some(v => v === null || v === undefined)) return "分钟线不够，算不出";
+      if (c5 > 0 && c15 > 0 && c30 > 0) return c15 > 0.08 ? "同向向上（电脑版：多周期共振）" : "都涨，但 15 分钟不到 0.08%";
+      if (c5 < 0 && c15 < 0 && c30 < 0) return c15 < -0.08 ? "同向向下（电脑版：多周期共振）" : "都跌，但 15 分钟不到 0.08%";
+      return "几个周期方向不一致";
+    }
+
+    /**
      * 图下面的多周期动能：最近 5 / 15 / 30 分钟各走了多少（引擎算的 chg5m / chg15m / chg30m）。
      * 零轴在中间，向右涨向左跌；满格取这三个里最大的那个（下限 0.3%），写在下面那一行。
-     * 只说刚走过的路——不下方向结论。
      */
     function momentumBlock(c) {
       const it = c.snap.intraday;
@@ -418,17 +465,14 @@
       const known = rows.filter(r => r[1] !== null && r[1] !== undefined);
       if (!known.length) return "";
       const scale = Math.max(0.3, ...known.map(r => Math.abs(r[1])));
-      const up = known.filter(r => r[1] > 0.08).length, down = known.filter(r => r[1] < -0.08).length;
-      const all = known.length === 3 ? "三个周期都" : "都";
-      const read = up === known.length ? all + "在涨" : down === known.length ? all + "在跌" : up && down ? "几个周期方向不一致" : "基本走平";
       return `<div class="mom">` + rows.map(r => {
         const v = r[1], dir = cls(v), w = v === null || v === undefined ? 0 : Math.min(50, Math.abs(v) / scale * 50);
         return `<div class="momcol"><div class="momlab"><span>${r[0]}</span><b class="${dir}">${esc(pctTxt(v))}</b></div>
           <div class="mtrack"><i class="${dir}" data-w="${w.toFixed(1)}"></i></div></div>`;
-      }).join("") + `<div class="momfoot muted small">${read} · 满格 ${esc(num(scale.toFixed(2)))}% · 刚走出来的，不是预判</div></div>`;
+      }).join("") + `<div class="momfoot muted small">${momentumRead(it.chg5m, it.chg15m, it.chg30m)} · 满格 ${esc(num(scale.toFixed(2)))}% · 不是预判</div></div>`;
     }
 
-    /** 走势图那块：周期切换（分时 / 1、5、15、30、60 分 / 日K / 周K / 月K）+ 图上方那行读数 + 画布 + 多周期动能。没有对应数据的周期按钮置灰 */
+    /** 走势图那块：周期切换（分时 / 1、5、15、30、60 分 / 日K / 周K / 月K）+ 画布 + 图下那行读数 + 多周期动能。没有对应数据的周期按钮置灰 */
     function chartCard() {
       const sym = st.current;
       const hasMin = !!(st.min[sym] && st.min[sym].rows && st.min[sym].rows.length > 2);
@@ -437,10 +481,11 @@
       if (!hasMin && !hasDay) return "";
       let period = (st.chart && st.chart.period) || "timeline";
       if (period !== "timeline" && !(isDailyKind(period) ? hasDay : hasMin)) period = "timeline";
+      // 读数放在画布下面：它有时一行、有时两行，放在上面的话画布会跟着上下跳，手指底下的图就错了位
       return `<div class="card chartcard"><div class="ptabs">${PERIODS.map(p => {
         const off = isDailyKind(p[0]) ? !hasDay : !hasMin;
         return `<button class="ptab${String(p[0]) === String(period) ? " on" : ""}" data-period="${p[0]}"${off ? " disabled" : ""}>${p[1]}</button>`;
-      }).join("")}</div><div class="chartinfo" id="chartInfo"></div><canvas class="chart" id="chart"></canvas>${c ? momentumBlock(c) : ""}</div>`;
+      }).join("")}</div><canvas class="chart" id="chart"></canvas><div class="chartinfo" id="chartInfo"></div>${c ? momentumBlock(c) : ""}</div>`;
     }
 
     const ALERT_HINT = "只在开着 App 时盯着（约 8 秒看一次行情），切到后台不会响。";
@@ -621,7 +666,7 @@
     return {
       redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus, movers: movers,
       signals: signals, redline: redline, sheet: sheet, sheetVolatile: sheetVolatile, chatMsg: chatMsg, mdLite: mdLite,
-      quickPrompts: quickPrompts, positionsCard: positionsCard, fmtDur: fmtDur, alertChips: alertChips,
+      quickPrompts: quickPrompts, positionsCard: positionsCard, fmtDur: fmtDur, alertChips: alertChips, momentumRead: momentumRead,
     };
   };
 })();

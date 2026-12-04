@@ -138,5 +138,24 @@ hits = G.priceAlertsHit(alerts, { MA0: q(89.5) });
 expect("跌到：现价低于提醒价", hits.some(x => x.id === "b") && !hits.some(x => x.id === "a"));
 expect("空列表 / 空行情不报", G.priceAlertsHit([], { MA0: q(1) }).length === 0 && G.priceAlertsHit(null, null).length === 0);
 
+// 14 止损判定（stopHit）与了结记录的事实数（closedStats / stopOutcome）
+expect("stopHit：多单现价等于止损算到、高一分不算", G.stopHit({ dir: "long", stop: 98 }, q(98)) && !G.stopHit({ dir: "long", stop: 98 }, q(98.01)));
+expect("stopHit：没写止损 / 没行情都不算", !G.stopHit({ dir: "long", stop: null }, q(1)) && !G.stopHit({ dir: "long", stop: 98 }, null) && !G.stopHit({ dir: "short", stop: 98 }, q(null)));
+// 三笔已了结：豆粕多 3240→3250 止损 3230（线内离场，+100 元，拿 12 分钟）；甲醇多 2400→2380 止损 2390（过线 10 点才平，-200 元，拿 47 分钟）；
+// 没乘数的品种（拿 31 分钟）；最后一笔还没平，不算
+const closed = [
+  { sym: "M0", dir: "long", ts: now - 12 * 60000, closeTs: now, closePrice: 3250, stop: 3230, yuan: 100, pts: 10 },
+  { sym: "MA0", dir: "long", ts: now - 47 * 60000, closeTs: now - 1000, closePrice: 2380, stop: 2390, yuan: -200, pts: -20 },
+  { sym: "ZZ9", dir: "short", ts: now - 31 * 60000, closeTs: now - 2000, closePrice: 5, stop: null, yuan: null, pts: 5 },
+  { sym: "V0", dir: "short", ts: now - 5 * 60000 },
+];
+let cs = G.closedStats(closed, 30);
+expect("了结：只数已平的，金额只算有乘数的品种", cs.n === 3 && cs.yuanN === 2 && cs.yuanSum === -100 && cs.winN === 1, JSON.stringify(cs));
+expect("了结：平均拿 30 分钟，拿过线的 2 笔", cs.avgMin === 30 && cs.lateN === 2, JSON.stringify(cs));
+expect("了结：写了止损的 2 笔里 1 笔离场价过线", cs.stopN === 2 && cs.overN === 1, JSON.stringify(cs));
+expect("离场价相对止损线：线内为负、过线为正、没写为止", G.stopOutcome(closed[0]) === -20 && G.stopOutcome(closed[1]) === 10 && G.stopOutcome(closed[2]) === null);
+expect("空单：平仓价高于止损才是过线", G.stopOutcome({ dir: "short", stop: 100, closePrice: 103 }) === 3 && G.stopOutcome({ dir: "short", stop: 100, closePrice: 97 }) === -3);
+expect("空清单 / 没设时间线", G.closedStats([], 30).n === 0 && G.closedStats(null, 0).avgMin === null);
+
 console.log(fails ? `\n${fails} 条没过` : "\n自检逻辑全部通过");
 process.exit(fails ? 1 : 0);

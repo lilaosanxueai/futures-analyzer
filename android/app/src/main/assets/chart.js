@@ -17,6 +17,11 @@
   const PRICE_LINE = "#93c5fd", AVG_LINE = "#fbbf24", OI_LINE = "#a78bfa";
   const DAY = 86400000, BJ = 8 * 3600000;
   const MIN_BAR_W = 2, MAX_BAR_W = 28, DEF_BAR_W = 8;
+  // 图上的标线：开仓价 / 止损价（手里登记的单）、到价提醒价。颜色都避开蜡烛和均线的红绿黄蓝紫橙
+  const LEVEL_COLOR = { entry: "#2dd4bf", stop: "#f8fafc", alert: "#f472b6" };
+  const LEVEL_DASH = { entry: [6, 3], stop: [2, 3], alert: [4, 4] };
+  const LEVEL_TEXT = { stop: "#0b1220" };   // 标签底色是白的时候字用深色
+  const LEVEL_GAP = 16;                     // 两个标签之间至少隔这么多像素
 
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const pad2 = n => (n < 10 ? "0" : "") + n;
@@ -258,6 +263,25 @@
     return b.pstart !== undefined && b.pstart !== b.end ? dayLabel(b.pstart) + "~" + dayLabel(b.end) : dayLabel(b.end);
   }
 
+  /**
+   * 图上的标线摆在哪里：只留落在当前价格范围 [lo, hi] 里的；标签默认贴着线（y 是线的高度），
+   * 两根线离得太近时把标签错开——先从上往下推开，推到底部之外了再从下往上顶回来。纯函数，方便测。
+   */
+  function layoutLevels(levels, y, lo, hi, top, bottom) {
+    const out = [];
+    for (const lv of levels || []) {
+      if (!lv || !(lv.price > 0) || lv.price < lo || lv.price > hi) continue;
+      out.push({ level: lv, y: y(lv.price) });
+    }
+    out.sort((a, b) => a.y - b.y);
+    for (let i = 1; i < out.length; i++) if (out[i].y - out[i - 1].y < LEVEL_GAP) out[i].y = out[i - 1].y + LEVEL_GAP;
+    for (let i = out.length - 1; i >= 0; i--) {
+      const limit = i === out.length - 1 ? bottom : out[i + 1].y - LEVEL_GAP;
+      if (out[i].y > limit) out[i].y = limit;
+    }
+    return out;
+  }
+
   /** 这一天分时图的「昨结」：日线里该交易日之前最后一根的结算价；找不到就用行情里的昨结 */
   function settleFor(tday, daily, fallback) {
     let best = null, settle = null;
@@ -292,7 +316,7 @@
     const h = hooks || {};
     const g = canvas.getContext("2d");
     const st = { period: "timeline", minute: null, daily: null, quote: null, prefix: "", nightClose: null,
-      bars: [], mas: [], tl: null, settle: null, dec: 1, barW: DEF_BAR_W, offset: 0, cross: -1, crossY: 0, raf: 0, W: 0, H: 0, dpr: 0 };
+      bars: [], mas: [], tl: null, settle: null, dec: 1, barW: DEF_BAR_W, offset: 0, cross: -1, crossY: 0, raf: 0, W: 0, H: 0, dpr: 0, levels: [] };
 
     // ---- 准备数据
     function prepare() {
@@ -328,14 +352,14 @@
       font(px || 10, bold); g.fillStyle = color; g.textAlign = align || "left"; g.textBaseline = "middle";
       g.fillText(s, x, y);
     }
-    /** 带底色的小标签（十字光标上的价格 / 时间、最新价） */
-    function box(cx, cy, txt, bg, align) {
+    /** 带底色的小标签（十字光标上的价格 / 时间、最新价、标线）。fg 不传就是白字 */
+    function box(cx, cy, txt, bg, align, fg) {
       font(10, true);
       const w = g.measureText(txt).width + 8, hh = 15;
       const x = align === "right" ? cx - w : align === "center" ? cx - w / 2 : cx;
       const y = clamp(cy - hh / 2, 0, st.H - hh);
       g.fillStyle = bg; g.fillRect(Math.round(x), Math.round(y), Math.round(w), hh);
-      text(txt, x + w / 2, y + hh / 2 + 0.5, "#fff", "center", 10, true);
+      text(txt, x + w / 2, y + hh / 2 + 0.5, fg || "#fff", "center", 10, true);
     }
 
     function resize() {
@@ -392,6 +416,18 @@
       }
     }
 
+    /** 标线：开仓价 / 止损价 / 到价提醒价（数据由 app.js 给）。只画落在当前价格范围里的，标签贴着图左缘 */
+    function drawLevels(y, lo, hi, plotL, plotR, top, bottom) {
+      if (!st.levels.length) return;
+      for (const it of layoutLevels(st.levels, y, lo, hi, top + 8, bottom - 8)) {
+        const lv = it.level, col = LEVEL_COLOR[lv.kind] || CROSS, ly = Math.round(y(lv.price)) + 0.5;
+        g.strokeStyle = col; g.lineWidth = lv.kind === "stop" ? 1.5 : 1; g.setLineDash(LEVEL_DASH[lv.kind] || [4, 3]);
+        g.beginPath(); g.moveTo(plotL, ly); g.lineTo(plotR, ly); g.stroke();
+        g.setLineDash([]); g.lineWidth = 1;
+        box(plotL + 2, it.y, lv.label, col, "left", LEVEL_TEXT[lv.kind] || "#fff");
+      }
+    }
+
     // ---- 分时
     function drawTimeline() {
       const d = st.tl;
@@ -441,6 +477,7 @@
       }
       poly(d.close, PRICE_LINE, 1.5);
       poly(d.avg, AVG_LINE, 1);
+      drawLevels(y, settle - dev, settle + dev, a.plotL, a.plotR, a.T, a.volTop - a.GAP);
 
       // 成交量 + 持仓
       const xs = [], vols = [], dirs = [], ois = [];
@@ -535,6 +572,7 @@
         }
         g.stroke();
       }
+      drawLevels(y, lo, hi, a.plotL, a.plotR, a.T, a.T + a.priceH);
       volumePane(a, xs, vols, dirs, ois);
       const lastBar = bars[v.end - 1];
       text("量 " + fmtWan(lastBar.volume), a.plotL + 2, a.volTop + 7, AXIS, "left", 9.5);
@@ -666,6 +704,7 @@
         st.quote = spec.quote || null;
         st.prefix = spec.prefix;
         st.nightClose = spec.nightClose === undefined ? null : spec.nightClose;
+        st.levels = Array.isArray(spec.levels) ? spec.levels : [];
         st.tl = null;
         prepare();
         if (st.period !== "timeline" && st.cross >= st.bars.length) st.cross = -1;
@@ -721,6 +760,7 @@
     fmtPct: fmtPct,
     barTime: barTime,
     fullTime: fullTime,
+    layoutLevels: layoutLevels,
     mount: mount,
   };
 });

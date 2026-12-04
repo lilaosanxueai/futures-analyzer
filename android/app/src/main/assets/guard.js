@@ -56,6 +56,40 @@
     return r && (r.flaws || []).filter(f => f.name === name)[0] || null;
   }
 
+  /** 止损价被打到没有：没写止损价、没有行情都不算。多单现价 ≤ 止损、空单现价 ≥ 止损（等于也算到） */
+  function stopHit(p, q) {
+    if (!p || !(p.stop > 0) || !q || q.last === null || q.last === undefined) return false;
+    return p.dir === "long" ? q.last <= p.stop : q.last >= p.stop;
+  }
+
+  /**
+   * 一笔已了结的单，离场价相对止损线怎么样。没写止损 → null；
+   * 返回「穿出止损线多少点」：小于 0 是还没到线就走了，等于 0 是正好平在止损价上，大于 0 是过了线才平。
+   */
+  function stopOutcome(c) {
+    if (!c || !(c.stop > 0) || !(c.closePrice > 0)) return null;
+    return E.pyRound(c.dir === "long" ? c.stop - c.closePrice : c.closePrice - c.stop, 2);
+  }
+
+  /**
+   * 手动了结记录的几个事实数：笔数、金额合计（只算有乘数的品种，不含手续费）、赢的笔数、平均拿几分钟、
+   * 拿过时间线的笔数、写了止损的笔数里离场价已经过线的笔数。只是把他自己登记的数字数一数，不下结论。
+   */
+  function closedStats(closed, cutMin) {
+    const rows = (closed || []).filter(c => c && c.ts && c.closeTs);
+    let yuanSum = 0, yuanN = 0, winN = 0, minSum = 0, lateN = 0, stopN = 0, overN = 0;
+    for (const c of rows) {
+      if (c.yuan !== null && c.yuan !== undefined) { yuanSum += c.yuan; yuanN++; if (c.yuan > 0) winN++; }
+      const min = Math.max(0, (c.closeTs - c.ts) / 60000);
+      minSum += min;
+      if (cutMin > 0 && min >= cutMin) lateN++;
+      const b = stopOutcome(c);
+      if (b !== null) { stopN++; if (b > 0) overN++; }
+    }
+    return { n: rows.length, yuanSum: E.pyRound(yuanSum, 1), yuanN: yuanN, winN: winN,
+      avgMin: rows.length ? Math.round(minSum / rows.length) : null, lateN: lateN, stopN: stopN, overN: overN };
+  }
+
   /**
    * 持仓提醒：止损价被打到、拿过时限、同向叠满、今天开到上限。每条都带着对应那条过了统计检验的结论原文。
    * 传了 quotes 才判「止损价到了」（现价穿过登记时写的止损价：多单 ≤ 止损，空单 ≥ 止损）——它排在最前面。
@@ -70,14 +104,10 @@
     const name = sym => (nameOf ? nameOf(sym) : sym);
     const dirTxt = p => (p.dir === "long" ? "多单" : "空单");
     for (const p of open) {
-      if (!(p.stop > 0) || !quotes) continue;
-      const q = quotes[p.sym];
-      if (!q || q.last === null || q.last === undefined) continue;
-      if (p.dir === "long" ? q.last <= p.stop : q.last >= p.stop) {
-        out.push({ level: "red", kind: "stop", id: p.id, sym: p.sym,
-          text: `${name(p.sym)}${dirTxt(p)}的止损价到了：现价 ${q.last}，你登记的止损 ${p.stop}`,
-          detail: "这是你开仓时自己写的价。手机挡不住下单，到线离场要你自己动手" });
-      }
+      if (!quotes || !stopHit(p, quotes[p.sym])) continue;
+      out.push({ level: "red", kind: "stop", id: p.id, sym: p.sym,
+        text: `${name(p.sym)}${dirTxt(p)}的止损价到了：现价 ${quotes[p.sym].last}，你登记的止损 ${p.stop}`,
+        detail: "这是你开仓时自己写的价。手机挡不住下单，到线离场要你自己动手" });
     }
     for (const p of open) {
       const min = (nowMs - p.ts) / 60000;
@@ -286,5 +316,6 @@
     return { items: items, red: red, yellow: yellow, verdict: verdict, summary: summary };
   }
 
-  return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit };
+  return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit,
+    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats };
 });

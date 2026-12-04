@@ -112,6 +112,10 @@ h3 { margin: 14px 0 6px; font-size: 14px; color: var(--muted); font-weight: 600;
 .badge.stop { background: var(--stop); color: #fff; }
 .badge.warn { background: var(--warn); color: #1a1a1a; }
 .badge.ban { background: #3b1118; color: #fca5a5; border: 1px solid #7f1d1d; }
+/* 行情卡名字旁的小标记：这个品种有手里登记的单 / 有到价提醒 */
+.mk { font-size: 10.5px; padding: 0 6px; border-radius: 6px; font-weight: 700; line-height: 17px; vertical-align: 1px; }
+.mk.pos { background: #134e4a; color: #5eead4; }
+.mk.al { background: #3b0764; color: #f0abfc; }
 .chip { font-size: 13px; font-weight: 700; padding: 2px 10px; border-radius: 999px; background: var(--card2); }
 .chip.up { background: #3b1118; color: #ff8fa3; }
 .chip.down { background: #0f3a2d; color: #6ee7b7; }
@@ -163,10 +167,11 @@ h3 { margin: 14px 0 6px; font-size: 14px; color: var(--muted); font-weight: 600;
 .ptabs { display: flex; gap: 3px; }
 .ptab { flex: 1; padding: 4px 0; font-size: 12px; border-radius: 8px; min-height: 30px; white-space: nowrap; overflow: hidden; }
 .ptab.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-.chartinfo { font-size: 11px; color: #c9d6ee; min-height: 17px; line-height: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+/* 图下面那行读数固定两行高：有时一行（均线值）、有时两行（十字光标），高度不变下面的东西才不会上下跳 */
+.chartinfo { font-size: 11px; color: #c9d6ee; height: 38px; padding-top: 4px; line-height: 17px; white-space: pre-line; overflow: hidden; font-variant-numeric: tabular-nums; }
 .chartinfo .ma { margin-right: 9px; }
 .ma5 { color: #facc15; } .ma10 { color: #60a5fa; } .ma20 { color: #c084fc; } .ma60 { color: #fb923c; }
-canvas.chart { display: block; width: 100%; height: clamp(220px, 36vh, 320px); touch-action: none; }
+canvas.chart { display: block; width: 100%; height: clamp(203px, 34vh, 303px); touch-action: none; }
 /* 图下面的多周期动能：零轴在中间，向右涨向左跌；满格是三个周期里最大的那个（写在下面那行） */
 .mom { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 10px; margin-top: 4px; padding: 6px 4px 4px; border-top: 1px solid var(--line); }
 .momlab { display: flex; justify-content: space-between; gap: 4px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -176,7 +181,7 @@ canvas.chart { display: block; width: 100%; height: clamp(220px, 36vh, 320px); t
 .mtrack i.up { left: 50%; background: var(--up); }
 .mtrack i.down { right: 50%; background: var(--down); }
 .mtrack i.flat { display: none; }
-.momfoot { grid-column: 1 / -1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.momfoot { grid-column: 1 / -1; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* 到价提醒：走势图下面那一行 */
 .alertbar { margin: 0 2px 10px; }
 .alertbar .row { margin: 0; }
@@ -240,6 +245,11 @@ ul.plain li { margin: 3px 0; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chipbtn { border-radius: 999px; }
 .chipbtn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+/* 设置里的自选顺序：一条可以横向滑动的胶囊，每个带上下箭头 */
+.orderwrap { margin: 6px 0 2px; }
+.orderstrip { display: flex; gap: 8px; overflow-x: auto; padding: 6px 0 2px; scrollbar-width: none; }
+.orderchip { flex: 0 0 auto; display: inline-flex; align-items: center; padding-left: 10px; border-radius: 999px; background: var(--card2); font-size: 13.5px; white-space: nowrap; }
+.orderchip button { border: 0; background: transparent; padding: 0 9px; min-height: 34px; font-size: 15px; color: var(--fg); border-radius: 0; }
 /* 开关行（设置里的「屏幕常亮」） */
 .switchrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0 2px; cursor: pointer; }
 .switchrow b { display: block; font-size: 14.5px; }
@@ -302,7 +312,19 @@ body.kb main { padding-bottom: 12px; }
 .posrow .l { flex: 1; min-width: 0; }
 .posrow .r { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
 .posrow.late { background: linear-gradient(90deg, rgba(239, 68, 68, .14), transparent 70%); }
+.posrow.hitstop { background: linear-gradient(90deg, rgba(239, 68, 68, .26), transparent 80%); }   /* 止损价被打到的单：这一行更红一点 */
+.stophit { color: #fff; background: var(--stop); padding: 0 6px; border-radius: 5px; font-weight: 700; }
 .elapsed.late { color: var(--stop); font-weight: 700; }
+/* 红线页：最近了结的单 */
+.closedrow { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.closedrow:last-child { border-bottom: 0; }
+.closedrow.over { box-shadow: inset 3px 0 0 var(--stop); padding-left: 8px; }   /* 离场价已经过止损线的：左边一道红 */
+.closedrow .c1 { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.closedrow .ct { color: var(--muted); font-size: 12px; }
+.closedrow .chip { font-size: 11px; padding: 0 7px; }
+.closedrow .cpts, .closedrow .cyuan { font-weight: 700; }
+.closedrow .c2 { margin-top: 2px; }
+.closedrow .c2 .late { color: var(--stop); font-weight: 700; }
 .card .foot { margin-top: 6px; padding-top: 8px; border-top: 1px dashed var(--line); }
 .card .posnote { color: #bbf7d0; margin-top: 6px; }
 .closing input { max-width: 130px; }
