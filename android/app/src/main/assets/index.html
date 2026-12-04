@@ -63,8 +63,9 @@
 <section id="settings" class="modal" hidden>
   <div class="modalbox">
     <h2>设置</h2>
-    <h3>自选品种</h3>
-    <div id="watchChips" class="chips"></div>
+      <h3>自选品种</h3>
+      <input id="symSearch" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" placeholder="搜品种：中文名、拼音（jc / jiaochun）或代码" aria-label="搜品种">
+      <div id="watchChips" class="chips"></div>
     <form id="addForm" class="row">
       <input id="customSym" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done" placeholder="其它代码，如 CU0、IF2606">
       <button type="submit">添加</button>
@@ -90,6 +91,7 @@
 <script src="engine.js"></script>
 <script src="sources.js"></script>
 <script src="guard.js"></script>
+<script src="chart.js"></script>
 <script src="views.js"></script>
 <script src="app.js"></script>
 </body>

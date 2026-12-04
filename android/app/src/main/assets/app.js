@@ -61,6 +61,7 @@
     daily: LS.get("szd.daily", {}) || {},  // sym → { rows, ts }（落到本地，下次启动先用旧的）
     intl: [], intlTs: 0,
     tab: "market", current: null,
+    chart: { period: (LS.get("szd.chart", null) || {}).period || "timeline" },   // 走势图的周期（跨启动记住）；缩放和平移只在这次运行里沿用
     hint: LS.get("szd.hint", 0) !== 1,     // 第一次用的那句提示（点「知道了」后不再出现）
     check: null, checkResult: null,      // 品种页里的开仓自检表单与结果
     checks: LS.get("szd.checks", []) || [],   // 自检记录（只在本机）
@@ -73,9 +74,13 @@
 
   const helpers = () => ({
     st, S, G: window.SzdGuard, esc, cls, fmtPrice, pctTxt, num, yuan, pfxOf, dirChip,
+    fmtWan: window.SzdChart ? window.SzdChart.fmtWan : v => String(v === null || v === undefined ? "--" : v),
     symName: sym => { const q = st.quotes[sym]; return (q && q.name) || st.data.prefix_cn[pfxOf(sym)] || sym; },
     verdictOf: sym => { const s = st.redline && st.redline.symbols; return s ? (s[sym] || s[pfxOf(sym) + "0"] || null) : null; },
   });
+
+  /** 核心品种的主连代码：行情页的「市场概览」用它们的涨跌榜，所以每次连行情一起拉 */
+  const coreList = () => (st.data && st.data.core_varieties || []).map(p => p + "0");
 
   // ---------------------------------------------------------------- 网络：一律走 /proxy
 
@@ -113,21 +118,35 @@
     return r.text;
   }
 
-  async function refreshQuotes(force) {
-    if (!st.watch.length) return;
-    if (!force && Date.now() - (st.qTs || st.qTry) < 4000) return;
+  let quoteReq = null;   // 正在路上的行情请求。并发的调用方共用它、都等它回来——
+  // 不能「看到有请求在发就直接返回」：那样后面的品种会拿着还没到货的空行情往下走，误报「没有实时行情」
+
+  function refreshQuotes(force) {
+    if (quoteReq) return quoteReq;
+    // 自选 + 核心品种一次请求拉完（新浪支持批量，多十几个代码几乎不增加流量）
+    const want = st.watch.slice();
+    for (const s of coreList()) if (!want.includes(s)) want.push(s);
+    if (!want.length) return Promise.resolve();
+    // 4 秒内刚拿到过行情就不重复拉；从没拿到过（启动时断网）按上一次尝试的时间节流，免得空转
+    if (!force && Date.now() - (st.qTs || st.qTry) < 4000) return Promise.resolve();
     st.qTry = Date.now();
-    try {
-      const q = S.parseHq(await sinaText(S.HQ_URL + st.watch.map(s => "nf_" + s).join(",")));
-      if (!Object.keys(q).length) throw new Error("接口没有返回数据");
-      st.quotes = Object.assign({}, q);
-      st.qTs = Date.now();
-      const missing = st.watch.filter(s => !q[s]);
-      st.qMissing = missing;
-      st.qErr = missing.length ? missing.join("、") + " 没有行情（代码可能不对）" : "";
-    } catch (e) {
-      st.qErr = "行情获取失败：" + errText(e);
-    }
+    quoteReq = (async () => {
+      try {
+        const q = S.parseHq(await sinaText(S.HQ_URL + want.map(s => "nf_" + s).join(",")));
+        if (!Object.keys(q).length) throw new Error("接口没有返回数据");
+        st.quotes = Object.assign({}, q);
+        st.qTs = Date.now();
+        // 「代码可能不对」只针对自选：核心品种里个别没有行情的不算用户的错
+        const missing = st.watch.filter(s => !q[s]);
+        st.qMissing = missing;
+        st.qErr = missing.length ? missing.join("、") + " 没有行情（代码可能不对）" : "";
+      } catch (e) {
+        st.qErr = "行情获取失败：" + errText(e);
+      } finally {
+        quoteReq = null;
+      }
+    })();
+    return quoteReq;
   }
 
   async function getDaily(sym, force) {
@@ -200,9 +219,13 @@
     return rounds.reduce((p, next) => p.then(next), Promise.resolve());
   }
 
-  /** 算失败的品种隔多久再试：盘面在动时 1 分钟，收盘后 5 分钟 */
-  function failWait() {
-    return S.isTradingTime() ? 60000 : 300000;
+  /**
+   * 算失败的品种隔多久再试。从没算出来过的（刚启动、网络慢）等短一点，别让页面一直停在「分析中」；
+   * 以前算出来过的等长一点——页面上还留着上一次的结果。
+   */
+  function failWait(sym) {
+    if (S.isTradingTime()) return st.snaps[sym] ? 60000 : 10000;
+    return st.snaps[sym] ? 300000 : 30000;
   }
 
   /** 把一次失败记下来：页面显示原因，并且隔一会儿再去试。不记的话 ensureStale 会立刻重试 → 失败 → 重绘 → 再重试，整条链不让出主线程，页面直接卡死 */
@@ -211,14 +234,18 @@
     st.snapFail[sym] = Date.now();
   }
 
+  const queued = {};   // 已经排进某一批后台补算的品种（renderTab 每次都会调 ensureStale，别让同一个品种被起跑两次）
+
   /** 自选里快照过期的，后台补算一遍再刷新当前页（盘面在动时 2 分钟，收盘后半小时）。刚失败的先放着，到点再试 */
   function ensureStale() {
     const now = Date.now(), limit = S.isTradingTime() ? 120000 : 30 * 60000;
-    const stale = st.watch.filter(s => !st.busy[s] && !(st.snapFail[s] && now - st.snapFail[s] < failWait()) &&
+    const stale = st.watch.filter(s => !st.busy[s] && !queued[s] && !(st.snapFail[s] && now - st.snapFail[s] < failWait(s)) &&
       (!st.snaps[s] || now - st.snaps[s].ts > limit));
     if (!stale.length) return;
+    for (const s of stale) queued[s] = true;
     inBatches(stale, 3, s => ensureSnap(s).catch(e => { noteFail(s, e); return null; }))
-      .then(() => { if (st.data) { renderTab(); if (st.current) renderSheet(); } });
+      .then(() => { if (st.data) { renderTab(); if (st.current) renderSheet(); } })
+      .then(() => { for (const s of stale) delete queued[s]; });
   }
 
   // ---------------------------------------------------------------- DeepSeek
@@ -425,10 +452,15 @@
       if (force !== true && el._html !== undefined && touching()) { deferRender(); return; }
       el.innerHTML = html;
       el._hint = hintOn();
+      const mv = $("#movers");
+      if (mv) mv._html = st.V.movers();
       el.querySelectorAll(".qcard").forEach(markCard);
     } else {
       for (const s of st.watch) patchCard(el.querySelector('.qcard[data-sym="' + s + '"]'), s);
       setText(el.querySelector('[data-f="status"]'), st.V.marketStatus());
+      // 市场概览的排序每次都在变：手指按着的时候不动它（免得点下去的那个品种被换掉），其它时候直接换内容
+      const mv = $("#movers");
+      if (mv && !touching()) { const m = st.V.movers(); if (mv._html !== m) { mv.innerHTML = m; mv._html = m; } }
     }
     el._html = html;
   }
@@ -439,17 +471,40 @@
     c._snap = !!st.snaps[c.dataset.sym];
   }
 
+  /** 改卡片上一个带 data-f 的字段：文字和 class 一起对齐（传 undefined 表示不动 class） */
+  function setField(card, name, text, cls) {
+    const n = card.querySelector('[data-f="' + name + '"]');
+    if (!n) return;
+    if (n.textContent !== text) n.textContent = text;
+    if (cls !== undefined && n.className !== cls) n.className = cls;
+  }
+
   function patchCard(card, sym) {
     if (!card) return;
     const f = st.V.marketFields(sym);
     card.classList.toggle("idle", !S.domesticSessionActive(pfxOf(sym), st.data.night_close));
-    setText(card.querySelector('[data-f="name"]'), f.name);
-    setText(card.querySelector('[data-f="last"]'), f.last);
-    setText(card.querySelector('[data-f="pct"]'), f.pct);
-    setText(card.querySelector('[data-f="cap"]'), f.cap);
-    setText(card.querySelector('[data-f="pct60"]'), f.pct60Txt);
+    setField(card, "name", f.name, f.nameCls);
+    setField(card, "cap", f.cap);
+    setField(card, "pct", f.pct);
+    setField(card, "pct60", f.pct60Txt);
+    setField(card, "open", f.open, f.openCls);
+    setField(card, "high", f.high, f.highCls);
+    setField(card, "low", f.low, f.lowCls);
+    setField(card, "vol", f.vol);
+    setField(card, "oi", f.oi);
     const w = card.querySelector('[data-f="pxwrap"]');
     if (w && w.className !== f.pxCls) w.className = f.pxCls;
+    // 最新价变了就闪一下底的（涨红跌绿），像主流行情软件那样一眼看到哪个在动
+    const lastEl = card.querySelector('[data-f="last"]');
+    if (lastEl && lastEl.textContent !== f.last) {
+      const was = Number(lastEl.textContent), now = Number(f.last);
+      lastEl.textContent = f.last;
+      if (w && isFinite(was) && isFinite(now) && now !== was) {
+        w.classList.remove("flash-up", "flash-down");
+        void w.offsetWidth;   // 逼浏览器重新开始动画
+        w.classList.add(now > was ? "flash-up" : "flash-down");
+      }
+    }
     const chip = card.querySelector('[data-f="chip"]');
     if (chip && chip.innerHTML !== f.chip) chip.innerHTML = f.chip;
     const bar = card.querySelector(".pos i");
@@ -523,8 +578,7 @@
     el._key = key;
     applyWidths(el);
     el.scrollTop = y;
-    const cv = $("#chart");
-    if (cv && st.snaps[st.current]) drawChart(cv, st.snaps[st.current].daily);
+    mountChart();
     // 切换条把当前品种滚到中间
     const on = el.querySelector(".symtab.on"), box = on && on.parentElement;
     if (box) { const x = on.offsetLeft - box.clientWidth / 2 + on.offsetWidth / 2; if (Math.abs(box.scrollLeft - x) > 2) box.scrollLeft = x; }
@@ -543,6 +597,14 @@
       setText(n, e.text);
       n.classList.toggle("late", e.late);
     });
+    // 图下面那排关键数字 + 走势图（最新价、昨结变了图要跟着重画）
+    v.grid.forEach(c => {
+      const n = $("#sheet").querySelector('[data-f="' + c.f + '"]');
+      if (!n) return;
+      setText(n, c.text);
+      n.className = "v " + c.cls;
+    });
+    updateChartData();
   }
 
   /** 跑一遍开仓前自检，并把这次记到本机记录里 */
@@ -644,51 +706,48 @@
     buzz(30);
   }
 
-  function drawChart(cv, daily) {
-    const rows = (daily || []).slice(-120).filter(r => r.close > 0);
-    const dpr = window.devicePixelRatio || 1;
-    const W = cv.parentElement.clientWidth - 24 || 320, H = 150;
-    cv.width = Math.round(W * dpr);
-    cv.height = Math.round(H * dpr);
-    cv.style.width = W + "px";
-    cv.style.height = H + "px";
-    const g = cv.getContext("2d");
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, W, H);
-    if (rows.length < 2) return;
-    let lo = Infinity, hi = -Infinity;
-    for (const r of rows) { lo = Math.min(lo, r.low); hi = Math.max(hi, r.high); }
-    const pad = (hi - lo) * 0.08 || 1;
-    lo -= pad; hi += pad;
-    const X = i => 4 + i * (W - 8) / (rows.length - 1);
-    const Y = v => H - 6 - (v - lo) / (hi - lo) * (H - 12);
-    // 60 日区间底色
-    const w60 = rows.slice(-60);
-    const lo60 = Math.min.apply(null, w60.map(r => r.close)), hi60 = Math.max.apply(null, w60.map(r => r.close));
-    const x0 = X(rows.length - w60.length);
-    g.fillStyle = "rgba(59,130,246,0.12)";
-    g.fillRect(x0, Y(hi60), X(rows.length - 1) - x0, Y(lo60) - Y(hi60));
-    // 20 日中枢
-    const ma = st.snaps[st.current] && st.snaps[st.current].snap.trend.ma20;
-    if (ma) {
-      g.strokeStyle = "rgba(142,162,196,0.7)";
-      g.setLineDash([4, 4]);
-      g.beginPath(); g.moveTo(4, Y(ma)); g.lineTo(W - 4, Y(ma)); g.stroke();
-      g.setLineDash([]);
+  // ---- 走势图（分时 / K 线）：画法和手势都在 chart.js，这里只负责喂数据和图上方那行读数
+  let chartCtl = null;
+
+  /** 页面重建后把画布重新交给 chart.js（周期和缩放从 st.chart 恢复） */
+  function mountChart() {
+    const cv = $("#chart");
+    if (!cv || !window.SzdChart) { chartCtl = null; return; }
+    if (chartCtl) chartCtl.destroy();
+    chartCtl = window.SzdChart.mount(cv, { onInfo: showChartInfo, buzz: buzz });
+    chartCtl.restore(st.chart);
+    const hasMin = !!(st.min[st.current] && st.min[st.current].rows && st.min[st.current].rows.length > 2);
+    if (st.chart.period !== "timeline" && st.chart.period !== "day" && !hasMin) chartCtl.setPeriod("timeline");
+    updateChartData();
+  }
+
+  /** 把当前品种的分钟线、日线、行情交给走势图（每次刷新行情后调一次） */
+  function updateChartData() {
+    if (!chartCtl || !st.current) return;
+    const pfx = pfxOf(st.current), m = st.min[st.current], c = st.snaps[st.current];
+    chartCtl.setData({ prefix: pfx, nightClose: S.nightCloseMin(pfx, st.data.night_close), minute: m ? m.rows : null,
+      daily: c ? c.daily : null, quote: st.quotes[st.current] || null });
+    st.chart = chartCtl.save();
+  }
+
+  /** 图上方那行：有十字光标时读那一根的数，没有时 K 线显示均线值、分时显示这是哪一天 */
+  function showChartInfo(info) {
+    const el = $("#chartInfo");
+    if (!el) return;
+    if (!info) { el.textContent = ""; return; }
+    const C = window.SzdChart;
+    const dec = C.decimalsOf(st.quotes[st.current] && st.quotes[st.current].last);
+    if (info.type === "legend") {
+      el.innerHTML = [5, 10, 20, 60].map(n => `<span class="ma ma${n}">MA${n} ${C.fmtP(info.ma[n], dec)}</span>`).join("");
+    } else if (info.type === "tlhead") {
+      el.textContent = info.time + " 分时" + (info.settle !== null && info.settle !== undefined ? " · 昨结 " + C.fmtP(info.settle, dec) : "");
+    } else if (info.type === "timeline") {
+      el.textContent = info.time + "  价 " + C.fmtP(info.price, dec) + "  均价 " + C.fmtP(info.avg, dec) + "  " + C.fmtPct(info.pct) +
+        "  量 " + C.fmtWan(info.vol) + "  仓 " + C.fmtWan(info.oi);
+    } else {
+      el.textContent = info.time + "  开 " + C.fmtP(info.open, dec) + "  高 " + C.fmtP(info.high, dec) + "  低 " + C.fmtP(info.low, dec) +
+        "  收 " + C.fmtP(info.close, dec) + "  " + C.fmtPct(info.pct) + "  量 " + C.fmtWan(info.vol) + "  仓 " + C.fmtWan(info.oi);
     }
-    // 收盘价 + 面积
-    g.beginPath();
-    rows.forEach((r, i) => { if (i) g.lineTo(X(i), Y(r.close)); else g.moveTo(X(i), Y(r.close)); });
-    g.strokeStyle = "#60a5fa"; g.lineWidth = 1.6; g.stroke();
-    g.lineTo(X(rows.length - 1), H); g.lineTo(X(0), H); g.closePath();
-    const grad = g.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, "rgba(96,165,250,0.28)"); grad.addColorStop(1, "rgba(96,165,250,0)");
-    g.fillStyle = grad; g.fill();
-    g.fillStyle = "#fff";
-    g.beginPath(); g.arc(X(rows.length - 1), Y(rows[rows.length - 1].close), 3, 0, Math.PI * 2); g.fill();
-    g.fillStyle = "#8ea2c4"; g.font = "11px sans-serif"; g.textAlign = "left";
-    g.fillText(fmtPrice(hi - pad), 6, 12);
-    g.fillText(fmtPrice(lo + pad), 6, H - 8);
   }
 
   // ---- 教练
@@ -738,11 +797,25 @@
     history.pushState({ settings: 1 }, "");
   }
 
+  /**
+   * 设置里的自选列表：按搜索框过滤品种目录（中文名 / 拼音首字母 / 全拼 / 代码），核心品种排在前面。
+   * 手动添加的、不在目录里的代码也列出来。搜索框是空的就全列。
+   */
   function renderSettings() {
-    const all = Array.from(new Set(st.data.core_varieties.map(p => p + "0").concat(st.watch)));
-    $("#watchChips").innerHTML = all.map(s =>
-      '<button type="button" class="chipbtn' + (st.watch.includes(s) ? " on" : "") + '" data-sym="' + esc(s) + '">' +
-      esc(st.data.prefix_cn[pfxOf(s)] || s) + " " + esc(s) + "</button>").join("");
+    const q = ($("#symSearch").value || "").trim().toLowerCase();
+    const dir = st.data.directory || [];
+    const core = st.data.core_varieties || [];
+    const items = dir.filter(d => {
+      if (!q) return true;
+      return d.name.toLowerCase().includes(q) || d.py.toLowerCase().startsWith(q) || d.pyf.toLowerCase().includes(q) ||
+        d.sym.toLowerCase().includes(q) || pfxOf(d.sym).toLowerCase() === q;
+    });
+    for (const s of st.watch) if (!dir.some(d => d.sym === s)) items.push({ sym: s, name: helpers().symName(s) });
+    items.sort((a, b) => (core.includes(pfxOf(b.sym)) ? 1 : 0) - (core.includes(pfxOf(a.sym)) ? 1 : 0));
+    $("#watchChips").innerHTML = items.length ? items.map(d =>
+      '<button type="button" class="chipbtn' + (st.watch.includes(d.sym) ? " on" : "") + '" data-sym="' + esc(d.sym) + '">' +
+      esc(d.name) + ' <span class="code">' + esc(d.sym) + "</span></button>").join("")
+      : '<div class="muted small">没有匹配的品种。合约代码（如 IF2606）可以在下面直接填。</div>';
     $("#keyStatus2").textContent = st.key ? "已保存 Key（" + st.key.slice(0, 5) + "…" + st.key.slice(-3) + "）" + (st.keyOk ? "" : "——还没测通") : "未设置";
     $("#aboutLine").textContent = "引擎常量同步于 " + st.data.exported_at + "；" +
       (st.redline ? "红线导出于 " + st.redline.exported_at + "（" + st.redline.based_on + " 笔）" : "红线未导出");
@@ -758,6 +831,7 @@
     LS.set("szd.watch", st.watch);
     refreshQuotes(true).then(renderTab);
     if (st.tab === "coach") { renderCtxSel(); renderQuick(); }
+    if (st.current === sym) renderSheet(true);   // 品种页的星标和切换条要跟着变
   }
 
   // ---------------------------------------------------------------- 事件
@@ -795,11 +869,21 @@
       if (b.dataset.act === "back") history.back();
       else if (b.dataset.act === "ask") askCoach(st.current);
       else if (b.dataset.act === "register") registerOpen();
+      else if (b.dataset.act === "star") toggleWatch(st.current, !st.watch.includes(st.current));
       else if (b.dataset.act === "refresh") {
         delete st.snapErr[st.current];
         renderSheet();
         ensureSnap(st.current, true).then(renderSheet).catch(er => { noteFail(st.current, er); renderSheet(); });
       }
+    });
+    // 走势图切周期：只换画法、挪一下高亮，页面不重建（重建会让滚动位置跳）
+    $("#sheet").addEventListener("click", e => {
+      const pt = e.target.closest("[data-period]");
+      if (!pt || pt.disabled || !chartCtl) return;
+      chartCtl.setPeriod(pt.dataset.period);
+      st.chart = chartCtl.save();
+      LS.set("szd.chart", { period: st.chart.period });   // 只记住用的哪个周期；缩放和平移不跨启动保留（否则下次打开只剩几根 K 线）
+      document.querySelectorAll("#sheet .ptab").forEach(x => x.classList.toggle("on", x === pt));
     });
     $("#sheet").addEventListener("input", e => { if (e.target.id === "stopInput" && st.check) st.check.stop = e.target.value; });
     $("#sheet").addEventListener("submit", e => { if (e.target.id === "checkForm") { e.preventDefault(); runCheckNow(); } });
@@ -850,7 +934,8 @@
       else if (!$("#sheet").hidden) { st.current = null; $("#sheet").hidden = true; }
     });
     document.addEventListener("visibilitychange", () => { if (!document.hidden) loop(); });
-    window.addEventListener("resize", () => { if (st.current) { const cv = $("#chart"); if (cv) drawChart(cv, st.snaps[st.current].daily); } });
+    window.addEventListener("resize", () => { if (chartCtl) chartCtl.redraw(); });
+    $("#symSearch").addEventListener("input", renderSettings);
   }
 
   // ---- 下拉刷新：行情 / 信号 / 红线页停在顶部时往下拉（WebView 里没有浏览器自带的那个，自己做了一个）
@@ -918,6 +1003,7 @@
     loopTimer = setTimeout(loop, pollDelay());
     if (document.hidden) return;
     await refreshQuotes();
+    if (st.tab === "market") await getIntl();   // 市场概览里的外盘（函数自带 30 秒缓存）
     renderTop();
     renderAlert();
     if (st.tab === "market" || st.tab === "signals") renderTab();

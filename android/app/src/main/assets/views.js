@@ -6,7 +6,7 @@
 (function () {
   "use strict";
   window.SzdViews = function (h) {
-    const { st, S, G, esc, cls, fmtPrice, pctTxt, num, yuan, pfxOf, dirChip, symName, verdictOf } = h;
+    const { st, S, G, esc, cls, fmtPrice, pctTxt, num, yuan, fmtWan, pfxOf, dirChip, symName, verdictOf } = h;
 
     const sgnTxt = v => (v > 0 ? "+" : "") + String(v);
     function fmtDur(ms) {
@@ -112,6 +112,14 @@
       f.last = q ? fmtPrice(q.last) : "—";
       f.pct = q ? pctTxt(q.change_pct) : "";
       f.pxCls = "px " + cls(q && q.change);
+      // 名称跟着涨跌变色（主流行情软件的习惯）；开/高/低相对昨结变色
+      const vs = v => (q && q.prev_settle && v !== null && v !== undefined) ? cls(v - q.prev_settle) : "";
+      f.nameCls = q ? cls(q.change) : "";
+      f.open = fmtPrice(q && q.open); f.openCls = vs(q && q.open);
+      f.high = fmtPrice(q && q.high); f.highCls = vs(q && q.high);
+      f.low = fmtPrice(q && q.low); f.lowCls = vs(q && q.low);
+      f.vol = fmtWan(q && q.volume);
+      f.oi = fmtWan(q && q.position);
       return f;
     }
 
@@ -120,28 +128,54 @@
       const active = S.domesticSessionActive(pfxOf(sym), st.data.night_close);
       return `<div class="card qcard${active ? "" : " idle"}" data-sym="${esc(sym)}">
         <div class="q1">
-          <div class="nm"><b data-f="name">${esc(f.name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>
+          <div class="nm"><b data-f="name" class="${f.nameCls}">${esc(f.name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>
           <div class="${f.pxCls}" data-f="pxwrap"><span data-f="last">${esc(f.last)}</span><small data-f="pct">${esc(f.pct)}</small></div>
         </div>
         <div class="row2">
           <span class="lab" data-f="cap">${esc(f.cap)}</span>
           ${st.snaps[sym] ? `<span class="pos"><i data-w="${f.pct60}"></i></span><span class="lab" data-f="pct60">${esc(f.pct60Txt)}</span><span data-f="chip">${f.chip}</span>` : ""}
         </div>
+        <div class="row3">
+          <span>开<i data-f="open" class="${f.openCls}">${esc(f.open)}</i></span>
+          <span>高<i data-f="high" class="${f.highCls}">${esc(f.high)}</i></span>
+          <span>低<i data-f="low" class="${f.lowCls}">${esc(f.low)}</i></span>
+          <span>量<i data-f="vol">${esc(f.vol)}</i></span>
+          <span>仓<i data-f="oi">${esc(f.oi)}</i></span>
+        </div>
       </div>`;
     }
 
     /** 行情页底部那行状态（更新时间等），纯文字 */
     function marketStatus() {
-      const n = Object.keys(st.quotes).length;
+      const n = st.watch.filter(s => st.quotes[s]).length;
       const upd = st.qTs ? "更新于 " + hhmmss(st.qTs) : "还没拿到行情";
       return (n ? `行情 ${n} 个品种 · ` : "") + upd + " · 新浪公开接口，约 3–5 秒延迟" + (st.data.exported_at ? " · 引擎同步于 " + st.data.exported_at : "");
     }
 
-    /** 行情页里除「手里的单」以外的部分（红线、提示、卡片列表、状态行） */
+    const INTL_SHORT = { WTI: "WTI", BRENT: "布伦特", GOLD: "黄金", DXY: "美元" };
+
+    /** 市场概览：核心品种的涨跌榜 + 外盘。只要行情，不需要快照；点一下就进那个品种的页面 */
+    function movers() {
+      const rows = (st.data.core_varieties || []).map(p => p + "0").map(s => st.quotes[s])
+        .filter(q => q && q.change_pct !== null && q.change_pct !== undefined).sort((a, b) => b.change_pct - a.change_pct);
+      const intl = (st.intl || []).filter(x => x.last !== null && x.chg_pct !== null && x.chg_pct !== undefined)
+        .map(x => `<span class="il ${cls(x.chg_pct)}">${esc(INTL_SHORT[x.symbol] || x.name)} ${esc(pctTxt(x.chg_pct))}</span>`).join("");
+      if (!rows.length && !intl) return "";
+      const chip = q => `<button class="mv ${cls(q.change)}" data-sym="${esc(q.symbol)}"><b>${esc(q.name)}</b>${esc(pctTxt(q.change_pct))}</button>`;
+      const up = rows.filter(q => q.change > 0).slice(0, 5);
+      const down = rows.filter(q => q.change < 0).slice(-5).reverse();
+      const row = (lab, clsName, list) => `<div class="mvrow"><span class="mvlab ${clsName}">${lab}</span>` +
+        (list.length ? list.map(chip).join("") : '<span class="muted small">没有</span>') + `</div>`;
+      return `<div class="mvhead"><b>市场概览</b><span class="muted small">${rows.length ? "内盘 " + rows.length + " 个品种" : ""}</span>${intl ? `<span class="ils">${intl}</span>` : ""}</div>` +
+        row("涨", "up", up) + row("跌", "down", down);
+    }
+
+    /** 行情页里除「手里的单」以外的部分（红线、提示、市场概览、卡片列表、状态行） */
     function marketList() {
       let html = redlineStrip();
       if (st.hint && !st.key) html += `<div class="hint">第一次用？右上角 ⚙ 里选自选品种、填 AI 教练的 Key。<button class="smallbtn" data-act="dismiss-hint">知道了</button></div>`;
-      if (!st.watch.length) html += `<div class="card empty">自选是空的。点右上角 ⚙ 添加品种。</div>`;
+      html += `<div class="movers" id="movers">${movers()}</div>`;
+      if (!st.watch.length) html += `<div class="card empty">自选是空的。点右上角 ⚙ 添加品种，或者点上面市场概览里的品种。</div>`;
       for (const sym of st.watch) html += quoteCard(sym);
       return html + `<div class="muted small center" data-f="status">${esc(marketStatus())}</div>`;
     }
@@ -345,9 +379,44 @@
         small: q ? esc(pctTxt(q.change_pct)) + " · " + esc(q.time) : "等待行情" };
     }
 
-    /** 品种页每次刷新都会变、但不必重建页面的几个数：头部最新价、已拿多久 */
+    /** 品种页每次刷新都会变、但不必重建页面的几个数：头部最新价、图下面那排关键数字、已拿多久 */
     function sheetVolatile() {
-      return { price: sheetPrice(), elapsed: sheetElapsed() };
+      return { price: sheetPrice(), grid: quoteGridCells(), elapsed: sheetElapsed() };
+    }
+
+    /** 图下面那排关键数字：今开 / 最高 / 最低 / 昨结 / 成交量 / 持仓量 / 买价 / 卖价（开高低相对昨结变色） */
+    function quoteGridCells() {
+      const q = st.quotes[st.current];
+      const vs = v => (q && q.prev_settle && v !== null && v !== undefined) ? cls(v - q.prev_settle) : "";
+      return [
+        { f: "q-open", k: "今开", text: fmtPrice(q && q.open), cls: vs(q && q.open) },
+        { f: "q-high", k: "最高", text: fmtPrice(q && q.high), cls: vs(q && q.high) },
+        { f: "q-low", k: "最低", text: fmtPrice(q && q.low), cls: vs(q && q.low) },
+        { f: "q-settle", k: "昨结", text: fmtPrice(q && q.prev_settle), cls: "" },
+        { f: "q-vol", k: "成交量", text: fmtWan(q && q.volume), cls: "" },
+        { f: "q-oi", k: "持仓量", text: fmtWan(q && q.position), cls: "" },
+        { f: "q-bid", k: "买价", text: fmtPrice(q && q.bid), cls: "up" },
+        { f: "q-ask", k: "卖价", text: fmtPrice(q && q.ask), cls: "down" },
+      ];
+    }
+    function quoteGrid(vol) {
+      return `<div class="qgrid">` + quoteGridCells().map(c =>
+        `<div class="qcell"><span class="k">${c.k}</span><span class="v${vol && c.cls ? " " + c.cls : ""}" data-f="${c.f}">${vol ? esc(c.text) : ""}</span></div>`).join("") + `</div>`;
+    }
+
+    /** 走势图那块：周期切换（分时 / 1分 / 5分 / 15分 / 60分 / 日K）+ 图上方那行读数 + 画布。没有对应数据的周期按钮置灰 */
+    function chartCard() {
+      const sym = st.current;
+      const hasMin = !!(st.min[sym] && st.min[sym].rows && st.min[sym].rows.length > 2);
+      const c = st.snaps[sym];
+      const hasDay = !!(c && c.daily && c.daily.length > 2);
+      if (!hasMin && !hasDay) return "";
+      let period = (st.chart && st.chart.period) || "timeline";
+      if (period !== "timeline" && !(period === "day" ? hasDay : hasMin)) period = "timeline";
+      return `<div class="card chartcard"><div class="ptabs">${[["timeline", "分时"], ["1", "1分"], ["5", "5分"], ["15", "15分"], ["60", "60分"], ["day", "日K"]].map(p => {
+        const off = p[0] === "day" ? !hasDay : !hasMin;
+        return `<button class="ptab${String(p[0]) === String(period) ? " on" : ""}" data-period="${p[0]}"${off ? " disabled" : ""}>${p[1]}</button>`;
+      }).join("")}</div><div class="chartinfo" id="chartInfo"></div><canvas class="chart" id="chart"></canvas></div>`;
     }
 
     /** opts.volatile === false 时把上面那几个数留空——得到的是「去掉易变部分」的页面，用来判断其余内容变没变 */
@@ -360,23 +429,25 @@
       const name = (q && q.name) || symName(sym);
       const v = verdictOf(sym);
       const stop = v && v.verdict === "停";
+      const inWatch = st.watch.includes(sym);
       const pr = sheetPrice();
+      const tabs = inWatch ? st.watch : [sym].concat(st.watch);   // 看的不是自选里的品种时，把它排在切换条最前面
       let html = `<div class="sheet-head"><div class="r1">
         <button class="back" data-act="back" aria-label="返回">‹</button>
         <div class="nm"><b>${esc(name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>
+        <button class="star${inWatch ? " on" : ""}" data-act="star" aria-label="${inWatch ? "移出自选" : "加入自选"}">${inWatch ? "★" : "☆"}</button>
         <div class="${pr.cls}" data-f="hpxwrap"><span data-f="hpx">${vol ? pr.last : ""}</span><small data-f="hpct">${vol ? pr.small : ""}</small></div>
-      </div>${st.watch.length > 1 ? `<div class="symtabs">${st.watch.map(s =>
+      </div>${tabs.length > 1 ? `<div class="symtabs">${tabs.map(s =>
         `<button class="symtab${s === sym ? " on" : ""}" data-goto="${esc(s)}">${esc(symName(s))}</button>`).join("")}</div>` : ""}</div><div class="sheet-body">`;
       if (stop) {
         html += `<div class="card stopcard"><div class="risk stop">G12 判停：${v.n} 笔合计 ${esc(yuan(v.total_yuan))}——你在这个品种上实亏，实盘禁开仓。下面的分析拿来看盘可以，别拿来做开仓理由。</div></div>`;
       }
-      html += checkCard(vol);
+      html += chartCard() + quoteGrid(vol) + checkCard(vol);
       if (!c) {
         html += `<div class="card empty">${esc(st.snapErr[sym] || "正在拉取日线、分钟线并计算…")}${st.snapErr[sym] ? `<div class="ask"><button data-act="refresh" class="primary">重试</button></div>` : ""}</div></div>`;
         return html;
       }
       const s = c.snap;
-      html += `<div class="card"><canvas class="chart" id="chart"></canvas><div class="muted small center">近 ${c.daily.length < 120 ? c.daily.length : 120} 个交易日收盘价（底色 = 60 日区间，虚线 = 20 日中枢）</div></div>`;
 
       // 一句话结论
       html += `<div class="card"><div class="concl">${esc(s.conclusion)}</div></div>`;
@@ -500,7 +571,7 @@
     }
 
     return {
-      redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus,
+      redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus, movers: movers,
       signals: signals, redline: redline, sheet: sheet, sheetVolatile: sheetVolatile, chatMsg: chatMsg, mdLite: mdLite,
       quickPrompts: quickPrompts, positionsCard: positionsCard, fmtDur: fmtDur,
     };

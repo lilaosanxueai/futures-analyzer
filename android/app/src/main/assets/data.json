@@ -1,6 +1,6 @@
 {
  "version": 1,
- "exported_at": "2026-12-02",
+ "exported_at": "2026-12-04",
  "playbooks": {
   "高位加速": {
    "label": "高位加速冲顶",
@@ -393,6 +393,326 @@
   "I",
   "SR",
   "Y"
+ ],
+ "directory": [
+  {
+   "sym": "NR0",
+   "name": "20号胶",
+   "py": "20hj",
+   "pyf": "20haojiao"
+  },
+  {
+   "sym": "TA0",
+   "name": "PTA",
+   "py": "PTA",
+   "pyf": "PTA"
+  },
+  {
+   "sym": "V0",
+   "name": "PVC",
+   "py": "PVC",
+   "pyf": "PVC"
+  },
+  {
+   "sym": "SR0",
+   "name": "白糖",
+   "py": "bt",
+   "pyf": "baitang"
+  },
+  {
+   "sym": "AG0",
+   "name": "白银",
+   "py": "by",
+   "pyf": "baiyin"
+  },
+  {
+   "sym": "EB0",
+   "name": "苯乙烯",
+   "py": "byx",
+   "pyf": "benyixi"
+  },
+  {
+   "sym": "FG0",
+   "name": "玻璃",
+   "py": "bl",
+   "pyf": "boli"
+  },
+  {
+   "sym": "SS0",
+   "name": "不锈钢",
+   "py": "bxg",
+   "pyf": "buxiugang"
+  },
+  {
+   "sym": "RM0",
+   "name": "菜粕",
+   "py": "cp",
+   "pyf": "caipo"
+  },
+  {
+   "sym": "OI0",
+   "name": "菜油",
+   "py": "cy",
+   "pyf": "caiyou"
+  },
+  {
+   "sym": "SA0",
+   "name": "纯碱",
+   "py": "cj",
+   "pyf": "chunjian"
+  },
+  {
+   "sym": "CS0",
+   "name": "淀粉",
+   "py": "df",
+   "pyf": "dianfen"
+  },
+  {
+   "sym": "LU0",
+   "name": "低硫燃油",
+   "py": "dlry",
+   "pyf": "diliuranyou"
+  },
+  {
+   "sym": "B0",
+   "name": "豆二",
+   "py": "de",
+   "pyf": "douer"
+  },
+  {
+   "sym": "M0",
+   "name": "豆粕",
+   "py": "dp",
+   "pyf": "doupo"
+  },
+  {
+   "sym": "A0",
+   "name": "豆一",
+   "py": "dy",
+   "pyf": "douyi"
+  },
+  {
+   "sym": "Y0",
+   "name": "豆油",
+   "py": "dy",
+   "pyf": "douyou"
+  },
+  {
+   "sym": "SI0",
+   "name": "工业硅",
+   "py": "gyg",
+   "pyf": "gongyegui"
+  },
+  {
+   "sym": "T0",
+   "name": "国债",
+   "py": "gz",
+   "pyf": "guozhai"
+  },
+  {
+   "sym": "AU0",
+   "name": "黄金",
+   "py": "hj",
+   "pyf": "huangjin"
+  },
+  {
+   "sym": "IF0",
+   "name": "沪深300",
+   "py": "hs300",
+   "pyf": "hushen300"
+  },
+  {
+   "sym": "MA0",
+   "name": "甲醇",
+   "py": "jc",
+   "pyf": "jiachun"
+  },
+  {
+   "sym": "JM0",
+   "name": "焦煤",
+   "py": "jm",
+   "pyf": "jiaomei"
+  },
+  {
+   "sym": "J0",
+   "name": "焦炭",
+   "py": "jt",
+   "pyf": "jiaotan"
+  },
+  {
+   "sym": "JD0",
+   "name": "鸡蛋",
+   "py": "jd",
+   "pyf": "jidan"
+  },
+  {
+   "sym": "EC0",
+   "name": "集运欧线",
+   "py": "jyox",
+   "pyf": "jiyunouxian"
+  },
+  {
+   "sym": "PP0",
+   "name": "聚丙烯",
+   "py": "jbx",
+   "pyf": "jubingxi"
+  },
+  {
+   "sym": "BU0",
+   "name": "沥青",
+   "py": "lq",
+   "pyf": "liqing"
+  },
+  {
+   "sym": "RB0",
+   "name": "螺纹钢",
+   "py": "lwg",
+   "pyf": "luowengang"
+  },
+  {
+   "sym": "AL0",
+   "name": "铝",
+   "py": "l",
+   "pyf": "lv"
+  },
+  {
+   "sym": "CF0",
+   "name": "棉花",
+   "py": "mh",
+   "pyf": "mianhua"
+  },
+  {
+   "sym": "UR0",
+   "name": "尿素",
+   "py": "ns",
+   "pyf": "niaosu"
+  },
+  {
+   "sym": "NI0",
+   "name": "镍",
+   "py": "n",
+   "pyf": "nie"
+  },
+  {
+   "sym": "PB0",
+   "name": "铅",
+   "py": "q",
+   "pyf": "qian"
+  },
+  {
+   "sym": "FU0",
+   "name": "燃油",
+   "py": "ry",
+   "pyf": "ranyou"
+  },
+  {
+   "sym": "HC0",
+   "name": "热卷",
+   "py": "rj",
+   "pyf": "rejuan"
+  },
+  {
+   "sym": "IH0",
+   "name": "上证50",
+   "py": "sz50",
+   "pyf": "shangzheng50"
+  },
+  {
+   "sym": "LH0",
+   "name": "生猪",
+   "py": "sz",
+   "pyf": "shengzhu"
+  },
+  {
+   "sym": "L0",
+   "name": "塑料",
+   "py": "sl",
+   "pyf": "suliao"
+  },
+  {
+   "sym": "LC0",
+   "name": "碳酸锂",
+   "py": "tsl",
+   "pyf": "tansuanli"
+  },
+  {
+   "sym": "I0",
+   "name": "铁矿石",
+   "py": "tks",
+   "pyf": "tiekuangshi"
+  },
+  {
+   "sym": "CU0",
+   "name": "铜",
+   "py": "t",
+   "pyf": "tong"
+  },
+  {
+   "sym": "SN0",
+   "name": "锡",
+   "py": "x",
+   "pyf": "xi"
+  },
+  {
+   "sym": "RU0",
+   "name": "橡胶",
+   "py": "xj",
+   "pyf": "xiangjiao"
+  },
+  {
+   "sym": "ZN0",
+   "name": "锌",
+   "py": "x",
+   "pyf": "xin"
+  },
+  {
+   "sym": "PG0",
+   "name": "液化气",
+   "py": "yhq",
+   "pyf": "yehuaqi"
+  },
+  {
+   "sym": "EG0",
+   "name": "乙二醇",
+   "py": "yec",
+   "pyf": "yierchun"
+  },
+  {
+   "sym": "SC0",
+   "name": "原油",
+   "py": "yy",
+   "pyf": "yuanyou"
+  },
+  {
+   "sym": "C0",
+   "name": "玉米",
+   "py": "ym",
+   "pyf": "yumi"
+  },
+  {
+   "sym": "SP0",
+   "name": "纸浆",
+   "py": "zj",
+   "pyf": "zhijiang"
+  },
+  {
+   "sym": "IM0",
+   "name": "中证1000",
+   "py": "zz1000",
+   "pyf": "zhongzheng1000"
+  },
+  {
+   "sym": "IC0",
+   "name": "中证500",
+   "py": "zz500",
+   "pyf": "zhongzheng500"
+  },
+  {
+   "sym": "P0",
+   "name": "棕榈油",
+   "py": "zly",
+   "pyf": "zonglvyou"
+  }
  ],
  "domestic_to_intl": {
   "SC": [

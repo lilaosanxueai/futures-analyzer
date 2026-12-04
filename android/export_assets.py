@@ -47,6 +47,11 @@ def main() -> int:
         "variety_profile": app.VARIETY_PROFILE,
         "prefix_cn": app._PREFIX_CN,
         "core_varieties": app.CORE_VARIETIES,
+        # 手机版「搜品种」用的目录：主连代码 + 中文名 + 拼音首字母 / 全拼（与电脑版 main_list 的搜索口径一致）
+        "directory": [
+            {"sym": f"{p}0", "name": name, "py": app._py_initials(name), "pyf": app._py_full(name)}
+            for p, name in sorted(app._PREFIX_CN.items(), key=lambda kv: (app._py_full(kv[1]), kv[0]))
+        ],
         "domestic_to_intl": app.DOMESTIC_TO_INTL,
         "intl_defs": app._INTL_DEFS,
         "night_close": app._NIGHT_CLOSE,

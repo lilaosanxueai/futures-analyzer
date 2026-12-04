@@ -1,0 +1,666 @@
+/*
+ * 散户之盾 · 手机独立版 —— 走势图（分时 / K 线）
+ *
+ * 纯 Canvas 2D，不碰网络、不碰 localStorage。数据整理（合成 N 分钟、均线、分时时间轴）是纯函数，
+ * 可以在 node 里测（android/test_chart.js）；画图和手势在 mount() 里，由 app.js 在品种页调用。
+ * 画的规矩照主流行情软件：涨红跌绿；分时图左边价格、右边涨跌幅，以昨结为中轴；K 线右边价格轴。
+ * 单指拖动平移、长按出十字光标、双指缩放；分时图一按就出十字光标。
+ */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) module.exports = factory();
+  else root.SzdChart = factory();
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  const UP = "#f6465d", DOWN = "#2ebd85", GRID = "#1d2b46", AXIS = "#8ea2c4", CROSS = "#cbd5e1";
+  const MA_COLORS = { 5: "#facc15", 10: "#60a5fa", 20: "#c084fc", 60: "#fb923c" };
+  const PRICE_LINE = "#93c5fd", AVG_LINE = "#fbbf24", OI_LINE = "#a78bfa";
+  const DAY = 86400000, BJ = 8 * 3600000;
+  const MIN_BAR_W = 2, MAX_BAR_W = 28;
+
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const pad2 = n => (n < 10 ? "0" : "") + n;
+  const hm = m => pad2(Math.floor(m / 60)) + ":" + pad2(m % 60);
+
+  // ---------------------------------------------------------------- 数据整理（纯函数）
+
+  /** "2026-12-03 23:00:00"（北京时间）→ 绝对时间戳 */
+  function parseBarTime(s) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(s));
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - BJ : null;
+  }
+
+  /** 这根 bar 属于哪个交易日（与 guard.tradingDay 同口径：北京 20:00 起算次日）。返回能直接比大小的整数 */
+  function tradingDayId(ms) {
+    const day = Math.floor((ms + BJ) / DAY) * DAY;
+    return ms + BJ - day >= 20 * 3600000 ? day + DAY : day;
+  }
+
+  /** 交易日 id（YYYY-MM-DD 的 UTC 零点）→ "MM-DD" */
+  const dayLabel = id => { const d = new Date(id); return pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate()); };
+
+  /** 北京墙钟的各部分 */
+  function wallParts(ms) {
+    const d = new Date(ms + BJ);
+    return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), hh: d.getUTCHours(), mm: d.getUTCMinutes() };
+  }
+
+  /** 日盘各节 [开始, 结束]，单位是墙钟分钟。金融期货比商品期货晚开盘半小时，国债期货 15:15 收 */
+  function daySessions(prefix) {
+    if (/^(IF|IH|IC|IM)$/.test(prefix)) return [[570, 690], [780, 900]];
+    if (/^(TL|TF|TS|T)$/.test(prefix)) return [[570, 690], [780, 915]];
+    return [[540, 615], [630, 690], [810, 900]];
+  }
+
+  /**
+   * 一个交易日里分钟 bar 的时间轴：夜盘（如有）在前、日盘在后。每个元素是 bar 的标签（这一分钟结束时的墙钟分钟数）——
+   * 新浪的分钟线就是按结束时刻标的（09:01 是 9:00 那一分钟，没有 09:00 这根）。
+   * marks 是各节的起点和最后收盘的位置，画时间刻度用。
+   */
+  function timelineTemplate(prefix, nightClose) {
+    const slots = [], marks = [];
+    const add = (from, to, label) => {
+      marks.push({ slot: slots.length, label: label });
+      for (let m = from; m <= to; m++) slots.push(m);
+    };
+    // nightClose 是收盘的墙钟分钟数：比 21:00 小说明收在零点以后（01:00、02:30），时间轴要在 1440 处接着排
+    if (nightClose !== null && nightClose !== undefined) {
+      if (nightClose < 21 * 60) { add(21 * 60 + 1, 24 * 60, "21:00"); add(1, nightClose, "00:00"); }
+      else add(21 * 60 + 1, nightClose, "21:00");
+    }
+    const ds = daySessions(prefix);
+    for (const s of ds) add(s[0] + 1, s[1], hm(s[0]));
+    marks.push({ slot: slots.length - 1, label: hm(ds[ds.length - 1][1]) });
+    return { slots: slots, marks: marks };
+  }
+
+  /** 分时图要的数据：最近一个交易日的分钟线铺到时间轴槽位上（没有成交的那一分钟是 null）。均价用 Σ(量×典型价)/Σ量 累计 */
+  function timelineData(mins, prefix, nightClose) {
+    const tpl = timelineTemplate(prefix, nightClose);
+    const n = tpl.slots.length;
+    const slotOf = new Map();
+    for (let i = 0; i < n; i++) slotOf.set(tpl.slots[i], i);
+    const blank = () => new Array(n).fill(null);
+    const d = { n: n, slots: tpl.slots, marks: tpl.marks, tday: null, count: 0,
+      open: blank(), high: blank(), low: blank(), close: blank(), avg: blank(), vol: blank(), oi: blank() };
+    const timed = [];
+    let last = -Infinity;
+    for (const r of mins || []) {
+      const ms = parseBarTime(r.datetime);
+      if (ms === null) continue;
+      timed.push({ r: r, ms: ms });
+      const id = tradingDayId(ms);
+      if (id > last) last = id;
+    }
+    let sumV = 0, sumPV = 0;
+    for (const o of timed) {
+      if (tradingDayId(o.ms) !== last) continue;
+      const i = slotOf.get((o.ms + BJ) % DAY / 60000);
+      if (i === undefined) continue;
+      const r = o.r, v = r.volume || 0;
+      sumV += v;
+      sumPV += v * (r.high + r.low + r.close) / 3;
+      d.open[i] = r.open; d.high[i] = r.high; d.low[i] = r.low; d.close[i] = r.close;
+      d.vol[i] = v; d.oi[i] = r.position;
+      d.avg[i] = sumV ? sumPV / sumV : r.close;
+      d.count++;
+    }
+    d.tday = timed.length ? last : null;
+    return d;
+  }
+
+  /**
+   * 把 1 分钟线合成 N 分钟（按钟点对齐：9:00、9:05…；跨零点的夜盘按绝对时间算，自然对齐）。
+   * 分钟线的标签是这一分钟的结束时刻，所以按「结束前一分钟」也就是它覆盖的起点分桶——否则 1 分钟线会整体错后一分钟，
+   * 收在整点的那一根（23:00）也会被单独甩到下一个桶里。
+   */
+  function aggregate(mins, n) {
+    const out = [];
+    let cur = null, key = null;
+    for (const r of mins || []) {
+      const ms = parseBarTime(r.datetime);
+      if (ms === null) continue;
+      const k = Math.floor((ms - 60000) / (n * 60000));
+      if (k !== key) { key = k; cur = null; }
+      if (!cur) {
+        cur = { ms: k * n * 60000, span: n, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume || 0, position: r.position };
+        out.push(cur);
+      } else {
+        if (r.high > cur.high) cur.high = r.high;
+        if (r.low < cur.low) cur.low = r.low;
+        cur.close = r.close;
+        cur.volume += r.volume || 0;
+        cur.position = r.position;
+      }
+    }
+    return out;
+  }
+
+  /** 日线行 → 与分钟合成后同一种 bar（ms 取当天 UTC 零点，span = 0 表示「这是一天」） */
+  function dailyBars(rows) {
+    const out = [];
+    for (const r of rows || []) {
+      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(r.date || ""));
+      if (!m || typeof r.close !== "number") continue;
+      out.push({ ms: Date.UTC(+m[1], +m[2] - 1, +m[3]), span: 0, open: r.open, high: r.high, low: r.low, close: r.close,
+        volume: r.volume || 0, position: r.hold });
+    }
+    return out;
+  }
+
+  /** 简单均线；前 n-1 根是 null */
+  function maSeries(values, n) {
+    const out = new Array(values.length).fill(null);
+    let s = 0;
+    for (let i = 0; i < values.length; i++) {
+      s += values[i];
+      if (i >= n) s -= values[i - n];
+      if (i >= n - 1) out[i] = s / n;
+    }
+    return out;
+  }
+
+  /**
+   * 盘中把实时价接到分时线末尾（分钟线最多滞后几十秒）。行情时间落在图上这个交易日、且比最后一根分钟线新才接。
+   * 接上去的这一分钟没有成交量，均价沿用前一根。
+   */
+  function appendLive(d, q, qMs) {
+    if (!d.count || d.tday === null || tradingDayId(qMs) !== d.tday) return d;
+    // 实时价的时间是真实时刻（带秒），落在它所在的那一分钟里——不像分钟线的标签那样是结束时刻
+    const i = d.slots.indexOf(Math.floor((qMs + BJ) % DAY / 60000));
+    if (i < 0) return d;
+    let lastI = -1, lastAvg = null;
+    for (let k = d.n - 1; k >= 0; k--) if (d.close[k] !== null) { lastI = k; lastAvg = d.avg[k]; break; }
+    if (i <= lastI) return d;
+    d.open[i] = d.high[i] = d.low[i] = d.close[i] = q.last;
+    d.avg[i] = lastAvg;
+    d.oi[i] = q.position === undefined ? null : q.position;
+    d.count++;
+    return d;
+  }
+
+  /**
+   * 把实时价并进最后一根 K 线。分钟线的最新价可以并进收盘（并更新持仓）；
+   * 日线还能并进当天的最高 / 最低 / 成交量——分钟 K 线不能，因为行情里的高低是「当日」的，不是这一根的。
+   */
+  function applyLive(bars, q, qMs, span) {
+    if (!bars.length || q.last === null || q.last === undefined) return bars;
+    const last = bars[bars.length - 1];
+    // 实时价按真实时刻落在哪一根里（分钟线标签减一分钟的分桶规则在这里不适用）
+    const inside = span === 0 ? parseDay(q.date) === last.ms : Math.floor(qMs / (span * 60000)) * span * 60000 === last.ms;
+    if (!inside) return bars;
+    last.close = q.last;
+    if (q.position !== null && q.position !== undefined) last.position = q.position;
+    if (span === 0) {
+      if (q.high !== null && q.high !== undefined && q.high > last.high) last.high = q.high;
+      if (q.low !== null && q.low !== undefined && q.low < last.low) last.low = q.low;
+      if (q.volume !== null && q.volume !== undefined) last.volume = q.volume;
+    }
+    return bars;
+  }
+
+  /** "2026-12-03" → 当天 UTC 零点（与 tradingDayId 同一种 id） */
+  function parseDay(s) {
+    const m = String(s || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null;
+  }
+
+  /** 这一天分时图的「昨结」：日线里该交易日之前最后一根的结算价；找不到就用行情里的昨结 */
+  function settleFor(tday, daily, fallback) {
+    let best = null, settle = null;
+    if (tday !== null && tday !== undefined) {
+      for (const r of daily || []) {
+        const ms = parseDay(r.date);
+        if (ms === null || ms >= tday) continue;
+        if (best === null || ms > best) { best = ms; settle = typeof r.settle === "number" ? r.settle : null; }
+      }
+      if (settle !== null) return settle;
+    }
+    return fallback === undefined ? null : fallback;
+  }
+
+  /** 价格的小数位数：跟着最新价的位数走（原油 622.9 是一位，玉米 2177 是整数） */
+  function decimalsOf(v) {
+    const s = String(v), i = s.indexOf(".");
+    return i < 0 ? 0 : Math.min(4, s.length - i - 1);
+  }
+  const fmtP = (v, dec) => (v === null || v === undefined || !isFinite(v) ? "--" : v.toFixed(dec));
+  function fmtWan(v) {
+    if (v === null || v === undefined || !isFinite(v)) return "--";
+    if (v >= 1e8) return (v / 1e8).toFixed(2) + "亿";
+    if (v >= 1e4) return (v / 1e4).toFixed(1) + "万";
+    return String(Math.round(v));
+  }
+  const fmtPct = pct => (pct === null || pct === undefined || !isFinite(pct) ? "--" : (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%");
+
+  /** bar 上显示用的时间：分钟线是这一根结束的时刻，日线是 MM-DD */
+  function barTime(b) {
+    const w = wallParts(b.ms + (b.span ? b.span * 60000 : 0));
+    return b.span ? pad2(w.hh) + ":" + pad2(w.mm) : dayLabel(b.ms);
+  }
+
+  // ---------------------------------------------------------------- 画图 + 手势
+
+  function mount(canvas, hooks) {
+    const h = hooks || {};
+    const g = canvas.getContext("2d");
+    const st = { period: "timeline", minute: null, daily: null, quote: null, prefix: "", nightClose: null,
+      bars: [], mas: [], tl: null, settle: null, dec: 1, barW: 8, offset: 0, cross: -1, crossY: 0, raf: 0, W: 0, H: 0, dpr: 0 };
+
+    // ---- 准备数据
+    function prepare() {
+      const q = st.quote;
+      const hasLast = !!q && q.last !== null && q.last !== undefined;
+      const qMs = q && q.date && q.time ? parseBarTime(q.date + " " + q.time) : null;
+      if (st.period === "timeline") {
+        if (!st.tl) st.tl = timelineData(st.minute, st.prefix, st.nightClose);
+        st.settle = settleFor(st.tl.tday, st.daily, q && q.prev_settle !== undefined ? q.prev_settle : null);
+        if (hasLast && qMs !== null) appendLive(st.tl, q, qMs);
+      } else {
+        const span = st.period === "day" ? 0 : Number(st.period);
+        st.bars = span === 0 ? dailyBars(st.daily) : aggregate(st.minute, span);
+        if (hasLast && qMs !== null) applyLive(st.bars, q, qMs, span);
+        st.mas = [5, 10, 20, 60].map(n => maSeries(st.bars.map(b => b.close), n));
+        // K 线用行情里的昨结当「今天涨跌」的基准；日线图上它同时是最新那根的参照
+        st.settle = q && q.prev_settle !== undefined && q.prev_settle !== null ? q.prev_settle : null;
+      }
+      // 价格的小数位数跟着最新价走；没有行情时跟最后一根收盘价走
+      const lastClose = st.period !== "timeline" && st.bars.length ? st.bars[st.bars.length - 1].close : null;
+      st.dec = hasLast ? decimalsOf(q.last) : lastClose !== null ? decimalsOf(lastClose) : 1;
+    }
+
+    // ---- 基本画法
+    function font(px, bold) { g.font = (bold ? "700 " : "") + px + "px -apple-system, 'PingFang SC', 'Noto Sans SC', sans-serif"; }
+    function line(x1, y1, x2, y2, color, dash) {
+      g.strokeStyle = color; g.lineWidth = 1; g.setLineDash(dash || []);
+      g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+      g.setLineDash([]);
+    }
+    function text(s, x, y, color, align, px, bold) {
+      font(px || 10, bold); g.fillStyle = color; g.textAlign = align || "left"; g.textBaseline = "middle";
+      g.fillText(s, x, y);
+    }
+    /** 带底色的小标签（十字光标上的价格 / 时间、最新价） */
+    function box(cx, cy, txt, bg, align) {
+      font(10, true);
+      const w = g.measureText(txt).width + 8, hh = 15;
+      const x = align === "right" ? cx - w : align === "center" ? cx - w / 2 : cx;
+      const y = clamp(cy - hh / 2, 0, st.H - hh);
+      g.fillStyle = bg; g.fillRect(Math.round(x), Math.round(y), Math.round(w), hh);
+      text(txt, x + w / 2, y + hh / 2 + 0.5, "#fff", "center", 10, true);
+    }
+
+    function resize() {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const W = canvas.clientWidth, H = canvas.clientHeight;
+      if (!W || !H) return false;
+      if (st.W !== W || st.H !== H || st.dpr !== dpr) {
+        st.W = W; st.H = H; st.dpr = dpr;
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+      }
+      return true;
+    }
+
+    function draw() {
+      st.raf = 0;
+      if (!resize()) return;
+      g.setTransform(st.dpr, 0, 0, st.dpr, 0, 0);
+      g.clearRect(0, 0, st.W, st.H);
+      if (st.period === "timeline") drawTimeline(); else drawK();
+      emitCross();
+    }
+
+    /** 各区域：上面对价格、下面对量和持仓 */
+    function areas(L, R, priceShare) {
+      const T = 6, B = 18, GAP = 8, W = st.W, H = st.H;
+      const plotL = L, plotR = W - R;
+      const priceH = Math.round((H - T - B - GAP) * priceShare);
+      return { T: T, B: B, GAP: GAP, plotL: plotL, plotR: plotR, plotW: plotR - plotL, priceH: priceH, volTop: T + priceH + GAP, volH: H - B - (T + priceH + GAP), bottom: H - B };
+    }
+
+    /** 下方小图：成交量柱（涨红跌绿）+ 持仓量线 */
+    function volumePane(a, xs, vols, dirs, ois) {
+      let maxV = 0, minO = Infinity, maxO = -Infinity;
+      for (let i = 0; i < vols.length; i++) {
+        if (vols[i] !== null && vols[i] > maxV) maxV = vols[i];
+        if (ois && ois[i] !== null && ois[i] !== undefined) { if (ois[i] < minO) minO = ois[i]; if (ois[i] > maxO) maxO = ois[i]; }
+      }
+      for (let i = 0; i < vols.length; i++) {
+        if (vols[i] === null || maxV <= 0) continue;
+        const vh = Math.max(1, vols[i] / maxV * (a.volH - 2));
+        g.fillStyle = dirs[i] ? "rgba(246,70,93,.5)" : "rgba(46,189,133,.5)";
+        g.fillRect(xs[i].x, a.volTop + a.volH - vh, xs[i].w, vh);
+      }
+      if (ois && maxO > minO) {
+        g.strokeStyle = OI_LINE; g.lineWidth = 1; g.beginPath();
+        let started = false;
+        for (let i = 0; i < ois.length; i++) {
+          if (ois[i] === null || ois[i] === undefined) { started = false; continue; }
+          const yy = a.volTop + 3 + (maxO - ois[i]) / (maxO - minO) * (a.volH - 6);
+          if (!started) { g.moveTo(xs[i].x, yy); started = true; } else g.lineTo(xs[i].x, yy);
+        }
+        g.stroke();
+      }
+    }
+
+    // ---- 分时
+    function drawTimeline() {
+      const d = st.tl;
+      const a = areas(50, 46, 0.7);
+      if (!d || !d.count) { text("最近一个交易日没有分钟数据", st.W / 2, st.H / 2, AXIS, "center", 12); return; }
+      const settle = st.settle !== null && st.settle !== undefined ? st.settle : d.close.find(v => v !== null);
+      let hi = -Infinity, lo = Infinity;
+      for (let i = 0; i < d.n; i++) if (d.close[i] !== null) { if (d.high[i] > hi) hi = d.high[i]; if (d.low[i] < lo) lo = d.low[i]; }
+      const dev = Math.max(hi - settle, settle - lo, settle * 0.002);
+      const y = v => a.T + (settle + dev - v) / (2 * dev) * a.priceH;
+      const x = i => a.plotL + (d.n > 1 ? i / (d.n - 1) : 0) * a.plotW;
+
+      // 网格；左边价格、右边涨跌幅
+      for (let k = -2; k <= 2; k++) {
+        const yy = Math.round(y(settle + k * dev / 2)) + 0.5, col = k > 0 ? UP : k < 0 ? DOWN : AXIS;
+        line(a.plotL, yy, a.plotR, yy, k === 0 ? "#41577d" : GRID, k === 0 ? [4, 4] : null);
+        text(fmtP(settle + k * dev / 2, st.dec), a.plotL - 4, yy, col, "right", 10);
+        text(fmtPct(k * dev / settle * 100), a.plotR + 4, yy, col, "left", 10);
+      }
+      // 各节分界 + 时间刻度
+      let lastX = a.plotL + 30;
+      for (let m = 0; m < d.marks.length; m++) {
+        const mk = d.marks[m], mx = Math.round(x(mk.slot)) + 0.5, last = m === d.marks.length - 1;
+        if (m > 0 && !last) line(mx, a.T, mx, a.bottom, GRID, [3, 3]);
+        if (m === 0) text(mk.label, a.plotL, st.H - 9, AXIS, "left", 10);
+        else if (last) text(mk.label, a.plotR, st.H - 9, AXIS, "right", 10);
+        else if (mx - lastX >= 34) { text(mk.label, mx, st.H - 9, AXIS, "left", 10); lastX = mx; }
+      }
+
+      // 价格线（下面铺一层很淡的底色）和均价线
+      let first = -1, lastI = -1;
+      for (let i = 0; i < d.n; i++) if (d.close[i] !== null) { if (first < 0) first = i; lastI = i; }
+      const poly = (arr, color, width) => {
+        g.strokeStyle = color; g.lineWidth = width; g.lineJoin = "round"; g.beginPath();
+        let started = false;
+        for (let i = 0; i < d.n; i++) {
+          if (arr[i] === null || arr[i] === undefined) { started = false; continue; }
+          if (!started) { g.moveTo(x(i), y(arr[i])); started = true; } else g.lineTo(x(i), y(arr[i]));
+        }
+        g.stroke();
+      };
+      if (first >= 0) {
+        g.beginPath(); g.moveTo(x(first), y(d.close[first]));
+        for (let i = first + 1; i <= lastI; i++) if (d.close[i] !== null) g.lineTo(x(i), y(d.close[i]));
+        g.lineTo(x(lastI), a.volTop - a.GAP); g.lineTo(x(first), a.volTop - a.GAP); g.closePath();
+        g.fillStyle = "rgba(147,197,253,.09)"; g.fill();
+      }
+      poly(d.close, PRICE_LINE, 1.5);
+      poly(d.avg, AVG_LINE, 1);
+
+      // 成交量 + 持仓
+      const xs = [], vols = [], dirs = [], ois = [];
+      for (let i = 0; i < d.n; i++) { xs.push({ x: Math.round(x(i)) - 0.5, w: 1.5 }); vols.push(d.vol[i]); dirs.push(d.close[i] >= d.open[i]); ois.push(d.oi[i]); }
+      volumePane(a, xs, vols, dirs, ois);
+      text("量 " + fmtWan(d.vol[lastI]), a.plotL + 2, a.volTop + 7, AXIS, "left", 9.5);
+      text("仓 " + fmtWan(d.oi[lastI]), a.plotL + 78, a.volTop + 7, OI_LINE, "left", 9.5);
+
+      // 最新价：线尾一个点 + 右侧标签
+      if (lastI >= 0) {
+        const ly = y(d.close[lastI]), col = d.close[lastI] >= settle ? UP : DOWN;
+        g.fillStyle = "#fff"; g.beginPath(); g.arc(x(lastI), ly, 2.5, 0, Math.PI * 2); g.fill();
+        box(a.plotR, ly, fmtP(d.close[lastI], st.dec), col);
+      }
+      // 十字光标：价格贴左轴、涨跌幅贴右轴（各自盖住那一行的刻度），时间贴底
+      if (st.cross >= 0 && st.cross < d.n) {
+        const cx = Math.round(x(st.cross)) + 0.5, cy = Math.round(clamp(st.crossY, a.T, a.T + a.priceH)) + 0.5;
+        const cv = settle + dev - (cy - a.T) / a.priceH * 2 * dev;
+        line(cx, a.T, cx, a.bottom, CROSS, [3, 3]);
+        line(a.plotL, cy, a.plotR, cy, CROSS, [3, 3]);
+        box(a.plotL - 48, cy, fmtP(cv, st.dec), "#334155");
+        box(a.plotR + 44, cy, fmtPct((cv - settle) / settle * 100), "#334155", "right");
+        box(clamp(cx, a.plotL + 22, a.plotR - 22), st.H - 9, hm(d.slots[st.cross]), "#334155", "center");
+      }
+    }
+
+    // ---- K 线
+    /** 当前能看到的范围。全部 K 线都放得下时，让它们铺满整个宽度（而不是挤在左边、右边空一大片） */
+    function view() {
+      const a = areas(6, 50, 0.72), len = st.bars.length;
+      const rightPad = Math.min(st.barW * 5, a.plotW * 0.2);
+      let count = Math.max(2, Math.floor((a.plotW - rightPad) / st.barW)), w = st.barW;
+      if (count >= len) { w = Math.max(1, (a.plotW - rightPad) / len); count = len; }
+      st.offset = clamp(st.offset, 0, Math.max(0, len - count));
+      const end = len - Math.round(st.offset), start = Math.max(0, end - count);
+      return { a: a, len: len, count: count, start: start, end: end, w: w };
+    }
+
+    function drawK() {
+      const v = view(), a = v.a, bars = st.bars;
+      if (bars.length < 2) { text(st.period === "day" ? "没有日线数据" : "没有分钟数据", st.W / 2, st.H / 2, AXIS, "center", 12); return; }
+      const x = i => a.plotL + (i - v.start) * v.w + v.w / 2;
+      let hi = -Infinity, lo = Infinity;
+      for (let i = v.start; i < v.end; i++) {
+        const b = bars[i];
+        if (b.high > hi) hi = b.high;
+        if (b.low < lo) lo = b.low;
+        for (const ma of st.mas) if (ma[i] !== null) { if (ma[i] > hi) hi = ma[i]; if (ma[i] < lo) lo = ma[i]; }
+      }
+      if (!isFinite(hi)) { hi = 1; lo = 0; }
+      const padV = (hi - lo) * 0.06 || Math.abs(hi) * 0.01 || 1;
+      hi += padV; lo -= padV;
+      const y = val => a.T + (hi - val) / (hi - lo) * a.priceH;
+
+      // 网格与右侧价格刻度
+      for (let k = 0; k <= 4; k++) {
+        const yy = Math.round(a.T + k * a.priceH / 4) + 0.5;
+        line(a.plotL, yy, a.plotR, yy, GRID);
+        text(fmtP(hi - k * (hi - lo) / 4, st.dec), a.plotR + 4, yy, AXIS, "left", 10);
+      }
+      // 时间刻度：等间隔取 5 个位置；一根是一天里第一根时写 MM-DD，否则写 HH:MM
+      for (let k = 0; k <= 4; k++) {
+        const i = v.start + Math.round(k * (v.end - v.start - 1) / 4);
+        const dayStart = i === 0 || bars[i].span !== 0 && tradingDayId(bars[i].ms) !== tradingDayId(bars[i - 1].ms);
+        const lab = bars[i].span === 0 ? dayLabel(bars[i].ms) : dayStart ? dayLabel(tradingDayId(bars[i].ms)) : barTime(bars[i]);
+        text(lab, clamp(x(i), a.plotL + 20, a.plotR - 20), st.H - 9, AXIS, "center", 10);
+      }
+      // 竖网格线
+      for (let k = 1; k < 4; k++) { const xx = Math.round(a.plotL + k * a.plotW / 4) + 0.5; line(xx, a.T, xx, a.bottom, GRID); }
+
+      // K 线
+      const bw = Math.max(1, Math.floor(v.w * 0.72));
+      const xs = [], vols = [], dirs = [], ois = [];
+      for (let i = v.start; i < v.end; i++) {
+        const b = bars[i], up = b.close >= b.open, col = up ? UP : DOWN, cx = Math.round(x(i)) + 0.5;
+        g.strokeStyle = col; g.lineWidth = 1;
+        g.beginPath(); g.moveTo(cx, y(b.high)); g.lineTo(cx, y(b.low)); g.stroke();
+        const top = Math.min(y(b.open), y(b.close)), hh = Math.max(1, Math.abs(y(b.close) - y(b.open)));
+        g.fillStyle = col;
+        g.fillRect(Math.round(x(i) - bw / 2), Math.round(top), bw, Math.max(1, Math.round(hh)));
+        xs.push({ x: Math.round(x(i) - bw / 2), w: bw }); vols.push(b.volume); dirs.push(up); ois.push(b.position);
+      }
+      // 均线
+      for (const n of [5, 10, 20, 60]) {
+        const ma = st.mas[[5, 10, 20, 60].indexOf(n)];
+        g.strokeStyle = MA_COLORS[n]; g.lineWidth = 1; g.beginPath();
+        let started = false;
+        for (let i = v.start; i < v.end; i++) {
+          if (ma[i] === null) { started = false; continue; }
+          if (!started) { g.moveTo(x(i), y(ma[i])); started = true; } else g.lineTo(x(i), y(ma[i]));
+        }
+        g.stroke();
+      }
+      volumePane(a, xs, vols, dirs, ois);
+      const lastBar = bars[v.end - 1];
+      text("量 " + fmtWan(lastBar.volume), a.plotL + 2, a.volTop + 7, AXIS, "left", 9.5);
+      text("仓 " + fmtWan(lastBar.position), a.plotL + 78, a.volTop + 7, OI_LINE, "left", 9.5);
+
+      // 最新价虚线（不管滚到哪都画，滚远了超出范围就不画）
+      const latest = bars[bars.length - 1], ref = st.settle !== null && st.settle !== undefined ? st.settle : bars.length > 1 ? bars[bars.length - 2].close : latest.open;
+      const lcol = latest.close >= ref ? UP : DOWN, ly = y(latest.close);
+      if (ly >= a.T && ly <= a.T + a.priceH) {
+        line(a.plotL, Math.round(ly) + 0.5, a.plotR, Math.round(ly) + 0.5, lcol, [4, 4]);
+        box(a.plotR, ly, fmtP(latest.close, st.dec), lcol);
+      }
+      // 十字光标
+      if (st.cross >= v.start && st.cross < v.end) {
+        const cx = Math.round(x(st.cross)) + 0.5, cy = Math.round(clamp(st.crossY, a.T, a.T + a.priceH)) + 0.5;
+        line(cx, a.T, cx, a.bottom, CROSS, [3, 3]);
+        line(a.plotL, cy, a.plotR, cy, CROSS, [3, 3]);
+        box(a.plotR + 50, cy, fmtP(hi - (cy - a.T) / a.priceH * (hi - lo), st.dec), "#334155", "right");
+        box(clamp(cx, a.plotL + 30, a.plotR - 30), st.H - 9, (bars[st.cross].span === 0 ? "" : dayLabel(tradingDayId(bars[st.cross].ms)) + " ") + barTime(bars[st.cross]), "#334155", "center");
+      }
+    }
+
+    // ---- 给界面读的信息
+    function crossInfo() {
+      if (st.cross < 0) return null;
+      if (st.period === "timeline") {
+        const d = st.tl, i = st.cross;
+        if (!d || i >= d.n || d.close[i] === null) return null;
+        const settle = st.settle;
+        return { type: "timeline", time: (d.tday !== null ? dayLabel(d.tday) : "") + " " + hm(d.slots[i]), price: d.close[i], avg: d.avg[i],
+          chg: settle !== null ? d.close[i] - settle : null, pct: settle ? (d.close[i] - settle) / settle * 100 : null, vol: d.vol[i], oi: d.oi[i] };
+      }
+      const b = st.bars[st.cross];
+      if (!b) return null;
+      const prev = st.cross > 0 ? st.bars[st.cross - 1].close : st.settle;
+      return { type: "k", time: (b.span === 0 ? "" : dayLabel(tradingDayId(b.ms)) + " ") + barTime(b), open: b.open, high: b.high, low: b.low, close: b.close,
+        pct: prev ? (b.close - prev) / prev * 100 : null, vol: b.volume, oi: b.position, ma: { 5: st.mas[0][st.cross], 10: st.mas[1][st.cross], 20: st.mas[2][st.cross], 60: st.mas[3][st.cross] } };
+    }
+    /** 没有十字光标时显示在图上方的那行：K 线是最新一根的均线值，分时是这一天的日期 */
+    function legend() {
+      if (st.period === "timeline") return st.tl && st.tl.tday !== null ? { type: "tlhead", time: dayLabel(st.tl.tday), settle: st.settle } : null;
+      const i = st.bars.length - 1;
+      return i >= 0 ? { type: "legend", ma: { 5: st.mas[0][i], 10: st.mas[1][i], 20: st.mas[2][i], 60: st.mas[3][i] } } : null;
+    }
+    function emitCross() { if (h.onInfo) h.onInfo(crossInfo() || legend()); }
+
+    function request() {
+      if (st.raf) return;
+      st.raf = requestAnimationFrame(draw);
+    }
+
+    // ---- 手势：单指拖动平移 / 长按出十字光标 / 双指缩放
+    const rect = () => canvas.getBoundingClientRect();
+    const px = e => { const r = rect(); return { x: e.touches[0].clientX - r.left, y: e.touches[0].clientY - r.top }; };
+    const dist = e => { const r = rect(), a = e.touches[0], b = e.touches[1]; return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1; };
+    const barAt = x => { const v = view(); return clamp(v.start + Math.floor((x - v.a.plotL) / v.w), v.start, v.end - 1); };
+    const slotAt = x => { const a = areas(50, 46, 0.7); return st.tl ? clamp(Math.round((x - a.plotL) / a.plotW * (st.tl.n - 1)), 0, st.tl.n - 1) : 0; };
+    /** 分时的十字光标落在哪一根：按在还没有行情的位置（今天还没走到的时段、中间没成交的分钟）就往前吸附到最近的一根有数据的 */
+    const slotNear = x => {
+      const i = slotAt(x);
+      if (!st.tl) return i;
+      for (let k = i; k >= 0; k--) if (st.tl.close[k] !== null) return k;
+      return i;
+    };
+    let mode = "", x0 = 0, y0 = 0, pinch0 = 1, barW0 = 8, offset0 = 0, lpTimer = 0;
+
+    function down(e) {
+      if (!e.touches || !e.touches.length) return;
+      if (e.cancelable) e.preventDefault();
+      clearTimeout(lpTimer);
+      if (e.touches.length >= 2) {
+        if (st.period !== "timeline") { mode = "pinch"; pinch0 = dist(e); barW0 = st.barW; }
+        return;
+      }
+      const p = px(e);
+      x0 = p.x; y0 = p.y;
+      if (st.period === "timeline") { mode = "cross"; st.cross = slotNear(p.x); st.crossY = p.y; request(); return; }
+      mode = "wait"; offset0 = st.offset;
+      lpTimer = setTimeout(() => {
+        if (mode !== "wait") return;
+        mode = "cross"; st.cross = barAt(x0); st.crossY = y0;
+        if (h.buzz) h.buzz(15);
+        request();
+      }, 320);
+    }
+    function move(e) {
+      if (!e.touches || !e.touches.length || !mode) return;
+      if (e.cancelable) e.preventDefault();
+      if (mode === "pinch") {
+        if (e.touches.length >= 2) { st.barW = clamp(barW0 * dist(e) / pinch0, MIN_BAR_W, MAX_BAR_W); request(); }
+        return;
+      }
+      const p = px(e);
+      if (mode === "wait" && (Math.abs(p.x - x0) > 6 || Math.abs(p.y - y0) > 6)) { mode = "pan"; clearTimeout(lpTimer); st.cross = -1; }
+      if (mode === "pan") {
+        const v = view();
+        st.offset = clamp(offset0 + (p.x - x0) / st.barW, 0, Math.max(0, v.len - v.count));
+      } else if (mode === "cross") {
+        st.cross = st.period === "timeline" ? slotNear(p.x) : barAt(p.x);
+        st.crossY = p.y;
+      }
+      request();
+    }
+    function up(e) {
+      clearTimeout(lpTimer);
+      if (e.touches && e.touches.length) return;   // 还有一根手指按着
+      mode = "";
+    }
+    function onResize() { st.W = 0; request(); }
+    canvas.addEventListener("touchstart", down, { passive: false });
+    canvas.addEventListener("touchmove", move, { passive: false });
+    canvas.addEventListener("touchend", up);
+    canvas.addEventListener("touchcancel", up);
+    window.addEventListener("resize", onResize);
+
+    return {
+      setData(spec) {
+        st.minute = spec.minute || null;
+        st.daily = spec.daily || null;
+        st.quote = spec.quote || null;
+        st.prefix = spec.prefix;
+        st.nightClose = spec.nightClose === undefined ? null : spec.nightClose;
+        st.tl = null;
+        prepare();
+        if (st.period !== "timeline" && st.cross >= st.bars.length) st.cross = -1;
+        request();
+      },
+      setPeriod(p) {
+        st.period = p;
+        st.cross = -1;
+        st.offset = 0;
+        prepare();
+        request();
+      },
+      /** 重新挂载后恢复上次的周期和缩放 */
+      restore(pref) {
+        if (!pref) return;
+        if (pref.period) st.period = pref.period;
+        if (pref.barW) st.barW = clamp(pref.barW, MIN_BAR_W, MAX_BAR_W);
+        if (pref.offset) st.offset = pref.offset;
+        prepare();
+      },
+      save() { return { period: st.period, barW: st.barW, offset: st.offset }; },
+      period() { return st.period; },
+      crossInfo: crossInfo,
+      legend: legend,
+      redraw: request,
+      destroy() {
+        clearTimeout(lpTimer);
+        if (st.raf) cancelAnimationFrame(st.raf);
+        st.raf = 0;
+        window.removeEventListener("resize", onResize);
+      },
+    };
+  }
+
+  return {
+    parseBarTime: parseBarTime,
+    parseDay: parseDay,
+    tradingDayId: tradingDayId,
+    dayLabel: dayLabel,
+    daySessions: daySessions,
+    timelineTemplate: timelineTemplate,
+    timelineData: timelineData,
+    appendLive: appendLive,
+    applyLive: applyLive,
+    aggregate: aggregate,
+    dailyBars: dailyBars,
+    maSeries: maSeries,
+    settleFor: settleFor,
+    decimalsOf: decimalsOf,
+    fmtP: fmtP,
+    fmtWan: fmtWan,
+    fmtPct: fmtPct,
+    barTime: barTime,
+    mount: mount,
+  };
+});
