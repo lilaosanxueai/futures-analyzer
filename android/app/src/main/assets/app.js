@@ -664,9 +664,37 @@
       const n = $("#sheet").querySelector('[data-f="' + c.f + '"]');
       if (!n) return;
       setText(n, c.text);
-      n.className = "v " + c.cls;
+      n.className = (c.base !== undefined ? c.base : "v ") + c.cls;
     });
     updateChartData();
+  }
+
+  /** 滚到品种页里的某一块（sticky 的页头会盖住 scrollIntoView 对齐的位置，所以自己算） */
+  function jumpTo(id) {
+    const el = document.getElementById(id), head = $("#sheet .sheet-head");
+    if (!el || !head) return;
+    $("#sheet").scrollTop = Math.max(0, el.offsetTop - head.offsetHeight - 8);
+    if (id === "alertbar") { const inp = $("#alertPrice"); if (inp) inp.focus(); }
+  }
+
+  /**
+   * 到价提醒的快捷档位：按现价上下百分之几填好价格和方向。不重建页面（输入框正带着焦点、键盘开着），只改输入框和高亮。
+   */
+  function presetAlert(pct) {
+    const q = st.quotes[st.current];
+    if (!st.current || !(q && q.last > 0)) return;
+    const dec = window.SzdChart ? window.SzdChart.decimalsOf(q.last) : 0;
+    const price = String(Number((q.last * (1 + pct)).toFixed(dec)));
+    st.alertForm.price = price;
+    st.alertForm.side = pct < 0 ? "below" : "above";
+    st.alertForm.msg = "";
+    const inp = $("#alertPrice");
+    if (inp) inp.value = price;
+    document.querySelectorAll("#sheet .seg button[data-k=aside]").forEach(x => x.classList.toggle("on", x.dataset.v === st.alertForm.side));
+    const m = $("#alertMsg");
+    if (m) m.textContent = m.dataset.def;
+    $("#sheet")._key = st.V.sheet({ volatile: false });
+    if (inp) inp.focus();
   }
 
   /** 跑一遍开仓前自检，并把这次记到本机记录里 */
@@ -914,7 +942,9 @@
 
   function renderQuick() {
     const h = helpers();
-    $("#quick").innerHTML = st.V.quickPrompts(chat.ctx ? h.symName(chat.ctx) : "")
+    // 手里有这个品种的单（或者没带品种但手里有单）时，快捷问题换成怎么处理手里的单
+    const hasOpen = st.book.open.some(p => !chat.ctx || p.sym === chat.ctx);
+    $("#quick").innerHTML = st.V.quickPrompts(chat.ctx ? h.symName(chat.ctx) : "", hasOpen)
       .map(q => '<button class="smallbtn" data-q="' + esc(q) + '">' + esc(q) + "</button>").join("");
   }
 
@@ -1024,6 +1054,8 @@
     $("#sheet").addEventListener("click", e => {
       const g = e.target.closest("[data-goto]");
       if (g) { gotoSheet(g.dataset.goto); return; }
+      const pre = e.target.closest("[data-pre]");
+      if (pre) { presetAlert(Number(pre.dataset.pre)); return; }
       const segB = e.target.closest(".seg button");
       if (segB && st.check) {
         const key = segB.dataset.k;
@@ -1044,6 +1076,9 @@
       else if (b.dataset.act === "ask") askCoach(st.current);
       else if (b.dataset.act === "register") registerOpen();
       else if (b.dataset.act === "del-alert") removeAlert(b.dataset.id);
+      else if (b.dataset.act === "jump") jumpTo(b.dataset.to);
+      else if (b.dataset.act === "close") { st.closeId = b.dataset.id; blurInput(); renderSheet(true); const inp = $("#sheet input[name=exit]"); if (inp) inp.focus(); }
+      else if (b.dataset.act === "cancelclose") { st.closeId = null; renderSheet(true); }
       else if (b.dataset.act === "register") registerOpen();
       else if (b.dataset.act === "star") toggleWatch(st.current, !st.watch.includes(st.current));
       else if (b.dataset.act === "refresh") {
@@ -1077,6 +1112,8 @@
     $("#sheet").addEventListener("submit", e => {
       if (e.target.id === "checkForm") { e.preventDefault(); runCheckNow(); }
       if (e.target.id === "alertForm") { e.preventDefault(); blurInput(); addAlert(e.target.querySelector("input[name=price]").value); }
+      const cf = e.target.closest('[data-form="close"]');
+      if (cf) { e.preventDefault(); blurInput(); closePosition(cf.dataset.id, cf.querySelector("input[name=exit]").value); }
     });
     $("#page-redline").addEventListener("click", e => {
       if (e.target.closest('[data-act="clearlog"]')) { st.checks = []; LS.set("szd.checks", []); renderTab(true); }

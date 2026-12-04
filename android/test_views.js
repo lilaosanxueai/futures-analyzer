@@ -23,4 +23,12 @@ assert.strictEqual(V.momentumRead(0.2, null, 0.3), "分钟线不够，算不出"
 assert.strictEqual(V.momentumRead(null, null, null), "分钟线不够，算不出");
 ok("多周期动能：同向 = 5 / 15 / 30 全同向且 15 分钟超过 0.08%，与电脑版一致；数据不够时如实说");
 
+// ---- 教练的快捷问题：带品种 / 手里有单 / 都没有，各给三个
+assert.deepStrictEqual(V.quickPrompts("甲醇", true), ["我手里的甲醇该不该继续拿", "帮我看看甲醇是不是又叠多了", "现在这个位置，我该怎么办"]);
+assert.deepStrictEqual(V.quickPrompts("甲醇", false), ["我想追多甲醇，帮我拆一下", "甲醇能抄底吗？", "现在这个位置，我该怎么办"]);
+assert.deepStrictEqual(V.quickPrompts("", true), ["我手里这些单该怎么处理", "我今天是不是该停了", "别让我再开新仓，先拦一下我"]);
+assert.strictEqual(V.quickPrompts("", false).length, 3);
+assert.ok(V.quickPrompts("", false).every(x => typeof x === "string" && x.length > 4));
+ok("教练快捷问题：手里有单时换成怎么处理手里的单");
+
 console.log("\n页面模板的纯函数全部通过（" + n + " 组）");

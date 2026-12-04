@@ -19,6 +19,23 @@
 
     // ---------------------------------------------------------------- 手里的单（手动登记）
 
+    /** 现价离止损价还有几点：没写止损、没行情、已经到了都没有（返回 null） */
+    const distToStop = (p, q) => (!p.stop || !q || q.last === null || q.last === undefined || G.stopHit(p, q)) ? null
+      : Math.round((p.dir === "long" ? q.last - p.stop : p.stop - q.last) * 100) / 100;
+
+    /**
+     * 持仓行里关于止损的那半句：没写 / 没行情时只写价位 / 到了（红底）/ 还差几点。
+     * hook 传了就把点数包进 data-f 留给 app.js 原地更新（这时 vol === false 的那次渲染里留空，不然比不出页面变没变）。
+     */
+    function stopLine(p, q, hit, hook, vol) {
+      if (!p.stop) return "没写止损";
+      if (hit) return `<span class="stophit">止损价到了（${esc(String(p.stop))}）</span>`;
+      const head = "止损 " + esc(String(p.stop));
+      const d = distToStop(p, q);
+      if (d === null) return head;
+      return `${head} · 还差 ${hook ? `<i data-f="${hook}">${vol === false ? "" : esc(String(d))}</i>` : esc(String(d))} 点`;
+    }
+
     function positionsCard() {
       const b = st.book;
       if (!b) return "";
@@ -49,7 +66,7 @@
           : '<div class="muted small">没有行情</div>';
         html += `<div class="posrow${late ? " late" : ""}${hit ? " hitstop" : ""}" data-id="${esc(p.id)}">
           <div class="l"><b>${esc(name)}</b><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span><span class="code">${p.lots || 1} 手 @${esc(p.price)}</span>
-            <div class="muted small">${hit ? `<span class="stophit">止损价到了（${esc(String(p.stop))}）</span>` : "止损 " + (p.stop ? esc(String(p.stop)) : "—")} · 已拿 <span class="elapsed${late ? " late" : ""}">${fmtDur(held)}</span></div></div>
+            <div class="muted small">${stopLine(p, q, hit)} · 已拿 <span class="elapsed${late ? " late" : ""}">${fmtDur(held)}</span></div></div>
           <div class="r">${pnl}</div>
           <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
         </div>`;
@@ -367,24 +384,21 @@
       return `<div class="risk stop">再登记就是同品种同方向的第 ${nextN} 笔。${stack ? esc(stack.evidence) : "同品种同向叠加，越叠越亏"}</div>`;
     }
 
-    /** 品种页里已登记那几笔各自「已拿多久」——每次刷新都变，app.js 只原地改这几处文字 */
+    /** 品种页里每个登记过的单「已拿多久」——每次刷新都变，app.js 只原地改这几处文字 */
     function sheetElapsed() {
-      const k = st.check || { dir: "long" };
       const cut = redConst("hold_cut_min", 30) * 60000;
-      return ((st.book && st.book.open) || []).filter(p => p.sym === st.current && p.dir === k.dir)
+      return ((st.book && st.book.open) || []).filter(p => p.sym === st.current)
         .map(p => ({ id: p.id, text: fmtDur(Date.now() - p.ts), late: Date.now() - p.ts >= cut }));
     }
 
-    /** 自检卡底部：要么「登记这笔开仓」，要么显示已经登记的持仓和拿了多久 */
+    /** 自检卡底部：要么「登记这笔开仓」，要么提示已经登记了几笔（明细在上面的「手里的单」里） */
     function regLine(vol) {
-      const v = vol !== false;
       const k = st.check || { dir: "long", lots: 1 };
       const mine = ((st.book && st.book.open) || []).filter(p => p.sym === st.current && p.dir === k.dir);
       if (mine.length) {
-        const el = sheetElapsed();
-        return `<div class="regline on">✓ 已登记 ${mine.length} 笔：${mine.map((p, i) =>
-          `${p.lots || 1} 手 @${esc(p.price)}，已拿 <span class="elapsed${el[i].late ? " late" : ""}" data-eid="${esc(p.id)}">${v ? el[i].text : ""}</span>`).join("；")}。
-          拿过 ${redConst("hold_cut_min", 30)} 分钟、同向叠满时会提醒；平掉后在「行情」页点「已平」结算。</div>
+        const total = ((st.book && st.book.open) || []).filter(p => p.sym === st.current).length;
+        return `<div class="regline on">✓ 这个方向已登记 ${mine.length} 笔${total > mine.length ? `（这个品种一共 ${total} 笔）` : ""}，明细在上面「手里的单」里。
+          拿过 ${redConst("hold_cut_min", 30)} 分钟、同向叠满时会提醒；平掉就在那里点「已平」。</div>
           <button class="wide ghost" data-act="register">再登记一笔同向的单</button>
           ${mine.length >= redConst("stack_limit", 3) - 1 ? stackWarning(mine.length + 1) : ""}`;
       }
@@ -409,16 +423,58 @@
         <div class="muted">${esc(p.evidence)}</div><div class="intent">→ ${esc(p.intent)}</div></div>`;
     }
 
-    /** 品种页头部那对最新价 / 涨跌幅（纯文字，已转义） */
+    /** 品种页头部那对最新价 / 涨跌（纯文字，已转义）：点数、百分比、行情时间 */
     function sheetPrice() {
       const q = st.quotes[st.current];
+      const pts = q && q.change !== null && q.change !== undefined ? (q.change > 0 ? "+" : "") + q.change + " 点 · " : "";
       return { cls: "px " + cls(q && q.change), last: q ? esc(fmtPrice(q.last)) : "—",
-        small: q ? esc(pctTxt(q.change_pct)) + " · " + esc(q.time) : "等待行情" };
+        small: q ? esc(pts) + esc(pctTxt(q.change_pct)) + " · " + esc(q.time) : "等待行情" };
     }
 
-    /** 品种页每次刷新都会变、但不必重建页面的几个数：头部最新价、图下面那排关键数字、已拿多久 */
+    /** 持仓条上跟着行情变的几个数：离止损还差几点、浮动点数、浮动金额（给 app.js 原地更新用） */
+    function posFields(p, vol) {
+      const q = st.quotes[p.sym], d = distToStop(p, q);
+      const calc = vol !== false && q && q.last ? G.closeCalc(p, q.last, st.data.multiplier[pfxOf(p.sym)] || null, Date.now()) : null;
+      return [
+        { f: "pos-dist-" + p.id, base: "", text: d === null ? "" : String(d), cls: "" },
+        { f: "pos-pts-" + p.id, base: "", text: calc ? (calc.pts === 0 ? "0 点" : sgnTxt(calc.pts) + " 点") : "", cls: calc ? cls(calc.pts) : "" },
+        { f: "pos-yuan-" + p.id, base: "muted small ", text: calc ? (calc.yuan === null ? "这个品种没有乘数，算不出金额" : yuan(calc.yuan)) : "", cls: calc ? cls(calc.yuan || 0) : "" },
+      ];
+    }
+
+    /**
+     * 品种页里的「手里的单」条：这个品种登记过的单，带浮动点数 / 金额、离止损几点、已拿多久，能直接点「已平」。
+     * 跟着行情变的那几个数留 data-f 钩子（vol === false 的那次渲染里留空）。
+     */
+    function posStrip(sym, vol) {
+      const v = vol !== false;
+      const list = ((st.book && st.book.open) || []).filter(p => p.sym === sym);
+      if (!list.length) return "";
+      const cut = redConst("hold_cut_min", 30), now = Date.now();
+      let html = `<div class="card posstrip" id="posStrip"><div class="cardtitle">手里的单 <span class="tag">手动登记的，不是期货通的真实持仓</span></div>`;
+      for (const p of list) {
+        const q = st.quotes[sym];
+        if (st.closeId === p.id) {
+          html += `<form class="row closing" data-form="close" data-id="${esc(p.id)}"><span class="muted small">${p.dir === "long" ? "多" : "空"}平在</span>
+            <input name="exit" autocomplete="off" inputmode="decimal" value="${q && q.last ? esc(String(q.last)) : ""}" placeholder="平仓价">
+            <button type="submit" class="primary smallbtn">确认</button><button type="button" class="smallbtn" data-act="cancelclose">取消</button></form>`;
+          continue;
+        }
+        const late = now - p.ts >= cut * 60000, hit = G.stopHit(p, q), fld = posFields(p, vol);
+        html += `<div class="posrow${late ? " late" : ""}${hit ? " hitstop" : ""}" data-id="${esc(p.id)}">
+          <div class="l"><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span><span class="code">${p.lots || 1} 手 @${esc(p.price)}</span>
+            <div class="muted small">${stopLine(p, q, hit, "pos-dist-" + p.id, vol)} · 已拿 <span class="elapsed${late ? " late" : ""}" data-eid="${esc(p.id)}">${v ? fmtDur(now - p.ts) : ""}</span></div></div>
+          <div class="r"><div data-f="${fld[1].f}" class="${fld[1].cls}">${esc(fld[1].text)}</div><div data-f="${fld[2].f}" class="${fld[2].base}${fld[2].cls}">${esc(fld[2].text)}</div></div>
+          <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
+        </div>`;
+      }
+      return html + `</div>`;
+    }
+
+    /** 品种页每次刷新都会变、但不必重建页面的几个数：头部最新价、图下那排关键数字、已拿多久、持仓条上的浮动数 */
     function sheetVolatile() {
-      return { price: sheetPrice(), grid: quoteGridCells(), elapsed: sheetElapsed() };
+      const pos = ((st.book && st.book.open) || []).filter(p => p.sym === st.current);
+      return { price: sheetPrice(), grid: quoteGridCells().concat(pos.reduce((a, p) => a.concat(posFields(p, true)), [])), elapsed: sheetElapsed() };
     }
 
     /** 图下面那排关键数字：今开 / 最高 / 最低 / 昨结 / 成交量 / 持仓量 / 买价 / 卖价（开高低相对昨结变色） */
@@ -498,6 +554,8 @@
       return `<div class="alertbar"><form class="row" id="alertForm">${seg("aside", [["below", "跌到"], ["above", "涨到"]], f.side)}
           <input name="price" id="alertPrice" autocomplete="off" inputmode="decimal" placeholder="价格（留空 = 现价）" value="${esc(f.price || "")}">
           <button type="submit" class="smallbtn">提醒我</button></form>
+        <div class="presets"><span class="muted small">按现价</span>${[-0.01, -0.005, 0.005, 0.01].map(x =>
+          `<button type="button" data-pre="${x}" class="${x < 0 ? "down" : "up"}">${x < 0 ? "−" : "+"}${Math.abs(x * 100)}%</button>`).join("")}</div>
         ${mine.length ? `<div class="chips">${mine.map(a => alertChip(a, false)).join("")}</div>` : ""}
         <div class="muted small" id="alertMsg" data-def="${esc(ALERT_HINT)}">${esc(f.msg || ALERT_HINT)}</div></div>`;
     }
@@ -511,6 +569,16 @@
     /** 设置里的到价提醒清单（所有品种的） */
     function alertChips() {
       return (st.alerts || []).map(a => alertChip(a, true)).join("");
+    }
+
+    /** 品种页最底下固定着的操作条：常用的几下一伸手就够得着，不用来回滚。手里有这个品种的单时多一个「持仓」 */
+    function sheetBar(sym) {
+      const hasPos = ((st.book && st.book.open) || []).some(p => p.sym === sym);
+      return `<div class="sheetbar">
+        ${hasPos ? '<button data-act="jump" data-to="posStrip">持仓</button>' : ""}
+        <button data-act="jump" data-to="alertbar">⏰ 提醒</button>
+        <button data-act="jump" data-to="checkCard">🚦 自检</button>
+        <button data-act="ask" class="ask">问教练</button></div>`;
     }
 
     /** opts.volatile === false 时把上面那几个数留空——得到的是「去掉易变部分」的页面，用来判断其余内容变没变 */
@@ -536,10 +604,10 @@
       if (stop) {
         html += `<div class="card stopcard"><div class="risk stop">G12 判停：${v.n} 笔合计 ${esc(yuan(v.total_yuan))}——你在这个品种上实亏，实盘禁开仓。下面的分析拿来看盘可以，别拿来做开仓理由。</div></div>`;
       }
-      html += chartCard() + quoteGrid(vol) + alertBar() + checkCard(vol);
+      html += chartCard() + quoteGrid(vol) + posStrip(sym, vol) + alertBar() + checkCard(vol);
       if (!c) {
         html += `<div class="card empty">${esc(st.snapErr[sym] || "正在拉取日线、分钟线并计算…")}${st.snapErr[sym] ? `<div class="ask"><button data-act="refresh" class="primary">重试</button></div>` : ""}</div></div>`;
-        return html;
+        return html + sheetBar(sym);
       }
       const s = c.snap;
 
@@ -625,7 +693,7 @@
 
       html += `<button class="wide primary" data-act="ask">问教练：带上${esc(name)}的快照</button>
         <button class="wide ghost" data-act="refresh">重新计算</button></div>`;
-      return html;
+      return html + sheetBar(sym);
     }
 
     // ---------------------------------------------------------------- 教练
@@ -657,10 +725,12 @@
       return out.join("");
     }
 
-    function quickPrompts(ctxName) {
-      return ctxName
-        ? [`我想追多${ctxName}，帮我拆一下`, `${ctxName}能抄底吗？`, `现在这个位置，我该怎么办`]
-        : ["我今天特别想交易，先拦一下我", "又到 21 点了，提醒我该注意什么", "为什么我总是拿不住盈利单"];
+    /** 教练区的快捷问题：带着某个品种、手里有单、都没有，各给三个 */
+    function quickPrompts(ctxName, hasOpen) {
+      if (ctxName && hasOpen) return [`我手里的${ctxName}该不该继续拿`, `帮我看看${ctxName}是不是又叠多了`, `现在这个位置，我该怎么办`];
+      if (ctxName) return [`我想追多${ctxName}，帮我拆一下`, `${ctxName}能抄底吗？`, `现在这个位置，我该怎么办`];
+      if (hasOpen) return ["我手里这些单该怎么处理", "我今天是不是该停了", "别让我再开新仓，先拦一下我"];
+      return ["我今天特别想交易，先拦一下我", "又到 21 点了，提醒我该注意什么", "为什么我总是拿不住盈利单"];
     }
 
     return {

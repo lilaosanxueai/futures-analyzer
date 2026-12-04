@@ -200,15 +200,22 @@ assert.strictEqual(C.fmtP(2177, 0), "2177");
 assert.strictEqual(C.fmtP(NaN, 1), "--");
 ok("格式：价格位数跟最新价走，量/仓用万、亿");
 
-// ---- 标线摆位：范围外的不画；标签挤在一起时错开；贴着底部时整组往上顶，不出界（top / bottom 是标签中心的上下限）
+// ---- 标线摆位：坏数据不画；标签挤在一起时错开；贴着底部时整组往上顶，不出界（top / bottom 是标签中心的上下限）
 const yOf = p => 200 - p;                      // 价格 100 → y=100，90 → 110
-let lay = C.layoutLevels([{ kind: "entry", price: 100 }, { kind: "stop", price: 90 }, { kind: "alert", price: 150 }, { kind: "alert", price: 0 }], yOf, 50, 120, 8, 192);
-assert.deepStrictEqual(lay.map(x => [x.level.kind, x.y]), [["entry", 100], ["stop", 116]]);   // 150 超出范围、0 是坏数据 → 不画；两条线只差 10px → 下面那个标签挪到 116
+let lay = C.layoutLevels([{ kind: "entry", price: 100 }, { kind: "stop", price: 90 }, { kind: "alert", price: 0 }], yOf, 50, 120, 8, 192);
+assert.deepStrictEqual(lay.map(x => [x.level.kind, x.y]), [["entry", 100], ["stop", 116]]);   // 0 是坏数据 → 不画；两条线只差 10px → 下面那个标签挪到 116
 lay = C.layoutLevels([{ price: 119 }, { price: 118.5 }, { price: 118 }], yOf, 50, 120, 8, 192);
 assert.deepStrictEqual(lay.map(x => x.y), [81, 97, 113]);
 lay = C.layoutLevels([{ price: 110 }, { price: 109 }, { price: 108 }], p => 300 - p, 50, 120, 8, 192);   // y = 190 / 191 / 192，都贴着底
 assert.deepStrictEqual(lay.map(x => x.y), [160, 176, 192]);
+// 范围之外的：在图上方（150 > 120）的贴顶边、在图下方（40 < 50）的贴底边，标上方向；中间那个照常贴线
+lay = C.layoutLevels([{ price: 150 }, { price: 119 }, { price: 40 }], yOf, 50, 120, 8, 192);
+assert.deepStrictEqual(lay.map(x => [x.edge || "", x.y]), [["up", 8], ["", 81], ["down", 192]]);
+lay = C.layoutLevels([{ price: 130 }, { price: 119 }, { price: 118.5 }], yOf, 50, 120, 8, 192);   // 顶边提示离得远（73px）→ 不挤
+assert.deepStrictEqual(lay.map(x => [x.edge || "", x.y]), [["up", 8], ["", 81], ["", 97]]);
+lay = C.layoutLevels([{ price: 130 }, { price: 58 }, { price: 57 }], p => p - 45, 50, 120, 8, 192);   // y = 13 / 12，紧挨着顶边提示 → 被挤到 24 / 40
+assert.deepStrictEqual(lay.map(x => [x.edge || "", x.y]), [["up", 8], ["", 24], ["", 40]]);
 assert.strictEqual(C.layoutLevels(null, yOf, 0, 1, 0, 1).length, 0);
-ok("标线摆位：范围外的不画，标签挤在一起时错开、贴底不出界");
+ok("标线摆位：坏数据不画，标签挤在一起时错开、贴底不出界，范围外的贴边提示");
 
 console.log("\n走势图数据整理全部通过（" + n + " 组）");

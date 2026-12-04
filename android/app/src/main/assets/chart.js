@@ -264,14 +264,17 @@
   }
 
   /**
-   * 图上的标线摆在哪里：只留落在当前价格范围 [lo, hi] 里的；标签默认贴着线（y 是线的高度），
-   * 两根线离得太近时把标签错开——先从上往下推开，推到底部之外了再从下往上顶回来。纯函数，方便测。
+   * 图上的标线摆在哪里。落在当前价格范围 [lo, hi] 里的贴着线（y 是线的高度）；在范围之上的贴着顶边（edge "up"）、
+   * 之下的贴着底边（edge "down"）——只给个提示，不画线，免得止损价离得远一点就从图上消失了。
+   * 标签离得太近时错开：先从上往下推开，推到底部之外了再从下往上顶回来。纯函数，方便测。
    */
   function layoutLevels(levels, y, lo, hi, top, bottom) {
     const out = [];
     for (const lv of levels || []) {
-      if (!lv || !(lv.price > 0) || lv.price < lo || lv.price > hi) continue;
-      out.push({ level: lv, y: y(lv.price) });
+      if (!lv || !(lv.price > 0)) continue;
+      if (lv.price > hi) out.push({ level: lv, y: top, edge: "up" });
+      else if (lv.price < lo) out.push({ level: lv, y: bottom, edge: "down" });
+      else out.push({ level: lv, y: y(lv.price) });
     }
     out.sort((a, b) => a.y - b.y);
     for (let i = 1; i < out.length; i++) if (out[i].y - out[i - 1].y < LEVEL_GAP) out[i].y = out[i - 1].y + LEVEL_GAP;
@@ -416,15 +419,17 @@
       }
     }
 
-    /** 标线：开仓价 / 止损价 / 到价提醒价（数据由 app.js 给）。只画落在当前价格范围里的，标签贴着图左缘 */
+    /** 标线：开仓价 / 止损价 / 到价提醒价（数据由 app.js 给）。在价格范围里的画线、标签贴着左缘；范围外的只在图的上 / 下边缘给个带箭头的提示 */
     function drawLevels(y, lo, hi, plotL, plotR, top, bottom) {
       if (!st.levels.length) return;
       for (const it of layoutLevels(st.levels, y, lo, hi, top + 8, bottom - 8)) {
-        const lv = it.level, col = LEVEL_COLOR[lv.kind] || CROSS, ly = Math.round(y(lv.price)) + 0.5;
+        const lv = it.level, col = LEVEL_COLOR[lv.kind] || CROSS, fg = LEVEL_TEXT[lv.kind] || "#fff";
+        if (it.edge) { box(plotL + 2, it.y, lv.label + (it.edge === "up" ? " ▲" : " ▼"), col, "left", fg); continue; }
+        const ly = Math.round(y(lv.price)) + 0.5;
         g.strokeStyle = col; g.lineWidth = lv.kind === "stop" ? 1.5 : 1; g.setLineDash(LEVEL_DASH[lv.kind] || [4, 3]);
         g.beginPath(); g.moveTo(plotL, ly); g.lineTo(plotR, ly); g.stroke();
         g.setLineDash([]); g.lineWidth = 1;
-        box(plotL + 2, it.y, lv.label, col, "left", LEVEL_TEXT[lv.kind] || "#fff");
+        box(plotL + 2, it.y, lv.label, col, "left", fg);
       }
     }
 
