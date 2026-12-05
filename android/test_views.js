@@ -80,4 +80,24 @@ ok("教练快捷问题：手里有单时换成怎么处理手里的单");
 }
 ok("止损价：持仓行里点得开、表单在那一行下面；「最多亏多少元」按乘数和手数反推，品种页里价格走原地更新");
 
+// ---- 行情停更：品种页页头里留一个钩子（app.js 每秒只改这一条的文字），页面其余部分不受它影响
+{
+  const S = require("./app/src/main/assets/sources.js"), G = require("./app/src/main/assets/guard.js"), E = require("./app/src/main/assets/engine.js");
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));   // 与 app.js 里的 esc 一致
+  const st = { quotes: {}, snaps: {}, snapErr: {}, min: {}, book: { open: [], closed: [] }, redline: null, data: { multiplier: {} }, watch: ["MA0"], current: "MA0",
+    check: { dir: "long", held: 0, stop: "", lots: 1 }, alertForm: { side: "below", price: "", msg: "" }, alerts: [], closeId: null, editStopId: null, stale: null };
+  const V3 = global.window.SzdViews({ st, S, G, esc, cls: v => (v > 0 ? "up" : v < 0 ? "down" : "flat"), fmtPrice: v => String(v), pctTxt: () => "", num: () => "",
+    yuan: E.fmtYuan, fmtWan: v => String(v), pfxOf: s => s.replace(/\d+$/, ""), dirChip: () => "", symName: sym => sym, verdictOf: () => null });
+  const HOOK = '<div class="stale" data-f="sheetstale" hidden></div>';
+  const plain = V3.sheet({ volatile: false });
+  assert.strictEqual(plain.split(HOOK).length - 1, 1);                                                  // 钩子在页头里，只有一个
+  assert.ok(plain.indexOf(HOOK) > plain.indexOf("sheet-head") && plain.indexOf(HOOK) < plain.indexOf("sheet-body"));
+  assert.strictEqual(V3.sheet({ volatile: true }).split(HOOK).length - 1, 1);                            // 跟着变的那次渲染里它照样是空的：文字只由 app.js 往里填，不参与「页面变没变」的比较
+  assert.strictEqual(V3.staleHtml(null), "");
+  const html = V3.staleHtml({ head: "行情停更 1 分 05 秒", sub: "上次 14:00:00 拿到行情（<网络不通>）。屏幕上的价格是旧的" });
+  assert.ok(html.startsWith("<b>⚠ 行情停更 1 分 05 秒</b><br><span>") && html.includes("（&lt;网络不通&gt;）") && !html.includes("<网络不通>"), html);
+  assert.ok(plain.includes("回到 App 时会按 1 分钟线补查"));                                               // 到价提醒的说明里写明了会补查
+}
+ok("行情停更：品种页页头留着那条提示的钩子，文字来自 app.js；提示里的尖括号照常转义");
+
 console.log("\n页面模板的纯函数全部通过（" + n + " 组）");

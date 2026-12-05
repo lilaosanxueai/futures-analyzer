@@ -596,7 +596,7 @@
       }).join("")}</div><canvas class="chart" id="chart"></canvas><div class="chartinfo" id="chartInfo"></div>${c ? momentumBlock(c) : ""}</div>`;
     }
 
-    const ALERT_HINT = "只在开着 App 时盯着（约 8 秒看一次行情），切到后台不会响。";
+    const ALERT_HINT = "只在开着 App 时盯着（约 8 秒看一次行情），切到后台不会响；回到 App 时会按 1 分钟线补查这段时间到没到过价。";
 
     /** 到价提醒：跌到 / 涨到某个价就提醒，价格留空 = 现价。下面列着这个品种已有的提醒，点 ✕ 删掉 */
     function alertBar() {
@@ -621,6 +621,16 @@
     /** 设置里的到价提醒清单（所有品种的） */
     function alertChips() {
       return (st.alerts || []).map(a => alertChip(a, true)).join("");
+    }
+
+    /** 行情停更那条提示的两行字（主页面顶上和品种页页头共用）。文字来自 app.js，已经算好，这里只负责摆 */
+    function staleHtml(s) {
+      return s ? `<b>⚠ ${esc(s.head)}</b><br><span>${esc(s.sub)}</span>` : "";
+    }
+
+    /** 品种页页头里的「行情停更」提示条。跟着变的内容每次渲染都留空（app.js 每秒只改这一条的文字），页面的其余部分才比得出变没变 */
+    function staleBar() {
+      return `<div class="stale" data-f="sheetstale" hidden></div>`;
     }
 
     /** 品种页最底下固定着的操作条：常用的几下一伸手就够得着，不用来回滚。手里有这个品种的单时多一个「持仓」 */
@@ -652,7 +662,7 @@
         <button class="star${inWatch ? " on" : ""}" data-act="star" aria-label="${inWatch ? "移出自选" : "加入自选"}">${inWatch ? "★" : "☆"}</button>
         <div class="${pr.cls}" data-f="hpxwrap"><span data-f="hpx">${vol ? pr.last : ""}</span><small data-f="hpct">${vol ? pr.small : ""}</small></div>
       </div>${tabs.length > 1 ? `<div class="symtabs">${tabs.map(s =>
-        `<button class="symtab${s === sym ? " on" : ""}" data-goto="${esc(s)}">${esc(symName(s))}</button>`).join("")}</div>` : ""}</div><div class="sheet-body">`;
+        `<button class="symtab${s === sym ? " on" : ""}" data-goto="${esc(s)}">${esc(symName(s))}</button>`).join("")}</div>` : ""}${staleBar()}</div><div class="sheet-body">`;
       if (stop) {
         html += `<div class="card stopcard"><div class="risk stop">G12 判停：${v.n} 笔合计 ${esc(yuan(v.total_yuan))}——你在这个品种上实亏，实盘禁开仓。下面的分析拿来看盘可以，别拿来做开仓理由。</div></div>`;
       }
@@ -789,6 +799,7 @@
       redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus, movers: movers,
       signals: signals, redline: redline, sheet: sheet, sheetVolatile: sheetVolatile, chatMsg: chatMsg, mdLite: mdLite,
       quickPrompts: quickPrompts, positionsCard: positionsCard, posStrip: posStrip, stopChipFields: stopChipFields, fmtDur: fmtDur, alertChips: alertChips, momentumRead: momentumRead,
+      staleHtml: staleHtml,
     };
   };
 })();

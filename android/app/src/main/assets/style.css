@@ -45,6 +45,12 @@ button, .qcard, .symtab { touch-action: manipulation; }   /* 快速连点不触�
 .alert.red { background: #3b1118; border: 1px solid #7f1d1d; color: #fecaca; }
 .alert.warn { background: #3a2a10; border: 1px solid #78350f; color: #fde68a; }
 .alert .smallbtn { margin-left: 8px; vertical-align: middle; }
+/* 行情停更：盯着的品种正在交易、却太久没拿到新行情。自己一条，不走横幅——横幅会被「拿久了」「停手线」占着，
+   价格冻在屏幕上人看不出是「没变」还是「没拿到」。主页面顶上一条，品种页页头里一条 */
+.stale { max-width: 560px; margin: 8px auto 0; padding: 8px 12px; border-radius: 12px; width: calc(100% - 24px);
+  background: #3a2a10; border: 1px solid var(--warn); color: #fde68a; font-size: 13.5px; line-height: 1.45; user-select: none; }
+.stale b { color: #fff; }
+.sheet-head .stale { width: auto; margin: 8px 0 0; padding: 6px 10px; font-size: 12.5px; }
 .linkbtn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-decoration: underline dotted; vertical-align: baseline; }   /* 看着是字、其实是按钮：横幅「另有」里的每条、持仓行的止损价 */
 /* 提醒触发时最上面飘的一条（品种页、设置弹层都盖着顶部横幅） */
 .toast { position: fixed; top: calc(var(--sat) + 10px); left: 50%; transform: translateX(-50%); z-index: 45; width: max-content; max-width: calc(100% - 24px);

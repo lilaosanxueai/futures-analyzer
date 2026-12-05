@@ -220,5 +220,60 @@ expect("小数位数跟着现价走", G.stopFor(100, "long", 589.3, 1000, 1, 1) 
 expect("没有乘数 / 现价 / 手数 / 金额 → null", G.stopFor(100, "long", 3366, null, 1) === null && G.stopFor(100, "long", null, 10, 1) === null && G.stopFor(100, "long", 3366, 10, 0) === null && G.stopFor(0, "long", 3366, 10, 1) === null);
 expect("算出来不在 0 以上 → null", G.stopFor(1e9, "long", 3366, 10, 1) === null);
 
+// 18 行情停更：盯着的品种正在交易、太久没拿到新行情才算；刚回到前台的不算；没有要盯的不算
+const T0 = Date.UTC(2026, 11, 7, 6, 0);   // 北京时间周一 14:00
+expect("拿到行情 20 秒内不算停更", G.quoteStale({ qTs: T0, watching: true, pollMs: 8000 }, T0 + 19999) === null);
+expect("拉失败过：满 20 秒就算停更", G.quoteStale({ qTs: T0, watching: true, failing: true, pollMs: 8000 }, T0 + 20000).ageMs === 20000);
+expect("没失败只是慢：等到三个拉取周期（44 秒）", G.quoteStale({ qTs: T0, watching: true, pollMs: 8000 }, T0 + 43999) === null && G.quoteStale({ qTs: T0, watching: true, pollMs: 8000 }, T0 + 44000).failing === false);
+expect("休市时拉得慢，门槛跟着放长（200 秒）", G.quoteStale({ qTs: T0, watching: true, pollMs: 60000 }, T0 + 199999) === null && G.quoteStale({ qTs: T0, watching: true, pollMs: 60000 }, T0 + 200000) !== null);
+expect("没有正在交易的品种要盯 → 不报", G.quoteStale({ qTs: T0, watching: false, failing: true, pollMs: 8000 }, T0 + 3600000) === null);
+expect("刚回到前台 5 秒内不报（第一个请求还没回来）", G.quoteStale({ qTs: T0, watching: true, pollMs: 8000, wakeMs: T0 + 600000 }, T0 + 604000) === null &&
+  G.quoteStale({ qTs: T0, watching: true, pollMs: 8000, wakeMs: T0 + 600000 }, T0 + 605000).ageMs === 605000);
+expect("从没拿到过行情 / 什么都没传 → null", G.quoteStale({ qTs: 0, watching: true, failing: true }, T0) === null && G.quoteStale(null, T0) === null && G.quoteStale(undefined, T0) === null);
+let st1 = G.staleText({ ageMs: 65000, failing: true }, T0, "请求超时");
+expect("提示写明停了多久、上次几点拿到、失败原因、现在有什么看不到", st1.head === "行情停更 1 分 05 秒" && /上次 14:00:00 拿到行情（请求超时）/.test(st1.sub) && /止损到没到、到价提醒/.test(st1.sub), JSON.stringify(st1));
+st1 = G.staleText({ ageMs: 3725000, failing: false }, T0, "");
+expect("过一个多小时换成「小时 分」；没有原因不写括号", st1.head === "行情停更 1 小时 02 分" && /上次 14:00:00 拿到行情。/.test(st1.sub), JSON.stringify(st1));
+
+// 19 没盯着的那段时间：用 1 分钟线补查到没到过止损线 / 提醒价。分钟线的标签是这一分钟的结束时刻："14:02" 这一根覆盖 14:01:00–14:01:59
+const M = min => T0 + min * 60000;   // 以 14:00 为起点
+const mk = (min, high, low) => ({ ts: M(min), high: high, low: low });
+//        标签   高    低
+const bars = [mk(0, 101, 90),     // 覆盖 13:59–14:00：正好在窗口开始那一刻走完，不算
+  mk(1, 102, 100.5), mk(2, 103, 94), mk(4, 100, 99.5), mk(5, 99, 98), mk(6, 100.5, 96),
+  mk(7, 101, 93)];                 // 覆盖 14:06–14:07：窗口结束之后才开始
+const minuteOf = sym => (sym === "MA0" ? bars : sym === "V0" ? bars.slice().reverse() : null);
+let gh = G.gapHits([{ id: "s1", sym: "MA0", side: "below", price: 99, since: 0 }], minuteOf, M(0), M(6));
+expect("多单止损 99：窗口里最低到过 94（14:01 那一分钟），报最深的那一根", gh.length === 1 && gh[0].id === "s1" && gh[0].ext === 94 && gh[0].at === M(1), JSON.stringify(gh));
+expect("窗口开始前（13:59 最低 90）、结束后（14:06 最低 93）的那两根都不算", G.gapHits([{ id: "s", sym: "MA0", side: "below", price: 91, since: 0 }], minuteOf, M(0), M(6)).length === 0 &&
+  G.gapHits([{ id: "s", sym: "MA0", side: "below", price: 93.5, since: 0 }], minuteOf, M(0), M(6)).length === 0);
+gh = G.gapHits([{ id: "s2", sym: "MA0", side: "below", price: 96, since: 0 }], minuteOf, M(0), M(6));
+expect("止损 96：14:01 最低 94 和 14:05 最低 96 都碰到，取更深的 94", gh.length === 1 && gh[0].ext === 94 && gh[0].at === M(1), JSON.stringify(gh));
+gh = G.gapHits([{ id: "s3", sym: "MA0", side: "below", price: 96, since: M(5) }], minuteOf, M(0), M(6));
+expect("止损是 14:05 才写的：只看之后的那几分钟 → 14:05 最低 96", gh.length === 1 && gh[0].ext === 96 && gh[0].at === M(5), JSON.stringify(gh));
+expect("线是窗口结束那一刻才定的 → 什么都不算", G.gapHits([{ id: "s", sym: "MA0", side: "below", price: 90, since: M(6) }], minuteOf, M(0), M(6)).length === 0);
+gh = G.gapHits([{ id: "s4", sym: "MA0", side: "above", price: 102, since: 0 }], minuteOf, M(0), M(6));
+expect("空单的止损（涨到）：看最高价，最高 103 在 14:01 那一分钟", gh.length === 1 && gh[0].ext === 103 && gh[0].at === M(1) && gh[0].side === "above", JSON.stringify(gh));
+expect("等于线价也算碰到；高一分不算（都只看 14:05 之后那一根）", G.gapHits([{ id: "s", sym: "MA0", side: "below", price: 96, since: M(5) }], minuteOf, M(0), M(6)).length === 1 &&
+  G.gapHits([{ id: "s", sym: "MA0", side: "below", price: 95.99, since: M(5) }], minuteOf, M(0), M(6)).length === 0);
+gh = G.gapHits([{ id: "a", sym: "MA0", side: "below", price: 99, since: 0 }, { id: "b", sym: "V0", side: "above", price: 102.5, since: 0 },
+  { id: "c", sym: "ZZ0", side: "below", price: 100, since: 0 }, { id: "d", sym: "MA0", side: "below", price: 0, since: 0 }, null],
+  minuteOf, M(0), M(6));
+expect("多条线各查各的：顺序倒过来的分钟线结果一样；没有分钟线的、价格不对的都跳过", gh.length === 2 && gh[0].id === "a" && gh[1].id === "b" && gh[1].ext === 103, JSON.stringify(gh));
+expect("没有线 / 没有分钟线 / 窗口为空 → 空", G.gapHits([], minuteOf, M(0), M(6)).length === 0 && G.gapHits(null, minuteOf, M(0), M(6)).length === 0 &&
+  G.gapHits([{ id: "s", sym: "MA0", side: "below", price: 99 }], null, M(0), M(6)).length === 0 && G.gapHits([{ id: "s", sym: "MA0", side: "below", price: 99 }], () => [null, { ts: 0 }], M(0), M(6)).length === 0);
+// 怎么说
+let gt = G.gapText({ sym: "MA0", side: "below", price: 99, ext: 94, at: M(1), dir: "long" }, { nameOf: () => "甲醇", last: 99.5, from: M(0), to: M(6) });
+expect("止损到过线：哪一分钟、最低多少、现在多少；说明里带着那段时间和「一分钟以内看不到」", gt.text === "甲醇多单的止损 99 到过线：14:01 那一分钟最低 94，现在 99.5" && gt.short === "甲醇的止损到过线" &&
+  /没盯着的那段时间（14:00 到 14:06）/.test(gt.detail) && /现在在止损线里面/.test(gt.detail) && /一分钟以内/.test(gt.detail), JSON.stringify(gt));
+gt = G.gapText({ sym: "MA0", side: "above", price: 102, ext: 103, at: M(1) - 86400000, dir: "short" }, { nameOf: () => "甲醇", last: 102.5, from: M(0) - 86400000, to: M(6) });
+expect("空单看最高价；现在还在止损线外面；跨了天的时间和触碰的那一分钟都带上月日", /甲醇空单的止损 102 到过线：12-06 14:01 那一分钟最高 103，现在 102\.5/.test(gt.text) &&
+  /没盯着的那段时间（12-06 14:00 到 12-07 14:06）/.test(gt.detail) && /现在还在止损线外面/.test(gt.detail), JSON.stringify(gt));
+gt = G.gapText({ sym: "MA0", side: "below", price: 100, ext: 94, at: M(1) }, { nameOf: () => "甲醇", from: M(0), to: M(6) });
+expect("到价提醒：跌到过、提醒用掉；没有现价就不提现在", gt.text === "⏰ 甲醇 跌到过 100：14:01 那一分钟最低 94" && gt.short === "甲醇跌到过 100" && /提醒用掉了/.test(gt.detail) && !/现在/.test(gt.text), JSON.stringify(gt));
+gt = G.gapText({ sym: "MA0", side: "above", price: 100, ext: 103, at: M(2) }, {});
+expect("不传名称就用代码；不传那段时间的起止就只写哪一分钟（带上月日）；涨到过", gt.text === "⏰ MA0 涨到过 100：12-07 14:02 那一分钟最高 103" && gt.short === "MA0涨到过 100" &&
+  /没盯着的那段时间里，1 分钟线碰到了这条提醒价/.test(gt.detail), JSON.stringify(gt));
+
 console.log(fails ? `\n${fails} 条没过` : "\n自检逻辑全部通过");
 process.exit(fails ? 1 : 0);

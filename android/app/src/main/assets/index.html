@@ -20,6 +20,7 @@
   <button id="btnSettings" class="iconbtn" aria-label="设置">⚙</button>
 </header>
 
+<div id="stale" class="stale" hidden></div>
 <div id="alert" class="alert" hidden></div>
 <div id="toast" class="toast" hidden></div>
 <div id="ptr" class="ptr" hidden>下拉刷新</div>
@@ -78,7 +79,7 @@
     <h3>到价提醒</h3>
     <div id="alertChips" class="chips"></div>
     <h3>显示</h3>
-    <label class="switchrow"><span><b>交易时段屏幕常亮</b><small class="muted">自选里有品种在交易时屏幕不自动熄灭；休市后恢复系统的设置</small></span><input type="checkbox" id="keepOn"><i></i></label>
+    <label class="switchrow"><span><b>交易时段屏幕常亮</b><small class="muted">自选、手里的单、到价提醒里有品种在交易时屏幕不自动熄灭；休市后恢复系统的设置</small></span><input type="checkbox" id="keepOn"><i></i></label>
     <h3>纪律（只在这台手机上）</h3>
     <form id="ruleForm" class="row">
       <input id="lossMax" type="number" inputmode="decimal" min="0" step="50" autocomplete="off" placeholder="今天最多亏多少元（留空 = 不设）" aria-label="今天最多亏多少元">

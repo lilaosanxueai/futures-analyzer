@@ -22,7 +22,7 @@
   const pfxOf = sym => sym.replace(/\d+$/, "");
   const DIR = { long: ["多", "up"], short: ["空", "down"], watch: ["观望", "flat"] };
   const dirChip = d => { const x = DIR[d] || DIR.watch; return '<span class="chip ' + x[1] + '">' + x[0] + "</span>"; };
-  const errText = e => (e && e.name === "AbortError" ? "请求超时" : e && e.message ? e.message : "未知错误");
+  const errText = e => (e && e.name === "AbortError" ? "请求超时" : e && e.message === "Failed to fetch" ? "网络不通" : e && e.message ? e.message : "未知错误");
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
     /** 存不下（多半是日线缓存把 localStorage 占满了）：把日线缓存清掉再试一次——自选、提醒这些小东西不能跟着存不进去 */
@@ -65,7 +65,9 @@
   const st = {
     data: null, redline: null, V: null,
     watch: [],
-    quotes: {}, qTs: 0, qTry: 0, qErr: "", qMissing: [],   // qTry：上一次真的去拉行情的时刻（拉失败了 qTs 不动，靠它节流）；qMissing：接口没返回的代码
+    quotes: {}, qTs: 0, qTry: 0, qErr: "", qFail: false, qMissing: [],   // qTry：上一次真的去拉行情的时刻（拉失败了 qTs 不动，靠它节流）；qFail：上一次拉取失败了（qErr 里也可能是「代码不对」那种拉成功了的消息）；qMissing：接口没返回的代码
+    qSeen: LS.get("szd.qts", 0) || 0,   // 上一次拿到行情的时刻，跨启动记着：App 没开着的那段时间，从这儿到现在补查
+    stale: null,                        // 行情停更的提示 { head, sub }｜null（每秒算一次；主页面顶上一条、品种页页头一条）
     snaps: {}, snapErr: {}, snapFail: {}, busy: {},   // snaps: sym → { snap, sig, daily, ts }；snapFail: sym → 上次算失败的时刻
     min: {},                               // sym → { rows, ts }
     daily: LS.get("szd.daily", {}) || {},  // sym → { rows, ts }（落到本地，下次启动先用旧的）
@@ -100,6 +102,19 @@
 
   /** 核心品种的主连代码：行情页的「市场概览」用它们的涨跌榜，所以每次连行情一起拉 */
   const coreList = () => (st.data && st.data.core_varieties || []).map(p => p + "0");
+
+  /** App 刚回到前台的时刻：头 5 秒不判「行情停更」（第一个请求还没回来，别闪一下） */
+  let wakeMs = Date.now();
+
+  /** 此刻有谁的价格要盯：自选、手里登记的单、到价提醒里，有一个品种正在交易就算 */
+  function watchingActive() {
+    if (!st.data) return false;
+    const night = st.data.night_close;
+    for (const s of st.watch) if (S.domesticSessionActive(pfxOf(s), night)) return true;
+    for (const p of st.book.open) if (S.domesticSessionActive(pfxOf(p.sym), night)) return true;
+    for (const a of st.alerts) if (S.domesticSessionActive(pfxOf(a.sym), night)) return true;
+    return false;
+  }
 
   // ---------------------------------------------------------------- 网络：一律走 /proxy
 
@@ -155,15 +170,23 @@
       try {
         const q = S.parseHq(await sinaText(S.HQ_URL + want.map(s => "nf_" + s).join(",")));
         if (!Object.keys(q).length) throw new Error("接口没有返回数据");
+        // 这次运行里拿到过行情，上一次拿到的时刻就是 st.qTs；刚启动时是上次运行最后拿到的那个时刻
+        const seenBefore = st.qTs || st.qSeen;
         st.quotes = Object.assign({}, q);
         st.qTs = Date.now();
+        st.qSeen = st.qTs;
+        LS.set("szd.qts", st.qTs);
         // 「代码可能不对」只针对自选：核心品种里个别没有行情的不算用户的错
         const missing = st.watch.filter(s => !q[s]);
         st.qMissing = missing;
         st.qErr = missing.length ? missing.join("、") + " 没有行情（代码可能不对）" : "";
+        st.qFail = false;
         checkAlerts();
+        // 两次拿到行情之间隔得太久（切到后台、断网、App 没开着）：拿分钟线补查这段时间到没到过线
+        if (seenBefore && st.qTs - seenBefore >= GAP_MS) afterGap(seenBefore, st.qTs);
       } catch (e) {
         st.qErr = "行情获取失败：" + errText(e);
+        st.qFail = true;
       } finally {
         quoteReq = null;
       }
@@ -192,10 +215,10 @@
     }
   }
 
-  async function getMinute(sym) {
+  async function getMinute(sym, force) {
     const m = st.min[sym];
     const ttl = S.isTradingTime() ? 45000 : 600000;   // 收盘后分钟线不再变，10 分钟换一次就够
-    if (m && Date.now() - m.ts < ttl) return m.rows;
+    if (!force && m && Date.now() - m.ts < ttl) return m.rows;
     const rows = S.parseMinute(await sinaText(S.MIN_URL + sym + "&type=1", "utf-8"));
     if (!rows) throw new Error("分钟线解析失败");
     st.min[sym] = { ts: Date.now(), rows: rows };
@@ -409,6 +432,23 @@
     LS.set("szd.stopday", st.stopDay);
   }
 
+  /**
+   * 行情停更的提示条：盯着的品种正在交易、却太久没拿到新行情。它自己一条，不走下面的横幅——
+   * 横幅一次只展开一条，拿久了、停手线那些一直在的提醒会把「网断了」盖住，价格冻在屏幕上都没人知道。
+   * 主页面顶上一条（#stale），品种页页头里一条（品种页盖着主页面）。每次只改文字。
+   */
+  function renderStale() {
+    const G = window.SzdGuard;
+    const raw = st.data && G ? G.quoteStale({ qTs: st.qTs, failing: st.qFail, pollMs: pollDelay(), watching: watchingActive(), wakeMs: wakeMs }) : null;
+    st.stale = raw ? G.staleText(raw, st.qTs, raw.failing ? st.qErr.replace(/^行情获取失败：/, "") : "") : null;
+    const html = st.stale && st.V ? st.V.staleHtml(st.stale) : "";
+    for (const el of [$("#stale"), $("#sheet").querySelector('[data-f="sheetstale"]')]) {
+      if (!el) continue;
+      el.hidden = !st.stale;
+      if (st.stale && el.innerHTML !== html) el.innerHTML = html;
+    }
+  }
+
   function renderAlert() {
     const el = $("#alert");
     const now = Date.now();
@@ -416,6 +456,10 @@
     const mins = d.getHours() * 60 + d.getMinutes();
     const hours = (st.redline && st.redline.bad_hours) || [];
     const G = window.SzdGuard;
+    // 行情拉不到（断网）：有品种正在交易时归上面的「行情停更」提示条管，这里不重复；休市时写在这里——
+    // 有别的提醒也照样带着，别让「拿久了」「停手线」把它盖住。请求成功了、只是个别代码没返回行情的（代码可能不对）不受这个影响，一直写在这里
+    const qErrTxt = st.qErr && (!watchingActive() || !st.qFail)
+      ? st.qErr + (st.qFail && Object.keys(st.quotes).length ? "（下面显示的是上一次拿到的行情）" : "") : "";
     // 把行情和乘数一起传进去才会判「止损价到了」和浮动；手机上设的停手线、今天到没到过线也一起传
     const posAlerts = G ? (latchStop(G.lossState(st.book, st.rules, now, lossOpt())),
       G.positionAlerts(st.book, st.redline, now, Object.assign({ nameOf: helpers().symName, rules: st.rules }, lossOpt()))) : [];
@@ -435,14 +479,13 @@
     const list = [];
     const posItem = x => ({ id: "pos:" + x.kind + ":" + (x.id || ""), kind: x.kind, text: x.text, detail: x.detail, sym: x.sym });
     for (const x of posAlerts) if (x.kind !== "over" && x.kind !== "loss") list.push(posItem(x));
-    // 这次运行里触发的到价提醒（还没点「知道了」的）
-    const fired = st.alertLog.filter(x => !st.alertAck[x.key]);
-    if (fired.length) {
-      const a = fired[0];
-      list.push({ kind: "fired", id: "fired:" + a.key, sym: a.sym, key: a.key,
-        text: "⏰ " + helpers().symName(a.sym) + (a.side === "below" ? " 跌到 " : " 涨到 ") + a.price + "：现价 " + a.last,
-        short: "到价提醒：" + helpers().symName(a.sym) + (a.side === "below" ? " 跌到 " : " 涨到 ") + a.price + (fired.length > 1 ? " 等 " + fired.length + " 条" : ""),
-        detail: "到价提醒" });
+    // 这次运行里触发的到价提醒、和补查出来的「到过线」「到过价」（还没点「知道了」的）：每条各自一项，各自有自己的「知道了」
+    for (const a of st.alertLog.filter(x => !st.alertAck[x.key])) {
+      const name = helpers().symName(a.sym), last = st.quotes[a.sym] && st.quotes[a.sym].last;
+      const t = a.gap && G ? G.gapText(a, { nameOf: helpers().symName, last: last, from: a.from, to: a.to })
+        : { text: "⏰ " + name + (a.side === "below" ? " 跌到 " : " 涨到 ") + a.price + "：现价 " + a.last,
+            short: name + (a.side === "below" ? "跌到 " : "涨到 ") + a.price, detail: "到价提醒" };
+      list.push(Object.assign({ kind: "fired", id: "fired:" + a.key, sym: a.sym, key: a.key }, t));
     }
     for (const x of posAlerts) if (x.kind === "loss" || x.kind === "over") list.push(posItem(x));
     // 失血钟点：整点，以及开盘前 15 分钟先打招呼（冲动往往在钟点到来之前就开始了）
@@ -453,10 +496,10 @@
     if (soon && !bad) list.push({ kind: "soon", id: "soon:" + soon.x.hour, text: "再过 " + soon.left + " 分钟到 " + soon.x.hour + ":00",
       detail: "那是你历史里统计上最亏的钟点（" + soon.x.n + " 笔开仓，合计 " + yuan(soon.x.total_yuan) + "）。开盘前后这一小时，能不做就不做。" });
     if (!list.length) {
-      if (st.qErr) {
+      if (qErrTxt) {
         el.hidden = false;
         el.className = "alert warn";
-        el.textContent = st.qErr + (Object.keys(st.quotes).length ? "（下面显示的是上一次拿到的行情）" : "");
+        el.textContent = qErrTxt;
       } else {
         el.hidden = true;
       }
@@ -475,6 +518,8 @@
       html += '<br><span class="small">另有：' + rest.map(x => '<button class="linkbtn" data-pin="' + esc(x.id) + '">' + esc(x.short || x.text) + "</button>").join(" · ") +
         (list.length > 4 ? " 等 " + (list.length - 1) + " 条" : "") + "</span>";
     }
+    // 休市时行情拿不到：横幅里有别的提醒也带着这一句
+    if (qErrTxt) html += '<br><span class="small">' + esc(qErrTxt) + "</span>";
     el.hidden = false;
     el.className = "alert red";
     el.innerHTML = html;
@@ -669,6 +714,7 @@
     applyWidths(el);
     el.scrollTop = y;
     mountChart();
+    renderStale();   // 页头刚重建，里面那条「行情停更」是空的：马上补上，别空一秒
     // 切换条把当前品种滚到中间
     const on = el.querySelector(".symtab.on"), box = on && on.parentElement;
     if (box) { const x = on.offsetLeft - box.clientWidth / 2 + on.offsetWidth / 2; if (Math.abs(box.scrollLeft - x) > 2) box.scrollLeft = x; }
@@ -818,6 +864,77 @@
     renderAlert();
   }
 
+  // ---- 没盯着的时候：回到 App / 网恢复之后，补查这段时间到没到过线
+
+  /** 两次拿到行情之间隔这么久就算「没盯着」：正常的拉取周期加一次超时都还算盯着 */
+  const GAP_MS = 30000;
+
+  /** 要补查的线：手里登记的单的止损价（此刻已经到线的不算，顶部横幅本来就在报）、还没触发的到价提醒 */
+  function gapLevels() {
+    const G = window.SzdGuard, out = [];
+    for (const p of st.book.open) {
+      if (!(p.stop > 0) || G.stopHit(p, st.quotes[p.sym])) continue;
+      // since：这条止损是什么时候写下的（补写、改过的按改的时刻）——写下之前就走完的那几分钟不算
+      out.push({ id: "stop:" + p.id, kind: "stop", posId: p.id, dir: p.dir, sym: p.sym, side: p.dir === "long" ? "below" : "above", price: p.stop, since: p.stopTs || p.ts });
+    }
+    for (const a of st.alerts) out.push({ id: "alert:" + a.id, kind: "alert", alertId: a.id, sym: a.sym, side: a.side === "above" ? "above" : "below", price: a.price, since: a.ts || 0 });
+    return out;
+  }
+
+  const gapDone = {};   // 这个运行里补查出来过的止损线（到价提醒用掉就没了，不用记）
+  let gapTimer = 0;
+
+  /**
+   * 补查一遍：from 到 to 是没盯着的那段时间。先把这个品种的分钟线拉成最新的，再逐条线对。
+   * 没碰到的不出声——分钟线拿不到、或者不够长（窗口前头那段没有线）也只是查不到，不说「没碰到过」。
+   */
+  function runGap(from, to) {
+    const levels = gapLevels().filter(l => !gapDone[l.id]);
+    if (!levels.length) return Promise.resolve();
+    // 窗口往前多让 15 秒：行情本身有 3–5 秒延迟，上一次拉到行情之后那一小段同样没人看
+    const start = from - 15000;
+    return Promise.all(Array.from(new Set(levels.map(l => l.sym))).map(s => getMinute(s, true).catch(() => null))).then(() => {
+      const rowsOf = sym => {
+        const m = st.min[sym];
+        // 只认这段补查里新拉下来的分钟线：拉失败时留下的旧的不拿来凑
+        return m && m.ts >= to ? m.rows.map(r => ({ ts: S.barLabelMs(r.datetime), high: r.high, low: r.low })) : null;
+      };
+      reportGap(window.SzdGuard.gapHits(levels, rowsOf, start, to), levels, from, to);
+    });
+  }
+
+  function afterGap(from, to) {
+    if (!gapLevels().length) return;
+    runGap(from, to);
+    // 分钟线可能比实时行情晚几十秒才跟上：半分钟后再补查一遍（到时 App 还开着、还有品种在交易才做），只查还没碰到的线
+    clearTimeout(gapTimer);
+    gapTimer = setTimeout(() => { if (!document.hidden && watchingActive()) runGap(from, to); }, 30000);
+  }
+
+  /** 补查出来的每一条：飘一下、震一下、进顶部横幅（点「知道了」才走）。碰到的到价提醒用掉；止损线记下，不再重复报 */
+  function reportGap(hits, levels, from, to) {
+    if (!hits.length) return;
+    const G = window.SzdGuard, h = helpers();
+    let n = 0;
+    for (const x of hits) {
+      const lv = levels.find(l => l.id === x.id);
+      if (!lv) continue;
+      // x.at 是碰到线的那一分钟（gapHits 给的），别动它；记下这条提醒是什么时候报出来的另用 logged
+      const entry = Object.assign({}, x, { key: bodyId(), gap: true, dir: lv.dir || "", from: from, to: to, logged: Date.now() });
+      st.alertLog.unshift(entry);
+      if (lv.kind === "alert") st.alerts = st.alerts.filter(a => a.id !== lv.alertId);
+      else gapDone[lv.id] = true;
+      toast("<b>" + esc(G.gapText(entry, { nameOf: h.symName, from: from, to: to }).text) + "</b>　没盯着的那段时间里碰到的", x.sym);
+      n++;
+    }
+    st.alertLog = st.alertLog.slice(0, 6);
+    LS.set("szd.alerts", st.alerts);
+    buzz([120, 80, 120, 80, 240]);
+    renderPositions(true);
+    renderAlert();
+    if (st.current) renderSheet(true);
+  }
+
   // ---- 手里的单（手动登记）
 
   /** 行情页顶部的一条状态提示（已登记 / 已了结），30 秒后自动消失 */
@@ -856,7 +973,8 @@
     if (!sym || !k) return;
     const q = st.quotes[sym];
     if (!q || !q.last) { setNote("没有现价，登记不了——先点右上角 ↻ 刷新行情"); renderPositions(true); return; }
-    st.book.open.push({ id: bodyId(), sym: sym, dir: k.dir, price: q.last, stop: Number(k.stop) > 0 ? Number(k.stop) : null, lots: Number(k.lots) || 1, ts: Date.now() });
+    const now = Date.now(), stop = Number(k.stop) > 0 ? Number(k.stop) : null;
+    st.book.open.push({ id: bodyId(), sym: sym, dir: k.dir, price: q.last, stop: stop, lots: Number(k.lots) || 1, ts: now, stopTs: stop ? now : 0 });
     saveBook();
     setNote("已登记：" + helpers().symName(sym) + " " + DIR_TXT[k.dir] + " " + (Number(k.lots) || 1) + " 手 @" + q.last);
     renderSheet(true);
@@ -926,6 +1044,7 @@
     }
     const had = p.stop > 0;
     p.stop = v;
+    p.stopTs = Date.now();   // 这条止损从此刻才算：补查「没盯着的那段时间」时，之前碰到的旧价位不算它
     saveBook();
     st.editStopId = null;
     setNote((had ? "已改止损：" : "已补上止损：") + helpers().symName(p.sym) + " " + DIR_TXT[p.dir] + "单 止损 " + v +
@@ -1384,7 +1503,11 @@
       if (!$("#settings").hidden) $("#settings").hidden = true;
       else if (!$("#sheet").hidden) { st.current = null; $("#sheet").hidden = true; }
     });
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) loop(); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      wakeMs = Date.now();   // 刚回来：第一个请求还没回来，先别报「停更」
+      loop();
+    });
     window.addEventListener("resize", () => { if (chartCtl) chartCtl.redraw(); });
     $("#symSearch").addEventListener("input", renderSettings);
   }
@@ -1439,10 +1562,10 @@
   }
 
   let lastKeep = null;
-  /** 交易时段屏幕常亮：开关开着、且自选里有品种正在交易，才不让屏幕睡着；别的时候交回系统（只有安卓外壳有这个能力） */
+  /** 交易时段屏幕常亮：开关开着、且有品种正在交易要盯（自选、手里的单、到价提醒），才不让屏幕睡着；别的时候交回系统（只有安卓外壳有这个能力） */
   function updateKeepOn() {
     if (!st.data || !window.SzdNative || !window.SzdNative.keepOn) return;
-    const on = st.keepOn && st.watch.some(s => S.domesticSessionActive(pfxOf(s), st.data.night_close));
+    const on = st.keepOn && watchingActive();
     if (on === lastKeep) return;
     lastKeep = on;
     try { window.SzdNative.keepOn(on); } catch (e) { /* 旧外壳没有这个方法 */ }
@@ -1452,10 +1575,9 @@
 
   let loopTimer = 0;
 
-  /** 自选里有品种正在交易就 8 秒一刷；都休市了盘面不动，60 秒足够 */
+  /** 自选、手里的单、到价提醒里有品种正在交易就 8 秒一刷；都休市了盘面不动，60 秒足够 */
   function pollDelay() {
-    const active = st.watch.some(s => S.domesticSessionActive(pfxOf(s), st.data.night_close));
-    return active ? 8000 : 60000;
+    return watchingActive() ? 8000 : 60000;
   }
 
   async function loop() {
@@ -1479,10 +1601,16 @@
   }
 
   /** 每秒：时钟、时段、红线提醒、教练等待计时（都不碰网络） */
+  let lastWatch = false;   // 上一秒有没有品种在交易要盯（刚开盘那一刻靠它认出来）
   function tick() {
     if (!st.data) return;
     const now = Date.now();
+    // 刚开盘（从「没有品种在交易」变成「有」）：别等上一个 60 秒的周期，马上拉一次行情；这几秒也不报「停更」——
+    // 休市时行情最多一分钟没动是常态，开盘那一刻不算停更
+    const watch = watchingActive();
+    if (watch !== lastWatch) { lastWatch = watch; if (watch) { wakeMs = Date.now(); loop(); } }
     renderTop();
+    renderStale();
     renderAlert();
     if (chat.busy) {
       const t = $("#thinking");

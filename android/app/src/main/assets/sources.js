@@ -137,6 +137,12 @@
     }));
   }
 
+  /** 分钟线的时间标签（"2026-12-04 14:31:00"，北京时间）→ 毫秒。标签是这一分钟的结束时刻："14:31" 这一根覆盖 14:30:00–14:30:59 */
+  function barLabelMs(s) {
+    const m = String(s === undefined || s === null ? "" : s).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - 480 * 60000 : null;
+  }
+
   // ------------------------------------------------------------ 交易时段（北京时间）
 
   /** 北京时间的「伪装本地时间」Date：它的 getHours()/getDay() 等读出来的就是北京墙上时间（手机时区未必是北京时间） */
@@ -220,6 +226,7 @@
     parseIntl: parseIntl,
     parseDaily: parseDaily,
     parseMinute: parseMinute,
+    barLabelMs: barLabelMs,
     bjDate: bjDate,
     isTradingTime: isTradingTime,
     nightCloseMin: nightCloseMin,

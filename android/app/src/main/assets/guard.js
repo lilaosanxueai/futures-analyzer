@@ -393,6 +393,105 @@
     return { items: items, red: red, yellow: yellow, verdict: verdict, summary: summary };
   }
 
+  // ---------------------------------------------------------------- 没盯着的时候（切到后台、断网、App 没开着）
+
+  const pad2 = n => (n < 10 ? "0" : "") + n;
+  const hm = ms => { const d = S.bjDate(ms); return pad2(d.getHours()) + ":" + pad2(d.getMinutes()); };
+  const mdhm = ms => { const d = S.bjDate(ms); return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + hm(ms); };
+  /** 按北京时间的日历日算是不是同一天 */
+  const sameDay = (a, b) => Math.floor((a + 8 * 3600000) / 86400000) === Math.floor((b + 8 * 3600000) / 86400000);
+  const dayText = (ms, ref) => (sameDay(ms, ref) ? hm(ms) : mdhm(ms));
+
+  /**
+   * 行情停更了没有。盯着的品种（自选、手里的单、到价提醒）正在交易时，太久没拿到新行情就得明说——
+   * 价格停在屏幕上不动，人看不出是「没变」还是「没拿到」。
+   * o = { qTs：上次拿到行情的时刻（从没拿到过就不判）, failing：上一次拉取是不是失败了, pollMs：现在多久拉一次,
+   *       watching：有没有正在交易的品种要盯, wakeMs：App 刚回到前台的时刻 }
+   * 刚回到前台的 5 秒内不判（第一个请求还没回来，别闪一下）。拉失败过的 20 秒就算停更（一次超时 + 余量）；
+   * 没失败只是慢的，等三个拉取周期。休市时没有要盯的，不判。
+   * @returns {null|{ageMs: number, failing: boolean}}
+   */
+  function quoteStale(o, nowMs) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    if (!o || !(o.qTs > 0) || !o.watching) return null;
+    if (o.wakeMs > 0 && now - o.wakeMs < 5000) return null;
+    const ageMs = now - o.qTs;
+    const limit = o.failing ? 20000 : 20000 + (o.pollMs > 0 ? o.pollMs : 8000) * 3;
+    return ageMs >= limit ? { ageMs: ageMs, failing: !!o.failing } : null;
+  }
+
+  function durText(ms) {
+    const t = Math.max(0, Math.floor(ms / 1000));
+    if (t >= 3600) return Math.floor(t / 3600) + " 小时 " + pad2(Math.floor(t % 3600 / 60)) + " 分";
+    return t < 60 ? t + " 秒" : Math.floor(t / 60) + " 分 " + pad2(t % 60) + " 秒";
+  }
+
+  /** 停更那条提示的两行字：第一行说停了多久，第二行说上次什么时候拿到的、现在有什么看不到。err 是这次失败的原因（没有就传空） */
+  function staleText(s, qTs, err) {
+    const d = S.bjDate(qTs);
+    return { head: "行情停更 " + durText(s.ageMs),
+      sub: "上次 " + hm(qTs) + ":" + pad2(d.getSeconds()) + " 拿到行情" + (err ? "（" + err + "）" : "") +
+        "。屏幕上的价格是旧的：止损到没到、到价提醒，这会儿都看不到" };
+  }
+
+  /**
+   * 没盯着的那段时间（fromMs 到 toMs）里，价格碰没碰到过哪条线——拿 1 分钟线补查。
+   * levels = [{ id, sym, side: "below"|"above", price, since }]：side 是从哪一边碰到（多单的止损是「跌到」，空单是「涨到」）；
+   * since 是这条线什么时候定下的，定下之前就走完的那几分钟不算。
+   * minuteOf = sym → [{ ts, high, low }]，ts 是分钟线的标签（这一分钟的结束时刻，毫秒）。
+   * 一根分钟线覆盖 [ts − 1 分钟, ts)，和窗口有交集、且最低价 ≤ 线（跌到）/ 最高价 ≥ 线（涨到）就算碰到过；报最深的那一分钟。
+   * 分钟线拿不到、或者不够长（窗口前头那段没有线），就只是查不到——不说「没碰到过」。
+   * @returns 碰到过的 [{ id, sym, side, price, ext, at }]：ext 是那一分钟的最低 / 最高价，at 是那一分钟的起点
+   */
+  function gapHits(levels, minuteOf, fromMs, toMs) {
+    const out = [];
+    for (const lv of levels || []) {
+      if (!lv || !lv.sym || !(lv.price > 0)) continue;
+      const start = Math.max(fromMs, lv.since > 0 ? lv.since : 0);
+      const rows = (typeof minuteOf === "function" ? minuteOf(lv.sym) : null) || [];
+      let best = null;
+      for (const b of rows) {
+        if (!b || !(b.ts > 0)) continue;
+        if (b.ts <= start || b.ts - 60000 >= toMs) continue;   // 窗口开始前就走完的、窗口结束之后才开始的那一根都不算
+        const x = lv.side === "below" ? b.low : b.high;
+        if (typeof x !== "number") continue;
+        if ((lv.side === "below" ? x <= lv.price : x >= lv.price) && (best === null || (lv.side === "below" ? x < best.ext : x > best.ext))) {
+          best = { at: b.ts - 60000, ext: x };
+        }
+      }
+      if (best) out.push({ id: lv.id, sym: lv.sym, side: lv.side === "above" ? "above" : "below", price: lv.price, ext: best.ext, at: best.at });
+    }
+    return out;
+  }
+
+  /**
+   * 补查结果怎么说。x 来自 gapHits，带上这条线是谁的（止损线加 dir: "long"|"short"）；
+   * opt = { nameOf, last：现在的价（没有就不提）, from, to：没盯着的那段时间 }
+   */
+  function gapText(x, opt) {
+    const o = opt || {};
+    const name = o.nameOf ? o.nameOf(x.sym) : x.sym;
+    const below = x.side !== "above";
+    const hasWin = o.from > 0 && o.to > 0;   // 那段时间的起止没传，就只说哪一分钟碰到的
+    const win = hasWin ? dayText(o.from, o.to) + " 到 " + (sameDay(o.from, o.to) ? hm(o.to) : mdhm(o.to)) : "";   // 同一天只写钟点，跨了天带上月日
+    const when = hasWin ? dayText(x.at, o.to) : mdhm(x.at);
+    const span = `没盯着的那段时间${hasWin ? `（${win}）` : ""}里`;
+    const now = o.last > 0 ? "，现在 " + o.last : "";
+    const extTxt = `${when} 那一分钟${below ? "最低" : "最高"} ${x.ext}`;
+    const limit = "按分钟线看，一分钟以内的更极端价格看不到";
+    if (x.dir) {
+      const outside = o.last > 0 && (x.dir === "long" ? o.last <= x.price : o.last >= x.price);
+      return { text: `${name}${x.dir === "long" ? "多" : "空"}单的止损 ${x.price} 到过线：${extTxt}${now}`,
+        short: `${name}的止损到过线`,
+        detail: `${span}，1 分钟线的${below ? "最低" : "最高"}价碰到了你登记的止损线` +
+          (o.last > 0 ? (outside ? "，现在还在止损线外面" : "，现在在止损线里面") : "") + `。这是你自己写的价，那会儿没在盯着，怎么处理要你自己拿主意。${limit}` };
+    }
+    return { text: `⏰ ${name} ${below ? "跌到过" : "涨到过"} ${x.price}：${extTxt}${now}`,
+      short: `${name}${below ? "跌到过" : "涨到过"} ${x.price}`,
+      detail: `${span}，1 分钟线碰到了这条提醒价，提醒用掉了。${limit}` };
+  }
+
   return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit,
-    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, floatingSum: floatingSum, lossState: lossState, lossText: lossText, stopFor: stopFor };
+    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, floatingSum: floatingSum, lossState: lossState, lossText: lossText, stopFor: stopFor,
+    quoteStale: quoteStale, staleText: staleText, gapHits: gapHits, gapText: gapText };
 });
