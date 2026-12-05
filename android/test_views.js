@@ -31,4 +31,53 @@ assert.strictEqual(V.quickPrompts("", false).length, 3);
 assert.ok(V.quickPrompts("", false).every(x => typeof x === "string" && x.length > 4));
 ok("教练快捷问题：手里有单时换成怎么处理手里的单");
 
+// ---- 止损价：持仓行里点得开、补得上；「最多亏多少元」的快捷档位按乘数和手数反推
+{
+  const S = require("./app/src/main/assets/sources.js"), G = require("./app/src/main/assets/guard.js"), E = require("./app/src/main/assets/engine.js");
+  window.SzdChart = require("./app/src/main/assets/chart.js");
+  const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+  const now = Date.now();
+  const st = { book: { open: [
+      { id: "p1", sym: "MA0", dir: "long", price: 3300, stop: null, lots: 1, ts: now - 60000 },     // 没写止损
+      { id: "p2", sym: "MA0", dir: "short", price: 3400, stop: 3410, lots: 2, ts: now - 60000 },    // 写了
+    ], closed: [] },
+    quotes: { MA0: { last: 3366, name: "甲醇" } }, data: { multiplier: { MA: 10 } }, redline: null, rules: {}, stopDay: null,
+    note: "", closeId: null, editStopId: null, current: "MA0", check: { dir: "long", held: 0, stop: "", lots: 1 } };
+  const V2 = global.window.SzdViews({ st, S, G, esc, cls: v => (v > 0 ? "up" : v < 0 ? "down" : "flat"), fmtPrice: v => String(v), pctTxt: () => "", num: () => "",
+    yuan: E.fmtYuan, fmtWan: v => String(v), pfxOf: s => s.replace(/\d+$/, ""), dirChip: () => "", symName: sym => (st.quotes[sym] && st.quotes[sym].name) || sym, verdictOf: () => null });
+  let html = V2.positionsCard();
+  assert.ok(html.includes('data-act="editstop" data-id="p1"') && html.includes("没写止损") && html.includes("补一个"));
+  assert.ok(html.includes('data-act="editstop" data-id="p2"') && html.includes("止损 3410") && html.includes("还差") && html.includes("44"));
+  assert.ok(!html.includes('data-form="stop"'));                                             // 没在改的时候不出表单
+  st.editStopId = "p1";
+  html = V2.positionsCard();
+  assert.ok(html.includes('data-form="stop" data-id="p1"') && html.includes('data-act="cancelstop"'));
+  assert.ok(html.includes('100 元 → <span data-f="esug-p1-100">3356</span>') && html.includes('200 元 → <span data-f="esug-p1-200">3346</span>') && html.includes('300 元 → <span data-f="esug-p1-300">3336</span>'));
+  assert.strictEqual(html.split('data-act="editstop"').length - 1, 1);                        // 正在改的那一笔不再画成按钮，另一笔还画着
+  assert.ok(html.includes('data-act="editstop" data-id="p2"') && html.includes('<b class="nostop">没写止损</b> · 补一个'));   // 没写止损的那句在改的时候是普通文字
+  st.editStopId = "p2";
+  html = V2.positionsCard();
+  assert.ok(html.includes('100 元 → <span data-f="esug-p2-100">3371</span>') && html.includes('300 元 → <span data-f="esug-p2-300">3381</span>'));   // 空单 2 手：现价上方 5 / 10 / 15 点
+  assert.ok(html.includes("空单的止损") && html.includes("高于现价 3366"));
+  // 品种页的持仓条：不跟着行情变的那次渲染里价格留空（之后原地更新），跟着变的那次填上
+  let strip = V2.posStrip("MA0", false);
+  assert.ok(strip.includes('data-f="esug-p2-100"></span>') && strip.includes('data-form="stop" data-id="p2"'));
+  strip = V2.posStrip("MA0", true);
+  assert.ok(strip.includes('data-f="esug-p2-100">3371</span>'));
+  assert.deepStrictEqual(V2.stopChipFields("short", 2, "MA0", "esug-p2").map(x => [x.f, x.text]), [["esug-p2-100", "3371"], ["esug-p2-200", "3376"], ["esug-p2-300", "3381"]]);
+  // 止损价被打到：红底 + 「改」
+  st.quotes.MA0.last = 3415;
+  st.editStopId = null;
+  html = V2.positionsCard();
+  assert.ok(html.includes("止损价到了（3410）") && html.includes('>改 ✎</button>'));
+  // 没有行情 / 乘数：不给快捷档位
+  st.quotes = {};
+  assert.strictEqual(V2.stopChipFields("long", 1, "MA0", "csug").length, 0);
+  assert.ok(!V2.positionsCard().includes("data-loss"));
+  st.quotes = { MA0: { last: 3366 } };
+  st.data.multiplier = {};
+  assert.strictEqual(V2.stopChipFields("long", 1, "MA0", "csug").length, 0);
+}
+ok("止损价：持仓行里点得开、表单在那一行下面；「最多亏多少元」按乘数和手数反推，品种页里价格走原地更新");
+
 console.log("\n页面模板的纯函数全部通过（" + n + " 组）");

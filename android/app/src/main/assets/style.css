@@ -45,7 +45,7 @@ button, .qcard, .symtab { touch-action: manipulation; }   /* 快速连点不触�
 .alert.red { background: #3b1118; border: 1px solid #7f1d1d; color: #fecaca; }
 .alert.warn { background: #3a2a10; border: 1px solid #78350f; color: #fde68a; }
 .alert .smallbtn { margin-left: 8px; vertical-align: middle; }
-.alert .linkbtn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-decoration: underline dotted; vertical-align: baseline; }   /* 「另有」里的每条都能点开 */
+.linkbtn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-decoration: underline dotted; vertical-align: baseline; }   /* 看着是字、其实是按钮：横幅「另有」里的每条、持仓行的止损价 */
 /* 提醒触发时最上面飘的一条（品种页、设置弹层都盖着顶部横幅） */
 .toast { position: fixed; top: calc(var(--sat) + 10px); left: 50%; transform: translateX(-50%); z-index: 45; width: max-content; max-width: calc(100% - 24px);
   background: #3b1118; border: 1px solid #ef4444; color: #fecaca; border-radius: 12px; padding: 9px 12px; font-size: 13.5px; line-height: 1.45;
@@ -337,6 +337,12 @@ body.kb main { padding-bottom: 12px; }
 .posrow.late { background: linear-gradient(90deg, rgba(239, 68, 68, .14), transparent 70%); }
 .posrow.hitstop { background: linear-gradient(90deg, rgba(239, 68, 68, .26), transparent 80%); }   /* 止损价被打到的单：这一行更红一点 */
 .stophit { color: #fff; background: var(--stop); padding: 0 6px; border-radius: 5px; font-weight: 700; }
+.stophit + .linkbtn { margin-left: 6px; }
+.nostop { color: var(--warn); }   /* 「没写止损」标成琥珀色：它是个缺口 */
+.stopedit { margin-top: 8px; padding: 8px 8px 9px; border: 1px dashed var(--line); border-radius: 10px; }
+.stopedit input { max-width: 150px; }
+.stopchips { flex-wrap: wrap; row-gap: 6px; }
+.stopchips > .muted { flex: 0 0 100%; }
 .elapsed.late { color: var(--stop); font-weight: 700; }
 /* 红线页：最近了结的单 */
 .closedrow { padding: 8px 0; border-bottom: 1px solid var(--line); }

@@ -59,6 +59,18 @@
     };
   }
 
+  /**
+   * 「这单最多亏 lossYuan 元」对应的止损价：点数 × 乘数 × 手数 = 金额，反推出来。多单在现价下方，空单在上方。
+   * dec 是价格保留几位小数（跟着现价走）。没有乘数 / 现价 / 手数，或者算出来不在 0 以上，返回 null。
+   * 它只是把金额换算成价位，不是从成交记录里统计出来的数。
+   */
+  function stopFor(lossYuan, dir, last, mult, lots, dec) {
+    const loss = Number(lossYuan), l = Number(lots), m = Number(mult);
+    if (!(loss > 0) || !(last > 0) || !(m > 0) || !(l > 0)) return null;
+    const v = E.pyRound(dir === "short" ? last + loss / (m * l) : last - loss / (m * l), dec === undefined ? 2 : dec);
+    return v > 0 ? v : null;
+  }
+
   function flawOf(r, name) {
     return r && (r.flaws || []).filter(f => f.name === name)[0] || null;
   }
@@ -382,5 +394,5 @@
   }
 
   return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit,
-    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, floatingSum: floatingSum, lossState: lossState, lossText: lossText };
+    stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, floatingSum: floatingSum, lossState: lossState, lossText: lossText, stopFor: stopFor };
 });

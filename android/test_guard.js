@@ -213,5 +213,12 @@ expect("今天到过线（已上锁）= 红灯，哪怕浮动回来了", r.items
 r = G.runCheck({ symbol: "M0", dir: "long", held: 0, stop: 3200 }, bkCtx);
 expect("没设停手线 = 不提", r.items.every(x => !/停手线/.test(x.title)), r.items.map(x => x.title).join(" | "));
 
+// 17 按「这单最多亏多少元」反推止损价：点数 × 乘数 × 手数 = 金额
+expect("多单在现价下方、空单在上方", G.stopFor(100, "long", 3366, 10, 1, 0) === 3356 && G.stopFor(200, "short", 3366, 10, 1, 0) === 3386);
+expect("手数越多、每手能亏的点数越少", G.stopFor(100, "long", 3366, 10, 2, 0) === 3361 && G.stopFor(100, "long", 3366, 10, 5, 0) === 3364);
+expect("小数位数跟着现价走", G.stopFor(100, "long", 589.3, 1000, 1, 1) === 589.2 && G.stopFor(100, "long", 3366, 3, 3) === 3354.89);
+expect("没有乘数 / 现价 / 手数 / 金额 → null", G.stopFor(100, "long", 3366, null, 1) === null && G.stopFor(100, "long", null, 10, 1) === null && G.stopFor(100, "long", 3366, 10, 0) === null && G.stopFor(0, "long", 3366, 10, 1) === null);
+expect("算出来不在 0 以上 → null", G.stopFor(1e9, "long", 3366, 10, 1) === null);
+
 console.log(fails ? `\n${fails} 条没过` : "\n自检逻辑全部通过");
 process.exit(fails ? 1 : 0);

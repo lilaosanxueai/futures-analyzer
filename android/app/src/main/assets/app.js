@@ -77,6 +77,7 @@
     checks: LS.get("szd.checks", []) || [],   // 自检记录（只在本机）
     book: normalizeBook(LS.get("szd.pos", null)),   // 手动登记的开/平仓（只在本机）
     closeId: null, note: "", noteTs: 0,
+    editStopId: null,                   // 正在补 / 改止损价的那一笔：表单出现在那一行下面
     key: LS.get("szd.key", "") || "",
     keyOk: LS.get("szd.key_ok", false) === true,   // Key 是否实测连通过
     alerts: (LS.get("szd.alerts", []) || []).filter(a => a && typeof a.sym === "string" && a.price > 0),   // 到价提醒 [{id, sym, side: "below"|"above", price, ts}]（只在本机）
@@ -886,6 +887,81 @@
     buzz(30);
   }
 
+  // ---- 止损价：事后补得上、改得了；不知道写哪就按金额反推
+
+  /** 点持仓行里的止损价：表单出现在那一行下面。root 是点在哪个容器里（行情页 / 品种页）——两边各有一份表单，光标要落在人点的那一份上 */
+  function startEditStop(id, root) {
+    if (!st.book.open.some(p => p.id === id)) return;
+    st.editStopId = id;
+    st.closeId = null;
+    blurInput();
+    renderPositions(true);
+    if (st.current) renderSheet(true);
+    const inp = Array.from((root || document).querySelectorAll('[data-form="stop"]')).find(f => f.dataset.id === id);
+    if (inp) { const i = inp.querySelector("input[name=stop]"); if (i) i.focus(); }
+  }
+
+  function cancelEditStop() {
+    st.editStopId = null;
+    blurInput();
+    renderPositions(true);
+    if (st.current) renderSheet(true);
+  }
+
+  /**
+   * 保存补 / 改的止损价。放错一侧的不收（多单的止损要低于现价）——写了也等于「止损价已经到了」，多半是手误。
+   * 保存之后一切照常：图上多一条止损线，现价一碰线就提醒。
+   */
+  function saveStop(id, raw) {
+    const p = st.book.open.find(x => x.id === id);
+    blurInput();
+    if (!p) { st.editStopId = null; renderPositions(true); if (st.current) renderSheet(true); return; }
+    const text = String(raw || "").replace(/,/g, "").trim(), v = Number(text), q = st.quotes[p.sym];
+    const back = () => { renderPositions(true); if (st.current) renderSheet(true); };
+    if (!(v > 0)) { setNote("止损价没填对：要填一个大于 0 的数；不想改就点取消"); back(); return; }
+    if (q && q.last > 0 && (p.dir === "long" ? v >= q.last : v <= q.last)) {
+      setNote("止损价放错了一侧：" + DIR_TXT[p.dir] + "单的止损应该" + (p.dir === "long" ? "低于" : "高于") + "现价 " + q.last + "——没保存，再填一次");
+      back();
+      return;
+    }
+    const had = p.stop > 0;
+    p.stop = v;
+    saveBook();
+    st.editStopId = null;
+    setNote((had ? "已改止损：" : "已补上止损：") + helpers().symName(p.sym) + " " + DIR_TXT[p.dir] + "单 止损 " + v +
+      (q && q.last > 0 ? "（离现价 " + (p.dir === "long" ? q.last - v : v - q.last) + " 点）" : ""));
+    renderPositions(true);
+    renderAlert();
+    if (st.current) renderSheet(true);
+    buzz(30);
+  }
+
+  /** 点「最多亏 N 元」：把反推出来的止损价填进输入框。不重建页面——输入框正带着焦点、键盘开着 */
+  function applyStopLoss(btn) {
+    const loss = Number(btn.dataset.loss), box = btn.closest("[data-target]");
+    if (!box || !(st.data && window.SzdGuard)) return;
+    const target = box.dataset.target;
+    let inp, dir, lots, sym;
+    if (target === "check") { inp = $("#stopInput"); dir = st.check.dir; lots = Number(st.check.lots) || 1; sym = st.current; }
+    else {
+      const p = st.book.open.find(x => x.id === target.slice(5));
+      if (!p) return;
+      inp = btn.closest("form").querySelector("input[name=stop]");
+      dir = p.dir; lots = Number(p.lots) || 1; sym = p.sym;
+    }
+    if (!inp || !sym) return;
+    const q = st.quotes[sym], last = q && q.last;
+    const dec = window.SzdChart ? window.SzdChart.decimalsOf(last) : 2;
+    const price = window.SzdGuard.stopFor(loss, dir, last, st.data.multiplier[pfxOf(sym)] || null, lots, dec);
+    if (!(price > 0)) return;
+    inp.value = String(price);
+    if (target === "check") {
+      st.check.stop = String(price);
+      if (st.current) $("#sheet")._key = st.V.sheet({ volatile: false });
+    }
+    inp.focus();
+  }
+
   // ---- 走势图（分时 / K 线）：画法和手势都在 chart.js，这里只负责喂数据和图上方那行读数
   let chartCtl = null;
 
@@ -1145,21 +1221,32 @@
     }
     $("#page-market").addEventListener("click", e => {
       if (e.target.closest('[data-act="dismiss-hint"]')) { st.hint = false; LS.set("szd.hint", 1); renderTab(true); return; }
+      const editS = e.target.closest('[data-act="editstop"]');
+      if (editS) { startEditStop(editS.dataset.id, $("#posWrap")); return; }
+      if (e.target.closest('[data-act="cancelstop"]')) { cancelEditStop(); return; }
+      const lossBtn = e.target.closest("[data-loss]");
+      if (lossBtn) { applyStopLoss(lossBtn); return; }
       const close = e.target.closest('[data-act="close"]');
-      if (close) { st.closeId = close.dataset.id; renderPositions(true); const inp = $("#posWrap input[name=exit]"); if (inp) inp.focus(); return; }
+      if (close) { st.closeId = close.dataset.id; st.editStopId = null; renderPositions(true); const inp = $("#posWrap input[name=exit]"); if (inp) inp.focus(); return; }
       if (e.target.closest('[data-act="cancelclose"]')) { st.closeId = null; renderPositions(true); }
     });
     $("#page-market").addEventListener("submit", e => {
       const f = e.target.closest('[data-form="close"]');
-      if (!f) return;
-      e.preventDefault();
-      closePosition(f.dataset.id, f.querySelector("input[name=exit]").value);
+      if (f) {
+        e.preventDefault();
+        closePosition(f.dataset.id, f.querySelector("input[name=exit]").value);
+        return;
+      }
+      const sf = e.target.closest('[data-form="stop"]');
+      if (sf) { e.preventDefault(); saveStop(sf.dataset.id, sf.querySelector("input[name=stop]").value); }
     });
     $("#sheet").addEventListener("click", e => {
       const g = e.target.closest("[data-goto]");
       if (g) { gotoSheet(g.dataset.goto); return; }
       const pre = e.target.closest("[data-pre]");
       if (pre) { presetAlert(Number(pre.dataset.pre)); return; }
+      const lossBtn = e.target.closest("[data-loss]");
+      if (lossBtn) { applyStopLoss(lossBtn); return; }
       const segB = e.target.closest(".seg button");
       if (segB && st.check) {
         const key = segB.dataset.k;
@@ -1181,7 +1268,9 @@
       else if (b.dataset.act === "register") registerOpen();
       else if (b.dataset.act === "del-alert") removeAlert(b.dataset.id);
       else if (b.dataset.act === "jump") jumpTo(b.dataset.to);
-      else if (b.dataset.act === "close") { st.closeId = b.dataset.id; blurInput(); renderSheet(true); const inp = $("#sheet input[name=exit]"); if (inp) inp.focus(); }
+      else if (b.dataset.act === "editstop") startEditStop(b.dataset.id, $("#sheet"));
+      else if (b.dataset.act === "cancelstop") cancelEditStop();
+      else if (b.dataset.act === "close") { st.closeId = b.dataset.id; st.editStopId = null; blurInput(); renderSheet(true); const inp = $("#sheet input[name=exit]"); if (inp) inp.focus(); }
       else if (b.dataset.act === "cancelclose") { st.closeId = null; renderSheet(true); }
       else if (b.dataset.act === "register") registerOpen();
       else if (b.dataset.act === "star") toggleWatch(st.current, !st.watch.includes(st.current));
@@ -1218,6 +1307,8 @@
       if (e.target.id === "alertForm") { e.preventDefault(); blurInput(); addAlert(e.target.querySelector("input[name=price]").value); }
       const cf = e.target.closest('[data-form="close"]');
       if (cf) { e.preventDefault(); blurInput(); closePosition(cf.dataset.id, cf.querySelector("input[name=exit]").value); }
+      const sf = e.target.closest('[data-form="stop"]');
+      if (sf) { e.preventDefault(); saveStop(sf.dataset.id, sf.querySelector("input[name=stop]").value); }
     });
     $("#page-redline").addEventListener("click", e => {
       if (e.target.closest('[data-act="clearlog"]')) { st.checks = []; LS.set("szd.checks", []); renderTab(true); }

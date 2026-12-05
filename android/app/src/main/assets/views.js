@@ -26,14 +26,54 @@
     /**
      * 持仓行里关于止损的那半句：没写 / 没行情时只写价位 / 到了（红底）/ 还差几点。
      * hook 传了就把点数包进 data-f 留给 app.js 原地更新（这时 vol === false 的那次渲染里留空，不然比不出页面变没变）。
+     * 前半句是个按钮：点开就地补 / 改止损价（正在改的那一笔不画成按钮，表单就在那一行下面）。
      */
     function stopLine(p, q, hit, hook, vol) {
-      if (!p.stop) return "没写止损";
-      if (hit) return `<span class="stophit">止损价到了（${esc(String(p.stop))}）</span>`;
-      const head = "止损 " + esc(String(p.stop));
+      const edit = txt => st.editStopId === p.id ? txt : `<button type="button" class="linkbtn" data-act="editstop" data-id="${esc(p.id)}">${txt} ✎</button>`;
+      if (!p.stop) return edit('<b class="nostop">没写止损</b> · 补一个');
+      if (hit) return `<span class="stophit">止损价到了（${esc(String(p.stop))}）</span>${edit("改")}`;
+      const head = edit("止损 " + esc(String(p.stop)));
       const d = distToStop(p, q);
       if (d === null) return head;
       return `${head} · 还差 ${hook ? `<i data-f="${hook}">${vol === false ? "" : esc(String(d))}</i>` : esc(String(d))} 点`;
+    }
+
+    /** 「这单最多亏多少元」的三个快捷档位（元，整个仓位）。只是帮你把金额换算成价位，不是从成交里统计出来的数 */
+    const STOP_LOSSES = [100, 200, 300];
+
+    /** 这单最多亏 loss 元时的止损价；没有行情 / 乘数算不出（返回 null） */
+    function stopHint(dir, lots, sym, loss, last, mult) {
+      const dec = window.SzdChart ? window.SzdChart.decimalsOf(last) : 2;
+      return G.stopFor(loss, dir, last, mult, lots, dec);
+    }
+    const hintTxt = v => (v === null || v === undefined ? "--" : String(v));
+
+    /**
+     * 快捷档位的按钮：点一下把反推出来的止损价填进 target 指的那个输入框（app.js 处理）。
+     * 价格跟着行情变——在品种页里走 data-f 原地更新（vol === false 的那次渲染里留空）；行情页每次整块重画，不用留。
+     */
+    function stopChips(target, dir, lots, sym, vol, hookPrefix) {
+      const last = st.quotes[sym] && st.quotes[sym].last, mult = st.data.multiplier[pfxOf(sym)] || null;
+      if (!(last > 0) || !mult) return "";
+      return `<div class="presets stopchips" data-target="${esc(target)}"><span class="muted small">不知道写哪？按这单最多亏：</span>${STOP_LOSSES.map(n =>
+        `<button type="button" class="smallbtn" data-loss="${n}">${n} 元 → <span data-f="${hookPrefix}-${n}">${vol === false ? "" : esc(hintTxt(stopHint(dir, lots, sym, n, last, mult)))}</span></button>`).join("")}</div>`;
+    }
+
+    /** 快捷档位上跟着行情变的那几个价格（给 app.js 原地更新用） */
+    function stopChipFields(dir, lots, sym, hookPrefix) {
+      const last = st.quotes[sym] && st.quotes[sym].last, mult = st.data.multiplier[pfxOf(sym)] || null;
+      if (!(last > 0) || !mult) return [];
+      return STOP_LOSSES.map(n => ({ f: hookPrefix + "-" + n, base: "", text: hintTxt(stopHint(dir, lots, sym, n, last, mult)), cls: "" }));
+    }
+
+    /** 补 / 改止损价的小表单：出现在那一行下面（行情页的持仓行和品种页的持仓条共用一份） */
+    function stopEditBlock(p, vol) {
+      const q = st.quotes[p.sym];
+      return `<form class="stopedit" data-form="stop" data-id="${esc(p.id)}">
+          <div class="row"><span class="muted small">${p.dir === "long" ? "多单" : "空单"}的止损</span>
+            <input name="stop" autocomplete="off" inputmode="decimal" value="${p.stop ? esc(String(p.stop)) : ""}" placeholder="${q && q.last ? (p.dir === "long" ? "低于" : "高于") + "现价 " + esc(String(q.last)) : "止损价"}">
+            <button type="submit" class="primary smallbtn">保存</button><button type="button" class="smallbtn" data-act="cancelstop">取消</button></div>
+          ${stopChips("stop-" + p.id, p.dir, p.lots || 1, p.sym, vol, "esug-" + p.id)}</form>`;
     }
 
     function positionsCard() {
@@ -70,7 +110,7 @@
             <div class="muted small">${stopLine(p, q, hit)} · 已拿 <span class="elapsed${late ? " late" : ""}">${fmtDur(held)}</span></div></div>
           <div class="r">${pnl}</div>
           <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
-        </div>`;
+        </div>${st.editStopId === p.id ? stopEditBlock(p, true) : ""}`;
       }
       const dmax = discOf("daily_max_trades");
       const openedToday = G.posSummary(b, "", "", now).openedToday;
@@ -380,6 +420,7 @@
         <div class="muted small">方向</div>${seg("dir", [["long", "做多"], ["short", "做空"]], k.dir)}
         <div class="muted small">手里已有同品种同向的单</div>${seg("held", [[0, "0 笔"], [1, "1 笔"], [2, "2 笔"], [3, "3 笔以上"]], k.held)}
         <form class="row checkin" id="checkForm"><input id="stopInput" autocomplete="off" inputmode="decimal" placeholder="止损价（具体数字）" value="${esc(k.stop)}"><button type="submit" class="primary">看结果</button></form>
+        ${stopChips("check", k.dir, Number(k.lots) || 1, st.current, vol, "csug")}
         ${st.checkResult ? checkResult(st.checkResult) : ""}
         ${regLine(vol)}
       </div>`;
@@ -473,15 +514,19 @@
             <div class="muted small">${stopLine(p, q, hit, "pos-dist-" + p.id, vol)} · 已拿 <span class="elapsed${late ? " late" : ""}" data-eid="${esc(p.id)}">${v ? fmtDur(now - p.ts) : ""}</span></div></div>
           <div class="r"><div data-f="${fld[1].f}" class="${fld[1].cls}">${esc(fld[1].text)}</div><div data-f="${fld[2].f}" class="${fld[2].base}${fld[2].cls}">${esc(fld[2].text)}</div></div>
           <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
-        </div>`;
+        </div>${st.editStopId === p.id ? stopEditBlock(p, vol) : ""}`;
       }
       return html + `</div>`;
     }
 
-    /** 品种页每次刷新都会变、但不必重建页面的几个数：头部最新价、图下那排关键数字、已拿多久、持仓条上的浮动数 */
+    /** 品种页每次刷新都会变、但不必重建页面的几个数：头部最新价、图下那排关键数字、已拿多久、持仓条上的浮动数、止损快捷档位上的价格 */
     function sheetVolatile() {
       const pos = ((st.book && st.book.open) || []).filter(p => p.sym === st.current);
-      return { price: sheetPrice(), grid: quoteGridCells().concat(pos.reduce((a, p) => a.concat(posFields(p, true)), [])), elapsed: sheetElapsed() };
+      const k = st.check || { dir: "long", lots: 1 };
+      const editing = pos.filter(p => p.id === st.editStopId);
+      return { price: sheetPrice(), grid: quoteGridCells().concat(pos.reduce((a, p) => a.concat(posFields(p, true)), []))
+        .concat(stopChipFields(k.dir, Number(k.lots) || 1, st.current, "csug"))
+        .concat(editing.reduce((a, p) => a.concat(stopChipFields(p.dir, p.lots || 1, p.sym, "esug-" + p.id)), [])), elapsed: sheetElapsed() };
     }
 
     /** 图下面那排关键数字：今开 / 最高 / 最低 / 昨结 / 成交量 / 持仓量 / 买价 / 卖价（开高低相对昨结变色） */
@@ -743,7 +788,7 @@
     return {
       redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus, movers: movers,
       signals: signals, redline: redline, sheet: sheet, sheetVolatile: sheetVolatile, chatMsg: chatMsg, mdLite: mdLite,
-      quickPrompts: quickPrompts, positionsCard: positionsCard, fmtDur: fmtDur, alertChips: alertChips, momentumRead: momentumRead,
+      quickPrompts: quickPrompts, positionsCard: positionsCard, posStrip: posStrip, stopChipFields: stopChipFields, fmtDur: fmtDur, alertChips: alertChips, momentumRead: momentumRead,
     };
   };
 })();
