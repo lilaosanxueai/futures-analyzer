@@ -275,5 +275,28 @@ gt = G.gapText({ sym: "MA0", side: "above", price: 100, ext: 103, at: M(2) }, {}
 expect("不传名称就用代码；不传那段时间的起止就只写哪一分钟（带上月日）；涨到过", gt.text === "⏰ MA0 涨到过 100：12-07 14:02 那一分钟最高 103" && gt.short === "MA0涨到过 100" &&
   /没盯着的那段时间里，1 分钟线碰到了这条提醒价/.test(gt.detail), JSON.stringify(gt));
 
+// 20 记错了能改、能撤：改开仓价 / 手数 / 方向；撤销了结
+const orig = { id: "p1", sym: "MA0", dir: "long", price: 3380, stop: 3346, lots: 1, ts: M(0), stopTs: M(0) };
+let ep = G.editPosition(orig, { price: "3378", lots: "2", dir: "long" }, 3366);
+expect("改开仓价和手数：别的不动，止损还在对的一侧就留着", ep.ok && ep.pos.price === 3378 && ep.pos.lots === 2 && ep.pos.stop === 3346 && ep.pos.stopTs === M(0) && ep.pos.ts === M(0) && !ep.stopCleared, JSON.stringify(ep));
+expect("原来那笔没被改动（返回的是新对象）", orig.price === 3380 && orig.lots === 1 && orig.dir === "long");
+ep = G.editPosition(orig, { price: "3380", lots: "1", dir: "short" }, 3366);
+expect("多改成空：原来的止损 3346 落在错的一侧（空单的止损要高于现价），清掉", ep.ok && ep.stopCleared && ep.pos.dir === "short" && ep.pos.stop === null && ep.pos.stopTs === 0, JSON.stringify(ep));
+ep = G.editPosition(orig, { price: "3380", lots: "1", dir: "short" }, 3300);
+expect("方向改了、止损还在对的一侧（3346 高于现价 3300）就留着", ep.ok && !ep.stopCleared && ep.pos.stop === 3346 && ep.pos.stopTs === M(0), JSON.stringify(ep));
+ep = G.editPosition(orig, { price: "3380", lots: "1", dir: "short" }, null);
+expect("没有现价判断不了：止损先留着", ep.ok && !ep.stopCleared && ep.pos.stop === 3346, JSON.stringify(ep));
+ep = G.editPosition(orig, { price: "abc", lots: "1", dir: "long" }, 3366);
+expect("开仓价不对 → 不收，说明原因", !ep.ok && /开仓价/.test(ep.why) && ep.pos === null, JSON.stringify(ep));
+ep = G.editPosition(orig, { price: "3380", lots: "1.5", dir: "long" }, 3366);
+expect("手数不是整数 → 不收", !ep.ok && /手数/.test(ep.why), JSON.stringify(ep));
+expect("手数 0 / 负数 / 空 → 都不收", [0, -1, ""].map(l => G.editPosition(orig, { price: "3380", lots: l, dir: "long" }, 3366).ok).join() === "false,false,false");
+expect("方向不认识按多单算", G.editPosition(orig, { price: "3380", lots: "1", dir: "xxx" }, 3366).pos.dir === "long");
+const closedRec = Object.assign({}, orig, { closeTs: M(40), closePrice: 3350, pts: -30, yuan: -300 });
+const reopened = G.reopenClosed(closedRec);
+expect("撤销了结：回到手里的单，去掉平仓那几项，开仓时间、价、止损、手数都是开仓时的", reopened.id === "p1" && reopened.ts === M(0) && reopened.price === 3380 && reopened.stop === 3346 && reopened.stopTs === M(0) &&
+  reopened.lots === 1 && reopened.dir === "long" && reopened.closeTs === undefined && reopened.closePrice === undefined && reopened.pts === undefined && reopened.yuan === undefined, JSON.stringify(reopened));
+expect("认不全的记录撤不了", G.reopenClosed({ sym: "MA0" }) === null && G.reopenClosed(null) === null && G.reopenClosed({ id: "x", sym: "MA0", ts: M(0), price: 0 }) === null);
+
 console.log(fails ? `\n${fails} 条没过` : "\n自检逻辑全部通过");
 process.exit(fails ? 1 : 0);

@@ -348,6 +348,12 @@ body.kb main { padding-bottom: 12px; }
 .stopedit { margin-top: 8px; padding: 8px 8px 9px; border: 1px dashed var(--line); border-radius: 10px; }
 .stopedit input { max-width: 150px; }
 .stopchips { flex-wrap: wrap; row-gap: 6px; }
+/* 改这一笔（开仓价 / 手数 / 方向）：持仓行里「N 手 @价 ✎」点开 */
+.codelink { color: var(--muted); font-size: 12px; }   /* 看着是灰字，其实是按钮 */
+.posedit input { max-width: 104px; }
+.dirbtn.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.smallbtn.danger { color: #fca5a5; border-color: #7f1d1d; }   /* 删除这笔登记 */
+.closedrow .c3 { margin-top: 3px; }   /* 红线页：撤销了结 / 删除 */
 .stopchips > .muted { flex: 0 0 100%; }
 .elapsed.late { color: var(--stop); font-weight: 700; }
 /* 红线页：最近了结的单 */

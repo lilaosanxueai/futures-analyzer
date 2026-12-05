@@ -100,4 +100,52 @@ ok("止损价：持仓行里点得开、表单在那一行下面；「最多亏�
 }
 ok("行情停更：品种页页头留着那条提示的钩子，文字来自 app.js；提示里的尖括号照常转义");
 
+// ---- 记错了能改、能删、能撤：持仓行里的「N 手 @价」点得开、表单在那一行下面、打了一半的字留着；刚了结的可撤销；红线页的可撤销 / 删除
+{
+  const S = require("./app/src/main/assets/sources.js"), G = require("./app/src/main/assets/guard.js"), E = require("./app/src/main/assets/engine.js");
+  window.SzdChart = require("./app/src/main/assets/chart.js");
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const now = Date.now();
+  const st = { book: { open: [{ id: "p1", sym: "MA0", dir: "long", price: 3300, stop: 3290, lots: 1, ts: now - 60000 }], closed: [
+      { id: "c1", sym: "MA0", dir: "long", price: 3300, stop: 3290, lots: 1, ts: now - 3600000, closeTs: now - 600000, closePrice: 3310, pts: 10, yuan: 100 },
+      { sym: "MA0", dir: "short", price: 3400, lots: 1, ts: now - 7200000, closeTs: now - 3600000, closePrice: 3390, pts: 10, yuan: 100 },   // 很老的记录没有 id：不给操作
+    ] },
+    quotes: { MA0: { last: 3366, name: "甲醇" } }, data: { multiplier: { MA: 10 } }, redline: null, rules: {}, stopDay: null,
+    note: "", noteUndo: null, closeId: null, editStopId: null, editPosId: null, posDraft: null, delPosId: null, delClosedId: null, current: "MA0",
+    check: { dir: "long", held: 0, stop: "", lots: 1 } };
+  const V3 = global.window.SzdViews({ st, S, G, esc, cls: v => (v > 0 ? "up" : v < 0 ? "down" : "flat"), fmtPrice: v => String(v), pctTxt: () => "", num: () => "",
+    yuan: E.fmtYuan, fmtWan: v => String(v), pfxOf: s => s.replace(/\d+$/, ""), dirChip: () => "", symName: sym => (st.quotes[sym] && st.quotes[sym].name) || sym, verdictOf: () => null });
+  let html = V3.positionsCard();
+  assert.ok(html.includes('<button type="button" class="linkbtn codelink" data-act="editpos" data-id="p1" aria-label="改这一笔">1 手 @3300 ✎</button>'));
+  assert.ok(!html.includes('data-form="pos"') && !html.includes("undo-close"));                                 // 没在改、没有可撤销的：都不出
+  st.editPosId = "p1"; st.posDraft = { price: "3300", lots: "1", dir: "long" };
+  html = V3.positionsCard();
+  assert.ok(html.includes('data-form="pos" data-id="p1"') && html.includes('input name="price" autocomplete="off" inputmode="decimal" value="3300"') && html.includes('input name="lots" autocomplete="off" inputmode="numeric" value="1"'));
+  assert.ok(html.includes('<button type="button" class="smallbtn dirbtn on" data-pdir="long">做多</button><button type="button" class="smallbtn dirbtn" data-pdir="short">做空</button>'));
+  assert.ok(html.includes('data-act="delpos">删除这笔登记</button>') && html.includes('data-act="canceleditpos"'));
+  assert.strictEqual(html.split('data-act="editpos"').length - 1, 0);                                            // 正在改的那一笔不再画成按钮
+  assert.ok(html.includes('<span class="code">1 手 @3300</span>'));
+  st.posDraft = { price: "3298", lots: "2", dir: "short" }; st.delPosId = "p1";                                // 打了一半的字、点过的方向、删除的二次确认都照着状态填回去
+  html = V3.positionsCard();
+  assert.ok(html.includes('value="3298"') && html.includes('value="2"') && html.includes('data-act="delpos">真的删除？再点一次</button>') &&
+    html.includes('class="smallbtn dirbtn" data-pdir="long"') && html.includes('class="smallbtn dirbtn on" data-pdir="short"'));
+  const strip = V3.posStrip("MA0", true);                                                                       // 品种页的持仓条是同一份
+  assert.ok(strip.includes('data-form="pos" data-id="p1"') && strip.includes('data-act="delpos">真的删除？再点一次</button>') && strip.includes('value="3298"'));
+  assert.ok(V3.posStrip("V0", true) === "");
+  st.editPosId = null; st.note = "已改：甲醇 多 1 手 @3300"; st.noteUndo = null;
+  assert.ok(!V3.positionsCard().includes("undo-close"));
+  st.note = "已了结：甲醇多 3300 → 3366"; st.noteUndo = { id: "c9", latchedBefore: false };
+  assert.ok(V3.positionsCard().includes('已了结：甲醇多 3300 → 3366 <button type="button" class="linkbtn" data-act="undo-close">撤销</button>'));
+  st.note = "<b>x</b>";
+  assert.ok(V3.positionsCard().includes('&lt;b&gt;x&lt;/b&gt; <button type="button" class="linkbtn" data-act="undo-close">撤销</button>'));   // 提示文字照常转义
+  let closed = V3.closedBlock();
+  assert.strictEqual(closed.split('data-act="reopen"').length - 1, 1);                                          // 只有带 id 的那条有操作
+  assert.ok(closed.includes('data-act="reopen" data-id="c1"') && closed.includes('data-act="delclosed" data-id="c1">删除</button>') && closed.includes("记错了：「撤销了结」"));
+  st.delClosedId = "c1";
+  assert.ok(V3.closedBlock().includes('data-act="delclosed" data-id="c1">真的删除？再点一次</button>'));
+  st.book = { open: [], closed: [] };
+  assert.strictEqual(V3.closedBlock(), "");
+}
+ok("记错了能改、能删、能撤：持仓行点得开、草稿留着、刚了结可撤销、红线页可撤销 / 删除");
+
 console.log("\n页面模板的纯函数全部通过（" + n + " 组）");

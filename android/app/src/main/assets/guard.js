@@ -393,6 +393,31 @@
     return { items: items, red: red, yellow: yellow, verdict: verdict, summary: summary };
   }
 
+  // ---------------------------------------------------------------- 记错了能改、能撤
+
+  /**
+   * 改一笔登记：开仓价、手数、方向（登记晚了、手数点错了、方向选反了）。填得不对就原样退回并说明原因，不动原来的。
+   * 方向改了之后，原来的止损价多半落在错的一侧（多单的止损要低于现价）——还在对的那一侧就留着，错了就清掉，让人重填。
+   * 没有现价就判断不了，先留着。@returns {{ok: boolean, why: string, pos: object|null, stopCleared: boolean}}
+   */
+  function editPosition(p, patch, last) {
+    const price = Number(patch && patch.price), lots = Number(patch && patch.lots), dir = patch && patch.dir;
+    if (!(price > 0)) return { ok: false, why: "开仓价没填对：要填一个大于 0 的数", pos: null, stopCleared: false };
+    if (!Number.isInteger(lots) || lots < 1) return { ok: false, why: "手数没填对：要填 1 或更大的整数", pos: null, stopCleared: false };
+    const out = Object.assign({}, p, { price: price, lots: lots, dir: dir === "short" ? "short" : "long" });
+    let stopCleared = false;
+    if (out.stop > 0 && last > 0 && (out.dir === "long" ? out.stop >= last : out.stop <= last)) { out.stop = null; out.stopTs = 0; stopCleared = true; }
+    return { ok: true, why: "", pos: out, stopCleared: stopCleared };
+  }
+
+  /** 撤销了结：一条已了结的记录还原成手里的单——去掉平仓那几项，开仓时间、价、止损、手数都是开仓时的。认不全的记录返回 null */
+  function reopenClosed(c) {
+    if (!c || !c.id || !c.sym || !(c.ts > 0) || !(c.price > 0)) return null;
+    const p = {};
+    for (const k of ["id", "sym", "dir", "price", "stop", "lots", "ts", "stopTs"]) if (c[k] !== undefined) p[k] = c[k];
+    return p;
+  }
+
   // ---------------------------------------------------------------- 没盯着的时候（切到后台、断网、App 没开着）
 
   const pad2 = n => (n < 10 ? "0" : "") + n;
@@ -493,5 +518,5 @@
 
   return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit,
     stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, floatingSum: floatingSum, lossState: lossState, lossText: lossText, stopFor: stopFor,
-    quoteStale: quoteStale, staleText: staleText, gapHits: gapHits, gapText: gapText };
+    quoteStale: quoteStale, staleText: staleText, gapHits: gapHits, gapText: gapText, editPosition: editPosition, reopenClosed: reopenClosed };
 });

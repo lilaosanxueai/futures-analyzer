@@ -79,7 +79,12 @@
     checks: LS.get("szd.checks", []) || [],   // 自检记录（只在本机）
     book: normalizeBook(LS.get("szd.pos", null)),   // 手动登记的开/平仓（只在本机）
     closeId: null, note: "", noteTs: 0,
-    editStopId: null,                   // 正在补 / 改止损价的那一笔：表单出现在那一行下面
+    noteUndo: null,                    // 刚了结、还能撤销的那一笔 { id, latchedBefore }（这条提示还在的 30 秒内）
+    editStopId: null,                  // 正在补 / 改止损价的那一笔：表单出现在那一行下面
+    editPosId: null,                   // 正在改开仓价 / 手数 / 方向的那一笔（表单同样在那一行下面）
+    posDraft: null,                    // 那个表单里打了一半的字 { price, lots, dir }：自动刷新重画时照着填回去
+    delPosId: null,                    // 「删除这笔登记」等着的二次确认
+    delClosedId: null,                 // 红线页「删除」等着的二次确认
     key: LS.get("szd.key", "") || "",
     keyOk: LS.get("szd.key_ok", false) === true,   // Key 是否实测连通过
     alerts: (LS.get("szd.alerts", []) || []).filter(a => a && typeof a.sym === "string" && a.price > 0),   // 到价提醒 [{id, sym, side: "below"|"above", price, ts}]（只在本机）
@@ -941,6 +946,7 @@
   function setNote(text) {
     st.note = text;
     st.noteTs = Date.now();
+    st.noteUndo = null;
   }
 
   /** 行情页顶部那块（持仓 + 已了结合计）。有人在里面填平仓价时不动；手指在滑时等一下再画 */
@@ -992,13 +998,19 @@
     const now = Date.now();
     const mult = st.data.multiplier[pfxOf(p.sym)] || null;
     const c = window.SzdGuard.closeCalc(p, exit, mult, now);
+    // 这一笔了结之前，今天有没有锁过停手线——撤销的时候用它判断锁是不是这一笔上的
+    const latchedBefore = !!(st.stopDay && st.stopDay.day === window.SzdGuard.tradingDay(now));
     st.book.open.splice(i, 1);
     st.book.closed.push(Object.assign({}, p, { closeTs: now, closePrice: exit, pts: c.pts, yuan: c.yuan }));
     st.book.closed = st.book.closed.slice(-200);
     st.closeId = null;
+    st.editPosId = null;
+    st.delPosId = null;
+    st.posDraft = null;
     saveBook();
     setNote("已了结：" + helpers().symName(p.sym) + " " + DIR_TXT[p.dir] + " " + p.price + " → " + exit + "：" +
       (c.pts === 0 ? "0" : (c.pts > 0 ? "+" : "") + c.pts) + " 点" + (c.yuan === null ? "" : "，" + E.fmtYuan(c.yuan)) + "，拿了 " + c.minutes + " 分钟");
+    st.noteUndo = { id: p.id, latchedBefore: latchedBefore };
     renderPositions(true);
     renderAlert();
     if (st.current) renderSheet(true);
@@ -1011,12 +1023,20 @@
   function startEditStop(id, root) {
     if (!st.book.open.some(p => p.id === id)) return;
     st.editStopId = id;
+    st.editPosId = null;
+    st.delPosId = null;
     st.closeId = null;
     blurInput();
     renderPositions(true);
     if (st.current) renderSheet(true);
-    const inp = Array.from((root || document).querySelectorAll('[data-form="stop"]')).find(f => f.dataset.id === id);
-    if (inp) { const i = inp.querySelector("input[name=stop]"); if (i) i.focus(); }
+    focusIn(root, "stop", id, "input[name=stop]");
+  }
+
+  /** 在 root（行情页 / 品种页）里找到这一笔的某个表单，把光标放进 sel 那个输入框 */
+  function focusIn(root, form, id, sel) {
+    const f = Array.from((root || document).querySelectorAll('[data-form="' + form + '"]')).find(x => x.dataset.id === id);
+    const i = f && f.querySelector(sel);
+    if (i) i.focus();
   }
 
   function cancelEditStop() {
@@ -1079,6 +1099,142 @@
       if (st.current) $("#sheet")._key = st.V.sheet({ volatile: false });
     }
     inp.focus();
+  }
+
+  // ---- 记错了能改、能删、能撤
+
+  /** 点持仓行里的「N 手 @价」：改这一笔的表单出现在那一行下面（开仓价、手数、方向） */
+  function startEditPos(id, root) {
+    const p = st.book.open.find(x => x.id === id);
+    if (!p) return;
+    st.editPosId = id;
+    st.posDraft = { price: String(p.price), lots: String(p.lots || 1), dir: p.dir };
+    st.delPosId = null;
+    st.editStopId = null;
+    st.closeId = null;
+    blurInput();
+    renderPositions(true);
+    if (st.current) renderSheet(true);
+    focusIn(root, "pos", id, "input[name=price]");
+  }
+
+  /** 关掉那一行下面的两个小表单（改止损、改这一笔） */
+  function closeRowForms() {
+    st.editStopId = null;
+    st.editPosId = null;
+    st.posDraft = null;
+    st.delPosId = null;
+    st.closeId = null;
+    blurInput();
+    renderPositions(true);
+    if (st.current) renderSheet(true);
+  }
+
+  /** 改这一笔里点方向：只挪高亮，不重建页面（输入框里可能正打着字） */
+  function pickDir(btn) {
+    st.posDraft = Object.assign({}, st.posDraft || {}, { dir: btn.dataset.pdir });
+    for (const x of btn.parentElement.querySelectorAll("[data-pdir]")) x.classList.toggle("on", x === btn);
+    if (btn.closest("#sheet")) $("#sheet")._key = st.V.sheet({ volatile: false });
+  }
+
+  /** 保存改过的开仓价 / 手数 / 方向。填得不对的不收；方向改了之后止损落在错的一侧的会被清掉，并说明 */
+  function savePosEdit(id) {
+    const p = st.book.open.find(x => x.id === id);
+    blurInput();
+    if (!p) { closeRowForms(); return; }
+    const q = st.quotes[p.sym], last = q && q.last > 0 ? q.last : null;
+    const r = window.SzdGuard.editPosition(p, st.posDraft || {}, last);
+    if (!r.ok) {
+      setNote(r.why + "——没保存，再填一次");
+      renderPositions(true);
+      if (st.current) renderSheet(true);
+      return;
+    }
+    st.book.open[st.book.open.indexOf(p)] = r.pos;
+    saveBook();
+    st.editPosId = null;
+    st.posDraft = null;
+    st.delPosId = null;
+    setNote("已改：" + helpers().symName(p.sym) + " " + DIR_TXT[r.pos.dir] + " " + r.pos.lots + " 手 @" + r.pos.price +
+      (r.stopCleared ? "。方向改了，原来的止损 " + p.stop + " 落在错的一侧，已清掉——点「没写止损」补一个" : ""));
+    renderPositions(true);
+    renderAlert();
+    if (st.current) renderSheet(true);
+    buzz(30);
+  }
+
+  /** 删除登记：第一下只是把按钮换成「真的删除？再点一次」，第二下才删。删了不留任何记录 */
+  function deletePos(id) {
+    const p = st.book.open.find(x => x.id === id);
+    if (!p) { closeRowForms(); return; }
+    if (st.delPosId !== id) {
+      st.delPosId = id;
+      renderPositions(true);
+      if (st.current) renderSheet(true);
+      return;
+    }
+    st.book.open = st.book.open.filter(x => x.id !== id);
+    saveBook();
+    st.editPosId = null;
+    st.posDraft = null;
+    st.delPosId = null;
+    setNote("已删除：" + helpers().symName(p.sym) + " " + DIR_TXT[p.dir] + " " + (p.lots || 1) + " 手 @" + p.price + " 的登记（不计入任何统计）");
+    renderPositions(true);
+    renderAlert();
+    if (st.current) renderSheet(true);
+    buzz(30);
+  }
+
+  /**
+   * 撤销了结：那条记录回到手里（开仓时间、价、止损、手数都是开仓时的）。
+   * opt.undo：这是刚了结那一下的撤销——停手线的锁如果是这一笔了结才上的（之前没锁），撤销后今天合计不过线了，锁也跟着撤。
+   * 别处删记录、撤销旧的了结都不动锁：到过线就是到过线。
+   */
+  function reopenPosition(id, opt) {
+    const G = window.SzdGuard, i = st.book.closed.findIndex(c => c.id === id);
+    if (i < 0 || st.book.open.some(x => x.id === id)) return false;
+    const p = G.reopenClosed(st.book.closed[i]);
+    if (!p) return false;
+    st.book.closed.splice(i, 1);
+    st.book.open.push(p);
+    if (opt && opt.undo && st.stopDay && st.stopDay.day === G.tradingDay(Date.now())) {
+      const ls = G.lossState(st.book, st.rules, Date.now(), lossOpt());
+      if (ls && !ls.over) { st.stopDay = null; LS.set("szd.stopday", null); }
+    }
+    saveBook();
+    return true;
+  }
+
+  function undoClose() {
+    const u = st.noteUndo;
+    if (!u) return;
+    if (!reopenPosition(u.id, { undo: !u.latchedBefore })) { setNote("撤销不了：那条记录已经不在了"); renderPositions(true); return; }
+    const p = st.book.open.find(x => x.id === u.id);
+    setNote("已撤销，那笔又回到手里了：" + helpers().symName(p.sym) + " " + DIR_TXT[p.dir] + " " + (p.lots || 1) + " 手 @" + p.price);
+    renderPositions(true);
+    renderAlert();
+    if (st.current) renderSheet(true);
+    buzz(30);
+  }
+
+  /** 红线页「最近了结」里的撤销了结 / 删除（删除要再点一次） */
+  function reopenFromList(id) {
+    if (!reopenPosition(id)) return;
+    const p = st.book.open.find(x => x.id === id);
+    if (p) setNote("已撤销了结：" + helpers().symName(p.sym) + " " + DIR_TXT[p.dir] + " " + (p.lots || 1) + " 手 @" + p.price + " 回到手里了");
+    renderTab(true);
+    renderAlert();
+  }
+
+  function deleteClosed(id) {
+    if (!st.book.closed.some(c => c.id === id)) { st.delClosedId = null; renderTab(true); return; }
+    if (st.delClosedId !== id) { st.delClosedId = id; renderTab(true); return; }
+    st.book.closed = st.book.closed.filter(c => c.id !== id);
+    st.delClosedId = null;
+    saveBook();
+    setNote("已删除一条了结记录");
+    renderTab(true);
+    renderAlert();
   }
 
   // ---- 走势图（分时 / K 线）：画法和手势都在 chart.js，这里只负责喂数据和图上方那行读数
@@ -1345,8 +1501,16 @@
       if (e.target.closest('[data-act="cancelstop"]')) { cancelEditStop(); return; }
       const lossBtn = e.target.closest("[data-loss]");
       if (lossBtn) { applyStopLoss(lossBtn); return; }
+      const editP = e.target.closest('[data-act="editpos"]');
+      if (editP) { startEditPos(editP.dataset.id, $("#posWrap")); return; }
+      if (e.target.closest('[data-act="canceleditpos"]')) { closeRowForms(); return; }
+      const delP = e.target.closest('[data-act="delpos"]');
+      if (delP) { deletePos(delP.closest("form").dataset.id); return; }
+      if (e.target.closest('[data-act="undo-close"]')) { undoClose(); return; }
+      const dirB = e.target.closest("[data-pdir]");
+      if (dirB) { pickDir(dirB); return; }
       const close = e.target.closest('[data-act="close"]');
-      if (close) { st.closeId = close.dataset.id; st.editStopId = null; renderPositions(true); const inp = $("#posWrap input[name=exit]"); if (inp) inp.focus(); return; }
+      if (close) { st.closeId = close.dataset.id; st.editStopId = null; st.editPosId = null; st.delPosId = null; renderPositions(true); const inp = $("#posWrap input[name=exit]"); if (inp) inp.focus(); return; }
       if (e.target.closest('[data-act="cancelclose"]')) { st.closeId = null; renderPositions(true); }
     });
     $("#page-market").addEventListener("submit", e => {
@@ -1357,7 +1521,13 @@
         return;
       }
       const sf = e.target.closest('[data-form="stop"]');
-      if (sf) { e.preventDefault(); saveStop(sf.dataset.id, sf.querySelector("input[name=stop]").value); }
+      if (sf) { e.preventDefault(); saveStop(sf.dataset.id, sf.querySelector("input[name=stop]").value); return; }
+      const pf = e.target.closest('[data-form="pos"]');
+      if (pf) { e.preventDefault(); savePosEdit(pf.dataset.id); }
+    });
+    // 改这一笔的表单里打着一半的字记下来：自动刷新重画时照着填回去
+    $("#page-market").addEventListener("input", e => {
+      if (e.target.closest('[data-form="pos"]') && st.posDraft && (e.target.name === "price" || e.target.name === "lots")) st.posDraft[e.target.name] = e.target.value;
     });
     $("#sheet").addEventListener("click", e => {
       const g = e.target.closest("[data-goto]");
@@ -1366,6 +1536,8 @@
       if (pre) { presetAlert(Number(pre.dataset.pre)); return; }
       const lossBtn = e.target.closest("[data-loss]");
       if (lossBtn) { applyStopLoss(lossBtn); return; }
+      const dirB = e.target.closest("[data-pdir]");
+      if (dirB) { pickDir(dirB); return; }
       const segB = e.target.closest(".seg button");
       if (segB && st.check) {
         const key = segB.dataset.k;
@@ -1389,7 +1561,10 @@
       else if (b.dataset.act === "jump") jumpTo(b.dataset.to);
       else if (b.dataset.act === "editstop") startEditStop(b.dataset.id, $("#sheet"));
       else if (b.dataset.act === "cancelstop") cancelEditStop();
-      else if (b.dataset.act === "close") { st.closeId = b.dataset.id; st.editStopId = null; blurInput(); renderSheet(true); const inp = $("#sheet input[name=exit]"); if (inp) inp.focus(); }
+      else if (b.dataset.act === "editpos") startEditPos(b.dataset.id, $("#sheet"));
+      else if (b.dataset.act === "canceleditpos") closeRowForms();
+      else if (b.dataset.act === "delpos") deletePos(b.closest("form").dataset.id);
+      else if (b.dataset.act === "close") { st.closeId = b.dataset.id; st.editStopId = null; st.editPosId = null; st.delPosId = null; blurInput(); renderSheet(true); const inp = $("#sheet input[name=exit]"); if (inp) inp.focus(); }
       else if (b.dataset.act === "cancelclose") { st.closeId = null; renderSheet(true); }
       else if (b.dataset.act === "register") registerOpen();
       else if (b.dataset.act === "star") toggleWatch(st.current, !st.watch.includes(st.current));
@@ -1410,6 +1585,8 @@
     });
     $("#sheet").addEventListener("input", e => {
       if (e.target.id === "stopInput" && st.check) st.check.stop = e.target.value;
+      // 改这一笔的表单里打着一半的字记下来：自动刷新重画时照着填回去
+      if (e.target.closest('[data-form="pos"]') && st.posDraft && (e.target.name === "price" || e.target.name === "lots")) st.posDraft[e.target.name] = e.target.value;
       // 到价提醒的价格：记下状态，顺手把上一条的出错提示换回说明（重建页面会打断输入，所以只改这一行）
       if (e.target.id === "alertPrice" && st.alertForm) {
         st.alertForm.price = e.target.value;
@@ -1428,9 +1605,15 @@
       if (cf) { e.preventDefault(); blurInput(); closePosition(cf.dataset.id, cf.querySelector("input[name=exit]").value); }
       const sf = e.target.closest('[data-form="stop"]');
       if (sf) { e.preventDefault(); saveStop(sf.dataset.id, sf.querySelector("input[name=stop]").value); }
+      const pf = e.target.closest('[data-form="pos"]');
+      if (pf) { e.preventDefault(); savePosEdit(pf.dataset.id); }
     });
     $("#page-redline").addEventListener("click", e => {
-      if (e.target.closest('[data-act="clearlog"]')) { st.checks = []; LS.set("szd.checks", []); renderTab(true); }
+      if (e.target.closest('[data-act="clearlog"]')) { st.checks = []; LS.set("szd.checks", []); renderTab(true); return; }
+      const rb = e.target.closest('[data-act="reopen"]');
+      if (rb) { reopenFromList(rb.dataset.id); return; }
+      const db = e.target.closest('[data-act="delclosed"]');
+      if (db) deleteClosed(db.dataset.id);
     });
     $("#btnRefresh").addEventListener("click", refreshAll);
     // 手指滑动期间不整块重绘：touchmove 只在手指贴着屏幕时来，松手后的惯性靠 scroll 事件续着
@@ -1618,7 +1801,7 @@
     }
     // 每 5 秒更新一次「已拿多久」（只改文字节点）；登记/结算的提示停留 30 秒后自己消失
     if (++tick.n % 5 === 0) {
-      if (st.note && now - st.noteTs > 30000) { st.note = ""; renderPositions(true); }
+      if (st.note && now - st.noteTs > 30000) { st.note = ""; st.noteUndo = null; renderPositions(true); }
       updateElapsed();
     }
   }

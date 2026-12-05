@@ -76,6 +76,30 @@
           ${stopChips("stop-" + p.id, p.dir, p.lots || 1, p.sym, vol, "esug-" + p.id)}</form>`;
     }
 
+    /** 持仓行里「N 手 @价」那半句：是个按钮，点开改这一笔（正在改的那一笔不画成按钮） */
+    function lotsLine(p) {
+      const txt = (p.lots || 1) + " 手 @" + esc(String(p.price));
+      return st.editPosId === p.id ? `<span class="code">${txt}</span>`
+        : `<button type="button" class="linkbtn codelink" data-act="editpos" data-id="${esc(p.id)}" aria-label="改这一笔">${txt} ✎</button>`;
+    }
+
+    /**
+     * 改这一笔的小表单（开仓价、手数、方向），出现在那一行下面。打了一半的字记在 st.posDraft 里，
+     * 自动刷新重画时照着它填回去（和自检的止损框同一个办法）。最底下是「删除这笔登记」：要点两下才删。
+     */
+    function posEditBlock(p) {
+      const d = st.posDraft || { price: String(p.price), lots: String(p.lots || 1), dir: p.dir };
+      const dirBtn = (v, txt) => `<button type="button" class="smallbtn dirbtn${d.dir === v ? " on" : ""}" data-pdir="${v}">${txt}</button>`;
+      return `<form class="stopedit posedit" data-form="pos" data-id="${esc(p.id)}">
+          <div class="row"><span class="muted small">开仓价</span><input name="price" autocomplete="off" inputmode="decimal" value="${esc(d.price)}">
+            <span class="muted small">手数</span><input name="lots" autocomplete="off" inputmode="numeric" value="${esc(d.lots)}"></div>
+          <div class="row"><span class="muted small">方向</span>${dirBtn("long", "做多")}${dirBtn("short", "做空")}
+            <button type="submit" class="primary smallbtn">保存</button><button type="button" class="smallbtn" data-act="canceleditpos">取消</button></div>
+          <button type="button" class="smallbtn danger" data-act="delpos">${st.delPosId === p.id ? "真的删除？再点一次" : "删除这笔登记"}</button>
+          <div class="muted small">登记晚了、手数或方向点错了，在这里改。删除 = 这笔根本没开过，不留任何记录；开过的单请用「已平」。</div>
+        </form>`;
+    }
+
     function positionsCard() {
       const b = st.book;
       if (!b) return "";
@@ -85,7 +109,7 @@
       // 今天了结的按平仓时间算（和「今天最多亏」同一个口径）：昨天开的、今天平的也算今天
       const doneToday = closed.filter(x => typeof x.closeTs === "number" && G.tradingDay(x.closeTs) === day);
       const cut = redConst("hold_cut_min", 30);
-      if (!open.length && !doneToday.length && !st.note) return "";
+      if (!open.length && !doneToday.length && !st.note && !st.noteUndo) return "";
       let html = `<div class="card"><div class="cardtitle">手里的单 <span class="tag">手动登记，不是期货通的真实持仓</span></div>`;
       for (const p of open) {
         const name = symName(p.sym);
@@ -106,11 +130,11 @@
              <div class="muted small ${cls(calc.yuan || 0)}">${calc.yuan === null ? "这个品种没有乘数，算不出金额" : esc(yuan(calc.yuan))}</div>`
           : '<div class="muted small">没有行情</div>';
         html += `<div class="posrow${late ? " late" : ""}${hit ? " hitstop" : ""}" data-id="${esc(p.id)}">
-          <div class="l"><b>${esc(name)}</b><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span><span class="code">${p.lots || 1} 手 @${esc(p.price)}</span>
+          <div class="l"><b>${esc(name)}</b><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span>${lotsLine(p)}
             <div class="muted small">${stopLine(p, q, hit)} · 已拿 <span class="elapsed${late ? " late" : ""}">${fmtDur(held)}</span></div></div>
           <div class="r">${pnl}</div>
           <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
-        </div>${st.editStopId === p.id ? stopEditBlock(p, true) : ""}`;
+        </div>${st.editStopId === p.id ? stopEditBlock(p, true) : ""}${st.editPosId === p.id ? posEditBlock(p) : ""}`;
       }
       const dmax = discOf("daily_max_trades");
       const openedToday = G.posSummary(b, "", "", now).openedToday;
@@ -129,7 +153,8 @@
       }
       if (foot && (b.closed || []).length) foot += "；全部记录在「红线」页";
       if (foot) html += `<div class="muted small foot">${foot}</div>`;
-      if (st.note) html += `<div class="small posnote">${esc(st.note)}</div>`;
+      // 刚了结的那一笔，30 秒内（这条提示还在的时候）可以撤销
+      if (st.note || st.noteUndo) html += `<div class="small posnote">${esc(st.note)}${st.noteUndo ? ' <button type="button" class="linkbtn" data-act="undo-close">撤销</button>' : ""}</div>`;
       html += `</div>`;
       return html;
     }
@@ -393,17 +418,22 @@
         const b = G.stopOutcome(c);
         const stopTxt = b === null ? "没写止损" : b > 0 ? `止损 ${esc(String(c.stop))}，离场价已过线 ${esc(String(b))} 点`
           : b === 0 ? `正好平在止损价 ${esc(String(c.stop))} 上` : `止损线以内离场（止损 ${esc(String(c.stop))}）`;
+        // 记错了：「撤销了结」那笔回到手里（开仓时间、价、止损都是原来的）；「删除」这条记录不要了——要再点一次才删
+        const act = c.id ? `<span class="cact"><button type="button" class="linkbtn" data-act="reopen" data-id="${esc(String(c.id))}">撤销了结</button> · ` +
+          `<button type="button" class="linkbtn" data-act="delclosed" data-id="${esc(String(c.id))}">${st.delClosedId === c.id ? "真的删除？再点一次" : "删除"}</button></span>` : "";
         return `<div class="closedrow${late ? " late" : ""}${b !== null && b > 0 ? " over" : ""}">
           <div class="c1"><span class="ct">${time(c.closeTs)}</span><b>${esc(symName(c.sym))}</b><span class="chip ${c.dir === "long" ? "up" : "down"}">${c.dir === "long" ? "多" : "空"}</span>
             <span class="code">${c.lots || 1} 手</span><span class="cpx">${esc(String(c.price))} → ${esc(String(c.closePrice))}</span>
             <span class="cpts ${cls(c.pts)}">${c.pts === 0 ? "0" : esc(sgnTxt(c.pts))} 点</span>
             <span class="cyuan ${cls(c.yuan || 0)}">${c.yuan === null || c.yuan === undefined ? "没有乘数，算不出金额" : esc(yuan(c.yuan))}</span></div>
           <div class="c2 muted small">拿了 <span class="${late ? "late" : ""}">${min} 分钟</span>${late ? `（过你的 ${cut} 分钟线）` : ""} · ${stopTxt}</div>
+          <div class="c3 small">${act}</div>
         </div>`;
       }).join("");
       return `<div class="card"><div class="cardtitle">最近了结的单 <span class="tag">手机上手动登记的，不是期货通的成交</span></div>
         <div class="muted small">共 ${s.n} 笔${s.yuanN ? `，合计 <b class="${cls(s.yuanSum)}">${esc(yuan(s.yuanSum))}</b>（不含手续费${s.yuanN < s.n ? `；${s.n - s.yuanN} 笔没有乘数算不出` : ""}）` : ""}${s.avgMin !== null ? ` · 平均拿 ${s.avgMin} 分钟` : ""}；
           拿过 ${cut} 分钟线的 ${s.lateN} 笔；写了止损的 ${s.stopN} 笔里 ${s.overN} 笔离场价已经过线。只是把你登记的数字数一遍，不是结论。</div>
+        <div class="muted small">记错了：「撤销了结」那笔回到手里；「删除」这条记录不要了（比如误登记后又点了已平的）。</div>
         ${rows}${closed.length > 12 ? '<div class="muted small center">只列最近 12 笔</div>' : ""}</div>`;
     }
 
@@ -510,11 +540,11 @@
         }
         const late = now - p.ts >= cut * 60000, hit = G.stopHit(p, q), fld = posFields(p, vol);
         html += `<div class="posrow${late ? " late" : ""}${hit ? " hitstop" : ""}" data-id="${esc(p.id)}">
-          <div class="l"><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span><span class="code">${p.lots || 1} 手 @${esc(p.price)}</span>
+          <div class="l"><span class="chip ${p.dir === "long" ? "up" : "down"}">${p.dir === "long" ? "多" : "空"}</span>${lotsLine(p)}
             <div class="muted small">${stopLine(p, q, hit, "pos-dist-" + p.id, vol)} · 已拿 <span class="elapsed${late ? " late" : ""}" data-eid="${esc(p.id)}">${v ? fmtDur(now - p.ts) : ""}</span></div></div>
           <div class="r"><div data-f="${fld[1].f}" class="${fld[1].cls}">${esc(fld[1].text)}</div><div data-f="${fld[2].f}" class="${fld[2].base}${fld[2].cls}">${esc(fld[2].text)}</div></div>
           <button class="smallbtn" data-act="close" data-id="${esc(p.id)}">已平</button>
-        </div>${st.editStopId === p.id ? stopEditBlock(p, vol) : ""}`;
+        </div>${st.editStopId === p.id ? stopEditBlock(p, vol) : ""}${st.editPosId === p.id ? posEditBlock(p) : ""}`;
       }
       return html + `</div>`;
     }
@@ -799,7 +829,7 @@
       redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus, movers: movers,
       signals: signals, redline: redline, sheet: sheet, sheetVolatile: sheetVolatile, chatMsg: chatMsg, mdLite: mdLite,
       quickPrompts: quickPrompts, positionsCard: positionsCard, posStrip: posStrip, stopChipFields: stopChipFields, fmtDur: fmtDur, alertChips: alertChips, momentumRead: momentumRead,
-      staleHtml: staleHtml,
+      staleHtml: staleHtml, closedBlock: closedBlock,
     };
   };
 })();
