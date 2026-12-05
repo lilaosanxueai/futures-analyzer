@@ -3,7 +3,7 @@
  *
  * 对应电脑版 app.py 的 _hq_quote / _parse_hf / _parse_diniw / is_trading_time / _market_session，
  * 以及 akshare 的 futures_zh_daily_sina / futures_zh_minute_sina 字段映射。
- * 实际网络请求由原生外壳（MainActivity 的 /proxy）或电脑上的 devserver.py 代发。
+ * 实际网络请求由原生外壳的 Fetcher（/proxy）或电脑上的 devserver.py 代发。
  */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) module.exports = factory(require("./engine.js"));
@@ -13,10 +13,14 @@
 
   const HQ_URL = "https://hq.sinajs.cn/list=";
   const INTL_LIST = "hf_CL,hf_OIL,hf_GC,DINIW";
-  const KLINE_URL = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/";
+  /** K 线接口的前缀，按顺序试、哪个通用哪个（见 tryKline）。新浪 2026-12-05 把下划线的旧地址下线了（一律 404「File not found.」），换成了斜杠的 */
+  const KLINE_URLS = [
+    "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/",
+    "https://stock2.finance.sina.com.cn/futures_api/jsonp.php/",
+  ];
+  const DAY_PATH = "var%20_V21052021_4_12=/InnerFuturesNewService.getDailyKLine?symbol=";
+  const MIN_PATH = "=/InnerFuturesNewService.getFewMinLine?symbol=";
   const SINA_REFERER = "https://finance.sina.com.cn";
-  const DAY_URL = KLINE_URL + "var%20_V21052021_4_12=/InnerFuturesNewService.getDailyKLine?symbol=";
-  const MIN_URL = KLINE_URL + "=/InnerFuturesNewService.getFewMinLine?symbol=";
 
   /** 新浪返回的数字串 → 数字；空串/非数 → null */
   function num(s) {
@@ -143,6 +147,26 @@
     return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - 480 * 60000 : null;
   }
 
+  /**
+   * 按顺序试 K 线接口的几个前缀。fetchText(url) 取回正文；它抛的错带 status（上游答了话，只是状态码不对，比如旧地址
+   * 下线后的 404）才换下一个前缀——502（外壳连不上）和没联网、超时不换，换了也是一样的结果，白等一轮。
+   * 返回 { text, idx }：idx 是这次通了的那个前缀的序号，下次从它开始试。全都不通就抛最后那个错。
+   */
+  async function tryKline(fetchText, path, startIdx) {
+    const n = KLINE_URLS.length;
+    let last = null;
+    for (let i = 0; i < n; i++) {
+      const idx = ((startIdx | 0) + i + n) % n;
+      try {
+        return { text: await fetchText(KLINE_URLS[idx] + path), idx: idx };
+      } catch (e) {
+        last = e;
+        if (!e || !e.status || e.status === 502) throw e;
+      }
+    }
+    throw last;
+  }
+
   // ------------------------------------------------------------ 交易时段（北京时间）
 
   /** 北京时间的「伪装本地时间」Date：它的 getHours()/getDay() 等读出来的就是北京墙上时间（手机时区未必是北京时间） */
@@ -218,14 +242,16 @@
   return {
     HQ_URL: HQ_URL,
     INTL_LIST: INTL_LIST,
-    DAY_URL: DAY_URL,
-    MIN_URL: MIN_URL,
+    KLINE_URLS: KLINE_URLS,
+    DAY_PATH: DAY_PATH,
+    MIN_PATH: MIN_PATH,
     SINA_REFERER: SINA_REFERER,
     num: num,
     parseHq: parseHq,
     parseIntl: parseIntl,
     parseDaily: parseDaily,
     parseMinute: parseMinute,
+    tryKline: tryKline,
     barLabelMs: barLabelMs,
     bjDate: bjDate,
     isTradingTime: isTradingTime,

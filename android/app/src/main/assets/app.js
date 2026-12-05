@@ -128,17 +128,18 @@
     const qs = new URLSearchParams({ u: url, m: o.method, enc: o.enc });
     const init = { method: "GET", cache: "no-store" };
     if (o.body !== null) {
-      const payload = JSON.stringify({ headers: o.headers, body: o.body });
       if (window.SzdNative) {
-        // 原生外壳拿不到 fetch 的请求体：先让 JS 暂存，再用 bid 取（安卓上 put 是同步的；返回 Promise 时等它落盘）
+        // 原生外壳拿不到 fetch 的请求体：先让外壳暂存（正文、Authorization 各一份），再凭 bid 取
+        // （安卓上 put 是同步的；它返回 Promise 时——比如电脑上模拟外壳——等它落盘再发请求）
         const id = bodyId();
-        const put = window.SzdNative.put(id, payload);
+        const put = window.SzdNative.put(id, o.body, (o.headers && o.headers.Authorization) || "");
         if (put && typeof put.then === "function") await put;
         qs.set("bid", id);
       } else {
+        // 没有外壳（电脑上的调试服务器）：请求体装在 POST 正文里
         init.method = "POST";
         init.headers = { "Content-Type": "application/json" };
-        init.body = JSON.stringify({ u: url, m: o.method, enc: o.enc, payload: payload });
+        init.body = JSON.stringify({ u: url, m: o.method, enc: o.enc, payload: JSON.stringify({ headers: o.headers, body: o.body }) });
       }
     }
     const ctrl = new AbortController();
@@ -151,10 +152,32 @@
     }
   }
 
+  /** 外壳转发失败时带回的是一句「upstream error: 异常类名」：翻成听得懂的话，类名留在括号里；别的内容原样带回 */
+  function upstreamText(t) {
+    const s = String(t || "");
+    const m = s.match(/^upstream error: (\w+)/);
+    if (!m) return s.slice(0, 80);
+    const why = { SocketTimeoutException: "等太久没有回应", UnknownHostException: "域名解析不了，像是没联网", ConnectException: "连接被拒绝", SSLHandshakeException: "安全连接没握上手" }[m[1]] || "网络层出错";
+    return why + "（" + m[1] + "）";
+  }
+
   async function sinaText(url, enc) {
     const r = await proxy(url, { enc: enc || "gbk" });
-    if (r.status !== 200) throw new Error("行情接口返回 " + r.status);
+    // 状态码不是 200 时把外壳带回的那一句也带上：手机上出问题时看一眼就知道是没联网、超时，还是接口那边的事
+    if (r.status !== 200) {
+      const e = new Error("行情接口返回 " + r.status + (r.text ? "：" + upstreamText(r.text) : ""));
+      e.status = r.status;
+      throw e;
+    }
     return r.text;
+  }
+
+  let klineIdx = 0;   // K 线接口上次通了的那个前缀的序号，下次从它开始试
+  /** 日线 / 分钟线：新浪换过地址（2026-12-05），按 sources 里的顺序试，哪个通用哪个 */
+  async function klineText(path) {
+    const out = await S.tryKline(url => sinaText(url, "utf-8"), path, klineIdx);
+    klineIdx = out.idx;
+    return out.text;
   }
 
   let quoteReq = null;   // 正在路上的行情请求。并发的调用方共用它、都等它回来——
@@ -205,7 +228,7 @@
     const ttl = S.isTradingTime(now) ? 10 * 60000 : 6 * 3600000;
     if (mem && mem.rows && mem.rows.length && !force && now - mem.ts < ttl) return mem.rows;
     try {
-      const rows = S.parseDaily(await sinaText(S.DAY_URL + sym + "&type=2021_04_12", "utf-8"));
+      const rows = S.parseDaily(await klineText(S.DAY_PATH + sym + "&type=2021_04_12"));
       if (!rows || rows.length < 30) throw new Error("日线为空");
       // 引擎最多用最近 120 根；留到 1000 根（约四年）是为了周K / 月线画得开
       st.daily[sym] = { ts: now, rows: rows.slice(-1000) };
@@ -224,7 +247,7 @@
     const m = st.min[sym];
     const ttl = S.isTradingTime() ? 45000 : 600000;   // 收盘后分钟线不再变，10 分钟换一次就够
     if (!force && m && Date.now() - m.ts < ttl) return m.rows;
-    const rows = S.parseMinute(await sinaText(S.MIN_URL + sym + "&type=1", "utf-8"));
+    const rows = S.parseMinute(await klineText(S.MIN_PATH + sym + "&type=1"));
     if (!rows) throw new Error("分钟线解析失败");
     st.min[sym] = { ts: Date.now(), rows: rows };
     return rows;
@@ -313,7 +336,7 @@
     let data = null;
     try { data = JSON.parse(r.text); } catch (e) { /* 非 JSON */ }
     if (r.status !== 200) {
-      const msg = data && data.error && data.error.message ? data.error.message : r.text.slice(0, 120);
+      const msg = data && data.error && data.error.message ? data.error.message : upstreamText(r.text);
       const hint = r.status === 401 ? "API Key 无效" : r.status === 402 ? "DeepSeek 余额不足"
         : r.status === 429 ? "请求太频繁，稍后再试" : (r.status === 502 || r.status === 504) ? "连不上 DeepSeek（检查手机网络）" : "";
       throw new Error(hint ? hint + "（HTTP " + r.status + (msg ? "：" + msg : "") + "）" : "DeepSeek 返回 HTTP " + r.status + "：" + msg);

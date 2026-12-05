@@ -70,14 +70,15 @@ DeepSeek Key。电脑关机、不在同一个 WiFi 都能用。分析引擎与�
 ```
 android/
   app/src/main/
-    AndroidManifest.xml            包名 com.shzd.app，minSdk 24，targetSdk 34，联网 + 振动两个权限
-    java/com/shzd/app/MainActivity.java   外壳：把 https://app.shzd.local/ 映射到 assets/，/proxy 白名单转发
+    AndroidManifest.xml            包名 com.shzd.app，minSdk 24，targetSdk 34，联网 + 振动两个权限；版本号也在这里
+    java/com/shzd/app/MainActivity.java   外壳：把 https://app.shzd.local/ 映射到 assets/，原生桥 SzdNative（put / keepOn），/proxy 交给 Fetcher
+    java/com/shzd/app/Fetcher.java        /proxy 的转发逻辑（纯 Java、不依赖安卓，电脑上能直接跑）：域名白名单、补 Referer、GBK 转 UTF-8、状态码原样带回
     res/                           图标、主题、应用名
     assets/                        网页层（就是手机上看到的全部界面）
       index.html style.css         骨架与样式
       boot-check.js                最先执行的环境自检（纯 ES5）：内核太旧时给人话提示，不白屏
       engine.js                    四方博弈引擎（psychology.py 的移植）+ 方向研判
-      sources.js                   新浪行情解析、交易时段
+      sources.js                   新浪行情解析、K 线地址轮询、交易时段
       guard.js                     开仓前自检 + 手里的单的判定 + 今天最多亏 + 行情停更的判定 + 没盯着的那段时间的补查（纯函数）
       chart.js                     走势图：分时 / K 线的数据整理（纯函数，可测）+ Canvas 画法和手势
       backup.js                    备份文字的生成、解析、合并（纯函数，可测）
@@ -90,8 +91,12 @@ android/
   test_chart.js                    走势图数据整理的测试：交易日归属、分时时间轴、合成 N 分钟、周月线、标线摆位、下单标记落在哪一根（不需要网络）
   test_views.js                    页面模板里纯函数的测试（多周期动能的读法、教练快捷问题、止损行的模板和快捷档位、行情停更提示的钩子、改这一笔 / 撤销 / 删除的模板）
   test_backup.js                   备份文字的生成 / 解析 / 合并 / 不可信输入的校验（不需要网络）
+  test_sources.js                  K 线地址轮询、K 线 JSONP 解析的测试（不需要网络）
+  test/FetcherTest.java            在电脑上跑安装包里那份转发逻辑：查询串解码、白名单拒绝（不联网），再对真实的新浪 / DeepSeek 接口跑一遍
+  test/ShellSim.java               在电脑上把外壳「演」一遍的小服务器：页面照常，/proxy 走真 Fetcher，/__put 顶替原生桥
+  test_java.bat                    编译并运行上面两个（test_java.bat / test_java.bat sim）
   check_apk.py                     构建后的自检：包内 assets 与工作区逐字节比对 + 密钥特征扫描
-  devserver.py                     电脑上调试网页层用的小服务器（模拟外壳的 /proxy）
+  devserver.py                     电脑上调试网页层用的小服务器（/proxy 是 Python 写的另一份转发）
   make_icons.py                    生成启动图标
   build.bat                        不用 Gradle 打包签名
   dist/szd.apk                     产物（不进 git）
@@ -109,6 +114,8 @@ node android\test_guard.js                            :: 改过自检逻辑时�
 node android\test_chart.js                            :: 改过走势图的数据整理时跑
 node android\test_views.js                            :: 改过页面模板里的纯函数时跑
 node android\test_backup.js                           :: 改过备份与恢复时跑
+node android\test_sources.js                          :: 改过行情源解析、K 线地址时跑
+android\test_java.bat                                 :: 改过 Fetcher.java（转发逻辑）时跑：对着真实的新浪 / DeepSeek 接口验一遍
 android\build.bat                                     :: 自动先导出常量和红线，再产出 android\dist\szd.apk
 .venv\Scripts\python.exe android\check_apk.py android\dist\szd.apk   :: 构建后自检：版本、包内文件与工作区一致、没有密钥特征
 ```
@@ -242,18 +249,57 @@ App 只在自己开着、网通着的时候盯盘。这两件事补的是它没�
 .venv\Scripts\python.exe android\devserver.py      :: http://127.0.0.1:8391/
 ```
 
-开发者工具切到手机尺寸即可，行为与真机一致（同一个 `/proxy` 白名单；`/devkey` 直接借用电脑版配置的 DeepSeek Key，
-省得手敲——这段只在 devserver.py 里，安装包里没有）。Ctrl+C 停止，没有开机自启。
+开发者工具切到手机尺寸即可（同一个 `/proxy` 白名单；`/devkey` 直接借用电脑版配置的 DeepSeek Key，省得手敲——
+这段只在调试服务器里有，安装包里没有）。Ctrl+C 停止，没有开机自启。
+
+**devserver 的转发是 Python 写的另一份**，只走「没有原生桥」的那条路（请求体装在 POST 正文里）。要验证安装包里那份转发逻辑
+（`Fetcher.java`）和原生桥那条路，用模拟器：
+
+```bat
+android\test_java.bat sim                          :: http://127.0.0.1:8392/   （Ctrl+C 停止）
+```
+
+页面照常，只是 `/proxy` 走的是真 `Fetcher`。桥（真机上是外壳自己注入的）要在页面里补一行，刷新后要再补一次：
+
+```js
+window.SzdNative = { put: (id, body, auth) => fetch("/__put?id=" + id, { method: "PUT", body: auth + "\n" + body }), keepOn() {} };
+```
+
+和真机只差 WebView 那几行胶水（`shouldInterceptRequest`、`addJavascriptInterface`）。
+
+## 外部接口会变：K 线地址轮询 + 转发在电脑上真跑
+
+2026-12-05（周六）新浪把 K 线的旧地址下线了：`/futures_api/jsonp.php/…`（下划线）一律 404「File not found.」，新地址是
+`/futures/api/jsonp.php/…`（斜杠），返回的格式没变。App 一直用的是旧地址，所以 v1.12 及之前的版本从那天起日线、分钟线全部拿不到
+（行情报价是另一个接口，不受影响）；电脑版走 akshare，用的本来就是新地址。这次是给转发逻辑写电脑上的测试时撞上的。
+
+- **K 线地址做成候选列表**（`sources.KLINE_URLS`，新的在前、旧的兜底）：`tryKline` 按顺序试，上游答了话但状态码不对（404 这种）才换下一个；
+  502（外壳连不上）、没联网、超时不换——换了也一样，白等一轮。这次通了哪个，后面的请求就从它开始试（`app.js` 的 `klineIdx`，只在这次运行里记着）。
+- **出错时把原话带出来**：外壳转发失败带回的是一句「upstream error: 异常类名」，页面翻成人话放在提示里——
+  「行情获取失败：行情接口返回 502：域名解析不了，像是没联网（UnknownHostException）」「…404：File not found.」。以前只写一个状态码，
+  在手机上分不清是没联网还是接口那边的事。
+- **转发逻辑拆成 `Fetcher.java`**：纯 Java，不引用安卓的类型，`MainActivity` 只剩 WebView 的胶水。原生桥从 `put(id, payload)` 改成
+  `put(id, body, auth)`，不再在外壳里解析 JSON。
+- **改掉的两处**：① POST 用流式上传时，电脑的 JDK 碰到上游回 401 拿不到回应正文（`getErrorStream()` 是空的），改成不设流式（请求体才几 KB）；
+  ② 上游要跳转到别处时不跟（白名单只管第一个地址），3xx 原样交给页面，devserver 同步。
+- **电脑上的测试**（`android\test_java.bat`，46 项）：查询串解码、白名单 15 种拒绝（都不联网）、真实的行情 / 日线 / 分钟线 / 外盘、大小上限、
+  下线地址的 404 原样带回、假 Key 的 401 原样带回、请求体只能取一次。DeepSeek 那几项用的是假 Key，不花钱；结果另写一份 UTF-8 的
+  `build\jvm\FetcherTest.log`。**改过 `Fetcher.java` 就跑它**，别只看 devserver。
+- **整页走过一遍**（内置浏览器 390×844，经模拟器 → 真 Fetcher）：启动、行情、外盘、16 个核心品种的日线和分钟线、品种页的分时和日 K、
+  K 线地址轮询（新地址造 404 → 换旧地址；之后先试旧地址、真 404 再绕回新地址）、教练（真 Key 一次成功、假 Key 的 401 原话）、三种出错提示。
+- **还没验证的**：真机上的 WebView 这一层（`shouldInterceptRequest` 传进来的查询串、`addJavascriptInterface` 的同步调用）仍然只读过、没跑过。
 
 ## 安全边界
 
 - 网页层只从自己的假域名加载，CSP 禁止任何外部脚本；`/proxy` 只放行 `hq.sinajs.cn`、`stock2.finance.sina.com.cn`、
-  `api.deepseek.com` 三个域名（https、默认端口），POST 只允许 DeepSeek 的 `/chat/completions`。
+  `api.deepseek.com` 三个域名（https、默认端口），POST 只允许 DeepSeek 的 `/chat/completions`。上游回应的跳转不跟（见上面「外部接口会变」）。
+  白名单的每一种拒绝都有测试（`test_java.bat`），改转发逻辑时它们必须还是全过。
+- 模拟器和 devserver 里的 `/devkey` 会把电脑版配置里的 Key 交给页面：只在本机、手动启动时存在，测完清掉页面的 localStorage 再关。
 - DeepSeek Key 只存在应用自己的 localStorage（`allowBackup=false`，不进云备份），不进安装包，也不进备份文字。
 - 备份文字是从外面粘贴进来的：恢复时逐项校验类型、丢掉认不得的字段（`backup.js` 的 `clean*`），页面渲染时照常转义。加新的本机数据项时，记得同时加进 `backupSrc()`、`make`、`merge` 和恢复后的写入清单，并给它补一条合并测试。
 - `redline.json` 是个人成交统计，不进 git。
 
-## 改刷新逻辑时的五条规矩
+## 改刷新逻辑时的六条规矩
 
 1. **失败后的自动重试必须带退避**。曾经 `ensureStale` 对算不出来的品种没有退避：自选里有一个坏代码，就会「失败 → 重绘 → 判它过期 → 再试」无限循环，页面直接卡死。
    现在 `st.snapFail[sym]` 记下失败时刻，从没算出来过的等 10 秒、算出来过的等 1 分钟（收盘后 30 秒 / 5 分钟）。
@@ -269,6 +315,9 @@ App 只在自己开着、网通着的时候盯盘。这两件事补的是它没�
 5. **行情拿不到、没盯着的那段时间，都得让人看见**。拉取失败（`st.qFail`）和「请求成功但个别代码没返回」（`st.qErr` 里的另一种）要分开记：前者在交易时段归「行情停更」提示条，
    后者一直写横幅。每次成功都把时刻落到 `szd.qts`；两次拿到行情隔 30 秒以上就补查（`afterGap`），别在别处另起一套「回到前台」的判断——
    切到后台、断网、App 没开是同一种事，触发点只放在 `refreshQuotes` 成功的那一处。要盯的品种统一走 `watchingActive()`（自选 + 手里的单 + 到价提醒），拉取频率、屏幕常亮、停更判定都用它。
+6. **外部接口（新浪、DeepSeek）随时会改地址、改行为，出错时要让人看得出是哪一边的事**。提示里带上状态码和上游的原话（`upstreamText`）；
+   会换地址的接口做成候选列表（`KLINE_URLS` + `tryKline`），别把一个地址写死在一处。**转发逻辑只认 `Fetcher.java` 这一份**，改过就跑 `android\test_java.bat`——
+   devserver 是 Python 写的另一份，它通了不代表手机上通（2026-12-05 新浪下线旧地址、JDK 流式上传丢 401 正文，都是真跑才看见的）。
 
 ## 走势图的几条约定（chart.js）
 

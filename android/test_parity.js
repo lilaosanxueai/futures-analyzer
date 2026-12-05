@@ -12,7 +12,7 @@ const S = require("./app/src/main/assets/sources.js");
 
 const ASSETS = path.join(__dirname, "app", "src", "main", "assets");
 const OUT = path.join(__dirname, "build", "parity");
-const ALLOWED_PREFIXES = [S.HQ_URL, S.DAY_URL, S.MIN_URL];
+const ALLOWED_PREFIXES = [S.HQ_URL, ...S.KLINE_URLS];
 const SYMBOL_RE = /^[A-Z]{1,2}\d{0,4}$/;
 const data = JSON.parse(fs.readFileSync(path.join(ASSETS, "data.json"), "utf8"));
 E.setData(data);
@@ -49,8 +49,8 @@ async function main() {
   const inputs = {}, js = {};
   for (const sym of syms) {
     const quote = quotes[sym];
-    const daily = S.parseDaily((await get(S.DAY_URL + sym + "&type=2021_04_12", false)).toString("utf8"));
-    const minute = S.parseMinute((await get(S.MIN_URL + sym + "&type=1", false)).toString("utf8"));
+    const daily = S.parseDaily((await get(S.KLINE_URLS[0] + S.DAY_PATH + sym + "&type=2021_04_12", false)).toString("utf8"));
+    const minute = S.parseMinute((await get(S.KLINE_URLS[0] + S.MIN_PATH + sym + "&type=1", false)).toString("utf8"));
     if (!quote || !daily || !minute) {
       inputs[sym] = { error: !quote ? "无实时行情" : !daily ? "无日线" : "无分钟线" };
       continue;

@@ -3,8 +3,10 @@
     .venv\\Scripts\\python.exe android\\devserver.py [起始端口，默认 8391]
 
 浏览器打开 http://127.0.0.1:8391/ ，开发者工具里切到手机尺寸（约 390×844）。
-它做的事和原生外壳 MainActivity 一样：提供静态文件 + /proxy（只放行写死的行情 / AI 接口域名，新浪请求补 Referer，
-GBK 结果转成 UTF-8 再交给网页）。手动启动、Ctrl+C 停止，不注册任何自启。
+它做的事和原生外壳一样：提供静态文件 + /proxy（只放行写死的行情 / AI 接口域名，新浪请求补 Referer，
+GBK 结果转成 UTF-8 再交给网页）。注意这里的转发是 Python 写的另一份：要验证安装包里那份转发逻辑
+（Fetcher.java）和原生桥那条路，用 test_java.bat（test\\ShellSim.java）。
+手动启动、Ctrl+C 停止，不注册任何自启。
 """
 from __future__ import annotations
 
@@ -24,7 +26,13 @@ ALLOWED_HOSTS = {"hq.sinajs.cn", "stock2.finance.sina.com.cn", "api.deepseek.com
 SINA_REFERER = "https://finance.sina.com.cn"
 UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
 MAX_BODY = 4 * 1024 * 1024
-BODIES: dict = {}  # 模拟原生桥的请求体暂存：bid → payload
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """白名单只管第一个地址：上游要跳转到别处时不跟，3xx 原样交给页面（与 Fetcher 一致）"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,16 +78,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._text(405, "method not allowed")
 
-    def do_PUT(self) -> None:
-        # 模拟原生桥 SzdNative.put(id, payload)：页面把请求体先存到这里，/proxy 再凭 bid 取（手机上走的就是这条路）
-        u = urllib.parse.urlsplit(self.path)
-        if u.path != "/__put":
-            return self._text(404, "not found")
-        bid = (urllib.parse.parse_qs(u.query).get("id") or [""])[0]
-        n = int(self.headers.get("Content-Length") or 0)
-        BODIES[bid] = self.rfile.read(n).decode("utf-8")
-        self._text(204, "")
-
     # ---- 静态文件
     def _asset(self, path: str) -> None:
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
@@ -93,24 +91,17 @@ class Handler(BaseHTTPRequestHandler):
             ctype += "; charset=utf-8"
         self._send(200, target.read_bytes(), ctype)
 
-    # ---- 与 MainActivity.proxy 同样的白名单转发
+    # ---- 与 Fetcher.run 同样的白名单转发
     def _proxy(self, query: str, raw: bytes | None) -> None:
         q = urllib.parse.parse_qs(query)
         target = (q.get("u") or [""])[0]
         method = (q.get("m") or ["GET"])[0].upper()
         enc = (q.get("enc") or ["utf-8"])[0]
-        bid = (q.get("bid") or [""])[0]
         headers: dict = {}
         body = None
         if method == "POST":
-            try:
-                if bid:
-                    payload = BODIES.pop(bid, None)     # 原生桥路径
-                    if payload is None:
-                        return self._text(400, "missing body")
-                    p = json.loads(payload)
-                else:                                    # 电脑上的 POST 回退路径
-                    p = json.loads(json.loads((raw or b"").decode("utf-8")).get("payload") or "{}")
+            try:                                   # 电脑上的回退路径：请求体装在 POST 正文里
+                p = json.loads(json.loads((raw or b"").decode("utf-8")).get("payload") or "{}")
                 headers = p.get("headers") or {}
                 body = p.get("body")
             except Exception:
@@ -128,7 +119,7 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in headers.items():
             req.add_header(k, str(v))
         try:
-            with urllib.request.urlopen(req, timeout=90) as r:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=90) as r:
                 status, data = r.status, r.read(MAX_BODY)
         except urllib.error.HTTPError as e:
             status, data = e.code, e.read(MAX_BODY)

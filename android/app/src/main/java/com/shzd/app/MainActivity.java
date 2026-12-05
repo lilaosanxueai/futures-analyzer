@@ -14,22 +14,12 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
-import org.json.JSONObject;
-
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Iterator;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -37,22 +27,13 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * 页面（assets/ 里的 index.html 等）从一个并不存在的域名 https://app.shzd.local/ 加载：shouldInterceptRequest
  * 把这个域名下的请求就地映射到安装包里的文件，所以离线也能打开。页面要取新浪行情、调 DeepSeek 时走 /proxy，
- * 由这里按写死的白名单转发——网页层自己永远不直接连外网（index.html 的 CSP 也挡着）。
+ * 由 Fetcher 按写死的白名单转发——网页层自己永远不直接连外网（index.html 的 CSP 也挡着）。
  * 新浪行情接口不带 Referer 会返回 403，Referer 也只能在这一层加。
  */
 public class MainActivity extends Activity {
     private static final String TAG = "SZD";
     private static final String HOST = "app.shzd.local";
     private static final String ORIGIN = "https://" + HOST + "/";
-    private static final String SINA_REFERER = "https://finance.sina.com.cn";
-    private static final String USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36";
-    /** 允许转发到的域名（写死；页面给的其它地址一律拒绝） */
-    private static final Set<String> PROXY_HOSTS = new HashSet<>(Arrays.asList(
-            "hq.sinajs.cn", "stock2.finance.sina.com.cn", "api.deepseek.com"));
-    /** 允许从网页层带过去的首部（其余一律不带） */
-    private static final Set<String> PROXY_HEADERS = new HashSet<>(Arrays.asList("Authorization", "Content-Type"));
-    private static final int MAX_BODY = 4 * 1024 * 1024;
     private static final Map<String, String> NO_STORE = new HashMap<>();
 
     static {
@@ -60,8 +41,9 @@ public class MainActivity extends Activity {
     }
 
     private WebView web;
-    /** 网页层暂存的请求体：WebView 拿不到 fetch 的 POST 正文，只能由 JS 先经 SzdNative.put 存进来，proxy 再凭 bid 取 */
-    private final ConcurrentHashMap<String, String> bodies = new ConcurrentHashMap<>();
+    /** 网页层暂存的请求体：WebView 拿不到 fetch 的 POST 正文，只能由 JS 先经 SzdNative.put 存进来，proxy 再凭 bid 取。
+     *  值是 [正文, Authorization 首部] */
+    private final ConcurrentHashMap<String, String[]> bodies = new ConcurrentHashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -124,10 +106,10 @@ public class MainActivity extends Activity {
 
     private final class Bridge {
         @JavascriptInterface
-        public void put(String id, String payload) {
-            if (id == null || payload == null || payload.isEmpty() || payload.length() > 1_000_000) return;
+        public void put(String id, String body, String auth) {
+            if (id == null || id.isEmpty() || body == null || body.isEmpty() || body.length() > 1_000_000) return;
             if (bodies.size() > 32) bodies.clear();   // 正常情况下一个请求用完就取走，这里只是兜底防止堆积
-            bodies.put(id, payload);
+            bodies.put(id, new String[] {body, auth == null ? "" : auth});
         }
 
         /**
@@ -136,7 +118,7 @@ public class MainActivity extends Activity {
          */
         @JavascriptInterface
         public void keepOn(final boolean on) {
-            runOnUiThread(() -> web.setKeepScreenOn(on));
+            runOnUiThread(() -> { if (web != null) web.setKeepScreenOn(on); });
         }
     }
 
@@ -149,7 +131,11 @@ public class MainActivity extends Activity {
             if (!HOST.equals(uri.getHost())) return plain(403, "blocked: only " + HOST);
             String path = uri.getPath() == null ? "" : uri.getPath();
             try {
-                if ("/proxy".equals(path)) return proxy(uri);
+                if ("/proxy".equals(path)) {
+                    Fetcher.Result r = Fetcher.run(uri.getEncodedQuery(), bodies);
+                    if (r.status == 502) Log.w(TAG, "proxy failed: " + r.text);
+                    return text(r.status, r.text);
+                }
                 return asset(path);
             } catch (Exception e) {
                 Log.w(TAG, "intercept error " + path, e);
@@ -204,99 +190,11 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 白名单转发。参数：u=目标地址 m=方法 enc=响应编码（gbk 用于新浪 hq） bid=请求体暂存 id。
-     * 与 devserver.py 里的 _proxy 行为一致，电脑上调试网页层时两条路径可以互换。
+     * 上游的回应原样交给页面：状态码照带（页面据此提示 Key 无效、余额不足），正文已经由 Fetcher 转成 UTF-8 文本。
+     * /proxy 的参数：u=目标地址 m=方法 enc=响应编码（gbk 用于新浪 hq） bid=请求体暂存 id。
      */
-    private WebResourceResponse proxy(Uri uri) {
-        String target = uri.getQueryParameter("u");
-        String method = "POST".equalsIgnoreCase(uri.getQueryParameter("m")) ? "POST" : "GET";
-        String enc = uri.getQueryParameter("enc");
-        String bid = uri.getQueryParameter("bid");
-        URL url;
-        try {
-            url = new URL(target == null ? "" : target);
-        } catch (Exception e) {
-            return plain(400, "bad url");
-        }
-        String host = url.getHost();
-        boolean allowed = "https".equals(url.getProtocol()) && host != null && PROXY_HOSTS.contains(host)
-                && (url.getPort() == -1 || url.getPort() == 443);
-        if (!allowed) return plain(403, "blocked host");
-        boolean isSina = host.endsWith("sinajs.cn") || host.endsWith("sina.com.cn");
-
-        String body = null;
-        Map<String, String> headers = new HashMap<>();
-        if ("POST".equals(method)) {
-            if (!"api.deepseek.com".equals(host) || !"/chat/completions".equals(url.getPath())) {
-                return plain(403, "blocked endpoint");
-            }
-            String payload = bid == null ? null : bodies.remove(bid);
-            if (payload == null) return plain(400, "missing body");
-            try {
-                JSONObject o = new JSONObject(payload);
-                body = o.optString("body", "");
-                JSONObject h = o.optJSONObject("headers");
-                if (h != null) {
-                    Iterator<String> it = h.keys();
-                    while (it.hasNext()) {
-                        String k = it.next();
-                        if (PROXY_HEADERS.contains(k)) headers.put(k, h.optString(k, ""));
-                    }
-                }
-            } catch (Exception e) {
-                return plain(400, "bad payload");
-            }
-        }
-
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) url.openConnection();
-            c.setConnectTimeout(8000);
-            c.setReadTimeout("POST".equals(method) ? 90000 : 15000);
-            c.setRequestMethod(method);
-            c.setRequestProperty("User-Agent", USER_AGENT);
-            if (isSina) c.setRequestProperty("Referer", SINA_REFERER);
-            for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
-            if (body != null) {
-                byte[] b = body.getBytes(StandardCharsets.UTF_8);
-                c.setDoOutput(true);
-                c.setFixedLengthStreamingMode(b.length);
-                c.setRequestProperty("Content-Type", "application/json");
-                OutputStream os = c.getOutputStream();
-                try {
-                    os.write(b);
-                } finally {
-                    os.close();
-                }
-            }
-            int status = c.getResponseCode();
-            InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
-            byte[] raw = readUpTo(in, MAX_BODY);
-            String text = new String(raw, "gbk".equalsIgnoreCase(enc) ? "GBK" : StandardCharsets.UTF_8.name());
-            // 统一转成 UTF-8 文本交给页面（上游状态码原样带回去，页面据此提示 Key 无效 / 余额不足等）
-            return new WebResourceResponse("text/plain; charset=utf-8", "utf-8", status, "OK", NO_STORE,
-                    new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)));
-        } catch (IOException e) {
-            Log.w(TAG, "proxy " + method + " " + host + " failed: " + e);
-            return plain(502, "upstream error: " + e.getClass().getSimpleName());
-        } finally {
-            if (c != null) c.disconnect();
-        }
-    }
-
-    private static byte[] readUpTo(InputStream in, int max) throws IOException {
-        if (in == null) return new byte[0];
-        try {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                bos.write(buf, 0, n);
-                if (bos.size() > max) break;
-            }
-            return bos.toByteArray();
-        } finally {
-            in.close();
-        }
+    private static WebResourceResponse text(int status, String body) {
+        return new WebResourceResponse("text/plain; charset=utf-8", "utf-8", status, "OK", NO_STORE,
+                new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)));
     }
 }
