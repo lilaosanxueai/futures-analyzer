@@ -6,6 +6,8 @@
 它做的事和原生外壳一样：提供静态文件 + /proxy（只放行写死的行情 / AI 接口域名，新浪请求补 Referer，
 GBK 结果转成 UTF-8 再交给网页）。注意这里的转发是 Python 写的另一份：要验证安装包里那份转发逻辑
 （Fetcher.java）和原生桥那条路，用 test_java.bat（test\\ShellSim.java）。
+想测「接口挂了页面上怎么说」：curl "http://127.0.0.1:8391/__fail?kline=404" 让 /proxy 对 K 线一律回 404（在服务器这头拦，
+刷新页面也还在），/__fail?off 恢复；hq / intl 同理（见 Handler._fail）。
 手动启动、Ctrl+C 停止，不注册任何自启。
 """
 from __future__ import annotations
@@ -26,6 +28,7 @@ ALLOWED_HOSTS = {"hq.sinajs.cn", "stock2.finance.sina.com.cn", "api.deepseek.com
 SINA_REFERER = "https://finance.sina.com.cn"
 UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
 MAX_BODY = 4 * 1024 * 1024
+FAIL: dict[str, int] = {}  # 测试开关：/proxy 对哪类目标假装失败（kline / hq / intl → 状态码），见 Handler._fail
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -56,8 +59,35 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy(u.query, None)
         elif u.path == "/devkey":
             self._devkey()
+        elif u.path == "/__fail":
+            self._fail(u.query)
         else:
             self._asset(u.path)
+
+    def _fail(self, query: str) -> None:
+        """模拟接口出故障（在服务器这一头拦，刷新页面也还在）：测「拿不到数据时页面上怎么说」用。
+        /__fail?kline=404（K 线，像 2026-12-05 新浪下线旧地址那样）  /__fail?hq=502（国内行情）  /__fail?intl=502（外盘）
+        值写 0 只恢复那一类（/__fail?hq=0），/__fail?off 全部恢复"""
+        q = urllib.parse.parse_qs(query, keep_blank_values=True)   # 「?off」没有等号，得留住空值才认得出
+        if "off" in q:
+            FAIL.clear()
+        else:
+            for kind in ("kline", "hq", "intl"):
+                if kind in q:
+                    code = int((q.get(kind) or ["404"])[0])
+                    if code > 0:
+                        FAIL[kind] = code
+                    else:
+                        FAIL.pop(kind, None)
+        self._text(200, "failing: " + (", ".join(f"{k}={v}" for k, v in sorted(FAIL.items())) or "nothing"))
+
+    def _failing(self, target: str) -> int | None:
+        """这个目标此刻该不该假装失败：返回状态码，None = 正常转发"""
+        if "jsonp.php" in target:
+            return FAIL.get("kline")
+        if "hq.sinajs.cn" in target:
+            return FAIL.get("intl" if "hf_" in target else "hq")
+        return None
 
     def _devkey(self) -> None:
         """只在电脑上调试用：把电脑版 config.json 里已配置的 DeepSeek Key 交给页面，省得手敲。
@@ -112,6 +142,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._text(403, "blocked host")
         if method == "POST" and not (parts.hostname == "api.deepseek.com" and parts.path == "/chat/completions"):
             return self._text(403, "blocked endpoint")
+        fake = self._failing(target)
+        if fake is not None:
+            print(f"[proxy] FAKE {fake} {parts.hostname}{parts.path}", flush=True)
+            return self._text(fake, "File not found." if fake == 404 else "upstream error: UnknownHostException")
         req = urllib.request.Request(target, data=body.encode("utf-8") if body is not None else None, method=method)
         if parts.hostname.endswith("sinajs.cn") or parts.hostname.endswith("sina.com.cn"):
             req.add_header("Referer", SINA_REFERER)

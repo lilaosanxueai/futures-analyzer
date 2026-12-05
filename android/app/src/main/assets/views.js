@@ -185,6 +185,12 @@
 
     // ---------------------------------------------------------------- 行情
 
+    /** 这份分析是不是旧的：正在交易、好几分钟没重算、K 线这会儿拿不到（判定在 guard.staleAnalysis，和 app.js 同一个口径） */
+    const isOldAnalysis = (sym, c) => !!(c && G && st.data && G.staleAnalysis({
+      snapTs: c.ts, kFailTs: st.kFail ? st.kFail.ts : 0,
+      active: S.domesticSessionActive(pfxOf(sym), st.data.night_close),
+    }));
+
     /**
      * 行情卡上会变的字段。整卡渲染和 app.js 的原地更新共用这一份：刷新时只改这些文字，不重建卡片
      * （每 8 秒把列表重建一次会打断手指的惯性滚动，看着也闪）。
@@ -193,9 +199,11 @@
       const q = st.quotes[sym], c = st.snaps[sym];
       const f = { name: (q && q.name) || symName(sym), cap: q ? "分析中…" : "等待行情…", pct60: 50, pct60Txt: "", chip: "" };
       if (!q && (st.qMissing || []).includes(sym)) f.cap = "没有行情，代码可能不对";
+      // 算不出来就写原因（app.js 记在 st.snapErr 里的「算不出来：…」），别一直写着「分析中…」
+      else if (!c && q && (st.snapErr || {})[sym]) f.cap = st.snapErr[sym];
       if (c) {
         const pct60 = c.snap.trend.pct60;
-        f.cap = "资金 " + (c.snap.capital.state5 || "数据不足");
+        f.cap = "资金 " + (c.snap.capital.state5 || "数据不足") + (isOldAnalysis(sym, c) ? "（旧的）" : "");
         f.pct60 = pct60 === null ? 50 : pct60;
         f.pct60Txt = "60日 " + (pct60 === null ? "—" : num(pct60) + "%") + "分位";
         f.chip = dirChip(c.sig.direction);
@@ -316,8 +324,8 @@
         const c = st.snaps[sym], q = st.quotes[sym];
         const name = (q && q.name) || symName(sym);
         html += `<div class="card" data-sym="${esc(sym)}">
-          <div class="sighead"><div class="nm"><b>${esc(name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>${c ? dirChip(c.sig.direction) : '<span class="muted small">分析中…</span>'}</div>
-          ${c ? signalBlock(sym, c) : `<div class="muted small">${q ? esc(pctTxt(q.change_pct)) + " · 等待分析" : esc(st.qErr || "没有行情")}</div>`}
+          <div class="sighead"><div class="nm"><b>${esc(name)}</b><span class="code">${esc(sym)}</span>${badgeOf(sym)}</div>${c ? dirChip(c.sig.direction) + (isOldAnalysis(sym, c) ? '<span class="mk old">旧的</span>' : "") : '<span class="muted small">分析中…</span>'}</div>
+          ${c ? signalBlock(sym, c) : `<div class="muted small">${q ? esc(pctTxt(q.change_pct)) + ((st.snapErr || {})[sym] ? " · " + esc(st.snapErr[sym]) : " · 等待分析") : esc(st.qErr || "没有行情")}</div>`}
         </div>`;
       }
       return html;
@@ -663,6 +671,11 @@
       return `<div class="stale" data-f="sheetstale" hidden></div>`;
     }
 
+    /** 品种页页头里的「K 线没更新」提示条：价格在动、K 线拿不到，下面的分析是好几分钟前的。文字同样由 app.js 每秒填 */
+    function staleKBar() {
+      return `<div class="stale" data-f="sheetkstale" hidden></div>`;
+    }
+
     /** 品种页最底下固定着的操作条：常用的几下一伸手就够得着，不用来回滚。手里有这个品种的单时多一个「持仓」 */
     function sheetBar(sym) {
       const hasPos = ((st.book && st.book.open) || []).some(p => p.sym === sym);
@@ -692,7 +705,7 @@
         <button class="star${inWatch ? " on" : ""}" data-act="star" aria-label="${inWatch ? "移出自选" : "加入自选"}">${inWatch ? "★" : "☆"}</button>
         <div class="${pr.cls}" data-f="hpxwrap"><span data-f="hpx">${vol ? pr.last : ""}</span><small data-f="hpct">${vol ? pr.small : ""}</small></div>
       </div>${tabs.length > 1 ? `<div class="symtabs">${tabs.map(s =>
-        `<button class="symtab${s === sym ? " on" : ""}" data-goto="${esc(s)}">${esc(symName(s))}</button>`).join("")}</div>` : ""}${staleBar()}</div><div class="sheet-body">`;
+        `<button class="symtab${s === sym ? " on" : ""}" data-goto="${esc(s)}">${esc(symName(s))}</button>`).join("")}</div>` : ""}${staleBar()}${staleKBar()}</div><div class="sheet-body">`;
       if (stop) {
         html += `<div class="card stopcard"><div class="risk stop">G12 判停：${v.n} 笔合计 ${esc(yuan(v.total_yuan))}——你在这个品种上实亏，实盘禁开仓。下面的分析拿来看盘可以，别拿来做开仓理由。</div></div>`;
       }
@@ -703,8 +716,9 @@
       }
       const s = c.snap;
 
-      // 一句话结论
-      html += `<div class="card"><div class="concl">${esc(s.conclusion)}</div></div>`;
+      // 一句话结论。分析是旧的时在上面先说一声：别把几分钟前的读数当成现在的
+      const oldNote = isOldAnalysis(sym, c) ? `<div class="oldnote">⚠ 这份分析是 ${hhmmss(c.ts).slice(0, 5)} 算的，之后 K 线拿不到、没再算出来。价格是实时的，下面的读数没跟上。</div>` : "";
+      html += `<div class="card"><div class="concl">${esc(s.conclusion)}</div>${oldNote}</div>`;
 
       // 信号
       html += `<div class="sec"><h4>方向研判</h4>${signalBlock(sym, c)}</div>`;
@@ -829,7 +843,7 @@
       redlineStrip: redlineStrip, market: market, marketList: marketList, marketFields: marketFields, marketStatus: marketStatus, movers: movers,
       signals: signals, redline: redline, sheet: sheet, sheetVolatile: sheetVolatile, chatMsg: chatMsg, mdLite: mdLite,
       quickPrompts: quickPrompts, positionsCard: positionsCard, posStrip: posStrip, stopChipFields: stopChipFields, fmtDur: fmtDur, alertChips: alertChips, momentumRead: momentumRead,
-      staleHtml: staleHtml, closedBlock: closedBlock,
+      staleHtml: staleHtml, staleKBar: staleKBar, closedBlock: closedBlock,
     };
   };
 })();

@@ -298,5 +298,62 @@ expect("撤销了结：回到手里的单，去掉平仓那几项，开仓时间
   reopened.lots === 1 && reopened.dir === "long" && reopened.closeTs === undefined && reopened.closePrice === undefined && reopened.pts === undefined && reopened.yuan === undefined, JSON.stringify(reopened));
 expect("认不全的记录撤不了", G.reopenClosed({ sym: "MA0" }) === null && G.reopenClosed(null) === null && G.reopenClosed({ id: "x", sym: "MA0", ts: M(0), price: 0 }) === null);
 
+// 21 K 线拿不到的时候：哪些分析算「旧的」、怎么说；补查里哪些线是「没查成」（和「没碰到过」是两回事）
+{
+  const now = M(40);   // 14:40，正在交易
+  const sa = o => G.staleAnalysis(o, now);
+  expect("旧分析：正在交易、过了 5 分钟没重算、K 线这会儿拿不到 → 旧的", sa({ snapTs: M(34), kFailTs: M(39), active: true }).ageMs === 6 * 60000);
+  expect("旧分析：差一秒不到 5 分钟不算（偶尔失败几十秒内就补上了），满 5 分钟才算", sa({ snapTs: M(35) + 1, kFailTs: M(39), active: true }) === null && sa({ snapTs: M(35), kFailTs: M(39), active: true }) !== null);
+  expect("旧分析：不在交易不算（收盘前算的那份一直有效）", sa({ snapTs: M(10), kFailTs: M(39), active: false }) === null);
+  expect("旧分析：K 线的失败满两分钟就不算「这会儿拿不到」（多半早恢复了）", sa({ snapTs: M(10), kFailTs: M(38), active: true }) === null && sa({ snapTs: M(10), kFailTs: M(38) + 1, active: true }) !== null);
+  expect("旧分析：没算过 / 没失败过 / 参数缺了都不算", sa({ snapTs: 0, kFailTs: M(39), active: true }) === null && sa({ snapTs: M(10), kFailTs: 0, active: true }) === null &&
+    sa(null) === null && sa(undefined) === null);
+  expect("两个门槛：5 分钟、2 分钟", G.STALE_ANALYSIS_MS === 5 * 60000 && G.KFAIL_FRESH_MS === 120000);
+
+  const t1 = G.staleKText({ names: ["甲醇", "纯碱"], oldestTs: M(31), why: "行情接口返回 404：File not found." });
+  expect("提示条：主页面说哪几个品种、最早的一份几点算的、为什么、哪些还是实的",
+    t1.head === "K 线没更新，这几个品种的分析是旧的" &&
+    t1.sub === "最早的一份是 14:31 算的（甲醇、纯碱），之后没再算出来：K 线拿不到（行情接口返回 404：File not found.）。价格是实时的；卡片上的资金方向、图上的 K 线没跟上", JSON.stringify(t1));
+  const many = G.staleKText({ names: ["a", "b", "c", "d", "e"], oldestTs: M(31), why: "" });
+  expect("提示条：多于 3 个只列前 3 个、写「等 N 个」；没有原因就不带括号",
+    many.sub === "最早的一份是 14:31 算的（a、b、c 等 5 个），之后没再算出来：K 线拿不到。价格是实时的；卡片上的资金方向、图上的 K 线没跟上", many.sub);
+  const t2 = G.staleKText({ names: ["甲醇", "纯碱"], oldestTs: M(31), why: "x", name: "甲醇", snapTs: M(34) });
+  expect("提示条：品种页里正在看的品种单独点名", t2.head === "甲醇的分析是旧的" &&
+    t2.sub === "这份是 14:34 算的，之后没再算出来：K 线拿不到（x）。价格是实时的；下面的资金方向、图上的 K 线没跟上", JSON.stringify(t2));
+  expect("提示条：正在看的品种不在名单里就说全部；名单空了什么都不说",
+    G.staleKText({ names: ["甲醇"], name: "纯碱", snapTs: M(34) }).head.indexOf("这几个品种") > 0 && G.staleKText({ names: [] }) === null && G.staleKText(null) === null);
+
+  const lv = (id, sym, since) => ({ id: id, sym: sym, side: "below", price: 3300, since: since || 0 });
+  const from = M(10), to = M(40), start = from - 15000;   // 窗口 14:10 到 14:40，往前多让 15 秒
+  const rowsOf = sym => sym === "MA0" ? [mk(5, 3, 3), mk(12, 3, 3), mk(39, 3, 3)]     // 最早的一根 14:05，早于窗口开始：够得着
+    : sym === "RB0" ? [mk(30, 3, 3), mk(39, 3, 3)]                                       // 最早的一根 14:30：14:10 到 14:29 是空白
+    : sym === "V0" ? [mk(11, 3, 3), mk(39, 3, 3)]                                        // 最早的一根 14:11：只差十几秒（开盘前那种），不算
+    : sym === "TA0" ? [] : null;
+  const u1 = G.gapUnchecked([lv("a", "MA0"), lv("a2", "MA0"), lv("b", "RB0"), lv("c", "V0"), lv("d", "TA0"), lv("e", "ZZ0"), lv("f", "SA0", M(32))], rowsOf, start, to);
+  expect("没查成：分钟线没拿到的（空的 / 拉失败的）和前头查不到的分开列，去重",
+    JSON.stringify(u1) === JSON.stringify({ noRows: ["TA0", "ZZ0", "SA0"], tooLong: ["RB0"] }), JSON.stringify(u1));
+  expect("没查成：止损是窗口中间才写的，只看写下之后——够得着就不算",
+    JSON.stringify(G.gapUnchecked([lv("g", "RB0", M(31))], rowsOf, start, to)) === JSON.stringify({ noRows: [], tooLong: [] }) &&
+    JSON.stringify(G.gapUnchecked([lv("g2", "RB0", M(12))], rowsOf, start, to).tooLong) === JSON.stringify(["RB0"]));
+  expect("没查成：什么都没传就是都没查成之外的空", JSON.stringify(G.gapUnchecked(null, rowsOf, start, to)) === JSON.stringify({ noRows: [], tooLong: [] }) &&
+    JSON.stringify(G.gapUnchecked([lv("x", "MA0", 0)], null, start, to).noRows) === JSON.stringify(["MA0"]));
+
+  const nameOf = s => ({ MA0: "甲醇", RB0: "纯碱" })[s] || s;
+  const m1 = G.gapMissText({ miss: "norows", syms: ["MA0", "RB0"], why: "行情接口返回 404：File not found." }, { nameOf: nameOf, from: from, to: to });
+  expect("没查成怎么说：分钟线拿不到——哪段时间、哪些品种、为什么，并且写明这不是「没碰到过」",
+    m1.text === "没盯着的那段时间没查成：甲醇、纯碱的分钟线拿不到" &&
+    m1.short === "甲醇、纯碱的补查没做成" &&
+    m1.detail === "回到 App 后本该拿 1 分钟线补查没盯着的那段时间（14:10 到 14:40）里止损线、提醒价到没到过，但甲醇、纯碱的分钟线拿不到（行情接口返回 404：File not found.），这一遍什么都没对上。" +
+      "到没到过线不知道——这不是「没碰到过」，请自己对一下那段时间的成交。", JSON.stringify(m1));
+  const m2 = G.gapMissText({ miss: "toolong", syms: ["MA0"], why: "" }, { nameOf: nameOf, from: from, to: to });
+  expect("没查成怎么说：太长了，前头那段查不到",
+    m2.text === "没盯着的那段时间太长，甲醇只查了后一段" && m2.short === "甲醇有一段没查成" &&
+    m2.detail === "回到 App 后本该拿 1 分钟线补查没盯着的那段时间（14:10 到 14:40）里止损线、提醒价到没到过，但这段时间太长，甲醇前头那几天的 1 分钟线新浪已经不提供了（只有最近三个交易日左右）。" +
+      "到没到过线不知道——这不是「没碰到过」，请自己对一下那段时间的成交。", JSON.stringify(m2));
+  const m3 = G.gapMissText({ miss: "norows", syms: ["MA0"] }, {});
+  expect("没查成怎么说：时间和名字都没传也说得通（不留空括号）", m3.text === "没盯着的那段时间没查成：MA0的分钟线拿不到" && m3.detail.indexOf("（）") < 0 && m3.detail.indexOf("没盯着的那段时间里") > 0, JSON.stringify(m3));
+  expect("没查成怎么说：空输入不抛错", typeof G.gapMissText(null, {}).text === "string" && typeof G.gapMissText({ miss: "toolong", syms: [] }, {}).short === "string");
+}
+
 console.log(fails ? `\n${fails} 条没过` : "\n自检逻辑全部通过");
 process.exit(fails ? 1 : 0);

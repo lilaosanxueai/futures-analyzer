@@ -148,4 +148,66 @@ ok("行情停更：品种页页头留着那条提示的钩子，文字来自 app
 }
 ok("记错了能改、能删、能撤：持仓行点得开、草稿留着、刚了结可撤销、红线页可撤销 / 删除");
 
+// ---- K 线拿不到时别装没事：算不出来的卡片写原因（不再一直「分析中…」）；旧的分析标出来；品种页页头留「K 线没更新」的钩子、结论上面先说一声
+{
+  const S0 = require("./app/src/main/assets/sources.js"), G = require("./app/src/main/assets/guard.js"), E = require("./app/src/main/assets/engine.js");
+  const fs = require("fs"), path = require("path");
+  const DATA = JSON.parse(fs.readFileSync(path.join(__dirname, "app", "src", "main", "assets", "data.json"), "utf8"));   // 真的 data.json：品种页要用乘数、品种档案这些
+  E.setData(DATA);
+  window.SzdChart = require("./app/src/main/assets/chart.js");
+  const inSession = Object.assign({}, S0, { domesticSessionActive: () => true });      // 当作正在交易
+  const offSession = Object.assign({}, S0, { domesticSessionActive: () => false });    // 当作休市
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const now = Date.now();
+  // 一份真的快照：拿手写的日线、分钟线过一遍引擎（和 app.js 同一条路），品种页才画得完整
+  const pad = n => String(n).padStart(2, "0");
+  const day = i => { const d = new Date(Date.UTC(2026, 5, 1) + i * 86400000); return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()); };
+  const daily = Array.from({ length: 150 }, (_, i) => ({ date: day(i), open: 3000 + i * 2, high: 3010 + i * 2, low: 2995 + i * 2, close: 3003 + i * 2, volume: 100000 + i * 100, hold: 800000 - i * 200, settle: 3002 + i * 2 }));
+  const minute = [];
+  const bar = (hm, p) => minute.push({ datetime: "2026-12-07 " + hm + ":00", open: p, high: p + 3, low: p - 3, close: p + 1, volume: 500, position: 750000 });
+  for (let m = 21 * 60; m < 23 * 60; m++) bar(pad(Math.floor(m / 60)) + ":" + pad(m % 60), 3290 + (m - 1260) * 0.1);
+  for (let m = 9 * 60 + 1; m <= 10 * 60 + 15; m++) bar(pad(Math.floor(m / 60)) + ":" + pad(m % 60), 3303 + (m - 540) * 0.2);
+  const quote = S0.parseHq('var hq_str_nf_MA0="甲醇连续,103000,3322.000,3368.000,3295.000,0.000,3366.000,3367.000,3366.000,0.000,3387.000,170,336,3380,0,0,0,2026-12-07,0,0,0,0,0,0,0,0,0,0,0,0,"";"', {}).MA0;
+  const snap = E.analyze("MA0", "甲醇", quote, daily, minute);
+  const st = { quotes: { MA0: quote }, snaps: {}, snapErr: {}, min: {}, kFail: null, qMissing: [],
+    book: { open: [], closed: [] }, redline: null, rules: {}, stopDay: null, data: DATA, watch: ["MA0"], current: "MA0",
+    check: { dir: "long", held: 0, stop: "", lots: 1 }, alertForm: { side: "below", price: "", msg: "" }, alerts: [], closeId: null, editStopId: null, stale: null };
+  const mk = S => global.window.SzdViews({ st, S, G, esc, cls: v => (v > 0 ? "up" : v < 0 ? "down" : "flat"), fmtPrice: v => String(v), pctTxt: () => "",
+    num: () => "", yuan: E.fmtYuan, fmtWan: v => String(v), pfxOf: s => s.replace(/\d+$/, ""), dirChip: () => "", symName: sym => (st.quotes[sym] && st.quotes[sym].name) || sym, verdictOf: () => null });
+  const V1 = mk(inSession), V2 = mk(offSession);
+  assert.strictEqual(V1.marketFields("MA0").cap, "分析中…");                                                   // 还没失败过：照旧
+  st.snapErr.MA0 = "算不出来：行情接口返回 404：<File not found.>";
+  assert.strictEqual(V1.marketFields("MA0").cap, "算不出来：行情接口返回 404：<File not found.>");
+  assert.ok(V1.marketList().includes('<span class="lab" data-f="cap">算不出来：行情接口返回 404：&lt;File not found.&gt;</span>'));   // 原因照常转义
+  assert.ok(V1.signals().includes("算不出来：行情接口返回 404：&lt;File not found.&gt;") && !V1.signals().includes("等待分析"));
+  delete st.quotes.MA0; st.qMissing = ["MA0"];
+  assert.strictEqual(V1.marketFields("MA0").cap, "没有行情，代码可能不对");                                   // 没行情的那种不受影响
+  st.quotes.MA0 = quote; st.qMissing = [];
+  st.snaps.MA0 = { snap: snap, sig: E.signalFromSnapshot("MA0", snap, null), daily: daily, ts: now - 1000 };
+  assert.strictEqual(V1.marketFields("MA0").cap, "资金 " + snap.capital.state5);                             // 刚算出来的：不标
+  assert.strictEqual(V1.signals().split('<span class="mk old">旧的</span>').length - 1, 0);
+  st.kFail = { ts: now - 10000, why: "行情接口返回 404：File not found." };
+  assert.strictEqual(V1.marketFields("MA0").cap, "资金 " + snap.capital.state5);                             // K 线在失败，但这份才 1 秒前的：不算旧
+  st.snaps.MA0.ts = now - 6 * 60000;
+  assert.strictEqual(V1.marketFields("MA0").cap, "资金 " + snap.capital.state5 + "（旧的）");
+  assert.strictEqual(V1.signals().split('<span class="mk old">旧的</span>').length - 1, 1);
+  assert.strictEqual(V2.marketFields("MA0").cap, "资金 " + snap.capital.state5);                             // 休市：收盘前算的那份不算旧
+  st.kFail.ts = now - 3 * 60000;
+  assert.strictEqual(V1.marketFields("MA0").cap, "资金 " + snap.capital.state5);                             // 失败是 3 分钟前的：多半早恢复了
+  st.kFail.ts = now - 10000;
+  const HOOK = '<div class="stale" data-f="sheetkstale" hidden></div>';
+  const page = V1.sheet({ volatile: false });
+  assert.strictEqual(page.split(HOOK).length - 1, 1);                                                         // 钩子在页头里，只有一个
+  assert.ok(page.indexOf(HOOK) > page.indexOf("sheet-head") && page.indexOf(HOOK) < page.indexOf("sheet-body"));
+  const bj = S0.bjDate(st.snaps.MA0.ts), when = pad(bj.getHours()) + ":" + pad(bj.getMinutes());
+  assert.ok(page.includes(`<div class="oldnote">⚠ 这份分析是 ${when} 算的，之后 K 线拿不到、没再算出来。价格是实时的，下面的读数没跟上。</div>`), "oldnote 没画出来");
+  assert.ok(!V2.sheet({ volatile: false }).includes("oldnote"));                                              // 休市不标
+  assert.strictEqual(V1.staleKBar(), HOOK);
+  assert.strictEqual(page.split('data-f="sheetstale"').length - 1, 1);                                        // 「行情停更」那条钩子还在
+  delete st.snaps.MA0;
+  const noSnap = V1.sheet({ volatile: false });
+  assert.ok(!noSnap.includes("oldnote") && noSnap.includes("算不出来：行情接口返回 404：&lt;File not found.&gt;") && noSnap.includes("重试"));   // 算都没算出来：错误卡 + 重试（原有行为）
+}
+ok("K 线拿不到：卡片写「算不出来：原因」、旧分析标「旧的」、品种页页头留钩子并在结论上说一声");
+
 console.log("\n页面模板的纯函数全部通过（" + n + " 组）");

@@ -516,7 +516,96 @@
       detail: `${span}，1 分钟线碰到了这条提醒价，提醒用掉了。${limit}` };
   }
 
+  /**
+   * 补查里哪些线没查成。「没查成」和「没碰到」是两回事：前者是这段时间没人看过，得让人知道，好自己去对成交。
+   *   noRows：这个品种的分钟线没拿到新的（拉失败，或者拉下来的比窗口还旧）；
+   *   tooLong：没盯着的那段时间太长，前头那段的分钟线已经不在了（新浪只给最近三个交易日左右）——
+   *            手里最早的一根线比窗口开始晚了十分钟以上，中间那一段就是空白（差一两分钟不算：开盘前那几分钟本来就没有线）。
+   * 只看窗口的前头够不够得着：紧挨着「回来」那一刻的最后几根可能还没出，由半分钟后的第二遍去补，不算没查成。
+   * 判定和 gapHits 同一个口径（一根分钟线覆盖 [ts − 1 分钟, ts)；since 之后才开始算）。
+   * @returns { noRows: [品种代码], tooLong: [品种代码] }（各自去重）
+   */
+  function gapUnchecked(levels, minuteOf, fromMs, toMs) {
+    const noRows = [], tooLong = [];
+    for (const lv of levels || []) {
+      if (!lv || !lv.sym || !(lv.price > 0)) continue;
+      const start = Math.max(fromMs, lv.since > 0 ? lv.since : 0);
+      const rows = (typeof minuteOf === "function" ? minuteOf(lv.sym) : null) || [];
+      if (!rows.length) {
+        if (!noRows.includes(lv.sym)) noRows.push(lv.sym);
+        continue;
+      }
+      if (rows[0].ts - 60000 - start > 10 * 60000 && !tooLong.includes(lv.sym)) tooLong.push(lv.sym);
+    }
+    return { noRows: noRows, tooLong: tooLong };
+  }
+
+  /**
+   * 「没查成」怎么说。x = { miss: "norows" | "toolong", syms, why }（why 是 K 线拿不到的原因，没有就传空）；
+   * opt = { nameOf, from, to }。不下「没碰到」的结论：只说这段时间没人看过。
+   */
+  function gapMissText(x, opt) {
+    const o = opt || {};
+    const syms = (x && x.syms) || [];
+    const names = syms.map(s => (o.nameOf ? o.nameOf(s) : s)).join("、");
+    const hasWin = o.from > 0 && o.to > 0;
+    const win = hasWin ? dayText(o.from, o.to) + " 到 " + (sameDay(o.from, o.to) ? hm(o.to) : mdhm(o.to)) : "";
+    const back = `回到 App 后本该拿 1 分钟线补查没盯着的那段时间${hasWin ? `（${win}）` : ""}里止损线、提醒价到没到过`;
+    const tail = "到没到过线不知道——这不是「没碰到过」，请自己对一下那段时间的成交。";
+    if (x && x.miss === "toolong") {
+      return { text: `没盯着的那段时间太长，${names}只查了后一段`,
+        short: `${names}有一段没查成`,
+        detail: `${back}，但这段时间太长，${names}前头那几天的 1 分钟线新浪已经不提供了（只有最近三个交易日左右）。${tail}` };
+    }
+    return { text: `没盯着的那段时间没查成：${names}的分钟线拿不到`,
+      short: `${names}的补查没做成`,
+      detail: `${back}，但${names}的分钟线拿不到${x && x.why ? "（" + x.why + "）" : ""}，这一遍什么都没对上。${tail}` };
+  }
+
+  // ------------------------------------------------------------ K 线拿不到时，别让旧的分析冒充新的
+
+  /** 上一次算出来过了这么久还没更新，就算「旧的」：正常一分钟重算一次，偶尔失败也是几十秒内补上；过了五分钟还在用旧的，是 K 线真拿不到了 */
+  const STALE_ANALYSIS_MS = 5 * 60000;
+  /** K 线最近两分钟里失败过才算「这会儿拿不到」：再早的失败多半早就恢复了 */
+  const KFAIL_FRESH_MS = 120000;
+
+  /**
+   * 这个品种手里这份分析是不是旧的：正在交易、上一次算出来已经过了好几分钟、而且 K 线这会儿拿不到。
+   * o = { snapTs：这份分析是什么时候算的, kFailTs：K 线最近一次失败的时刻, active：这个品种现在在不在交易 }
+   * 不在交易的不算——收盘后盘面不动，收盘前算的那份一直有效。
+   * @returns { ageMs }｜null
+   */
+  function staleAnalysis(o, nowMs) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    if (!o || !o.active || !(o.snapTs > 0) || !(o.kFailTs > 0)) return null;
+    if (now - o.kFailTs >= KFAIL_FRESH_MS) return null;
+    const ageMs = now - o.snapTs;
+    return ageMs >= STALE_ANALYSIS_MS ? { ageMs: ageMs } : null;
+  }
+
+  /**
+   * 「K 线没更新」那条提示的两行字。
+   * o = { names：分析是旧的的品种名, oldestTs：其中最早的一份是什么时候算的, why：K 线拿不到的原因,
+   *       name：品种页里正在看的品种（在名单里时单独说它）, snapTs：它的那份分析是什么时候算的 }
+   * 一行说谁的、多旧，一行说原因和「哪些是旧的、哪些还是实的」。
+   */
+  function staleKText(o, nowMs) {
+    const oo = o || {};
+    const names = (oo.names || []).filter(Boolean);
+    if (!names.length) return null;
+    const why = oo.why ? "（" + oo.why + "）" : "";
+    if (oo.name && names.includes(oo.name) && oo.snapTs > 0) {
+      return { head: oo.name + "的分析是旧的",
+        sub: `这份是 ${hm(oo.snapTs)} 算的，之后没再算出来：K 线拿不到${why}。价格是实时的；下面的资金方向、图上的 K 线没跟上` };
+    }
+    const more = names.length > 3 ? " 等 " + names.length + " 个" : "";
+    return { head: "K 线没更新，这几个品种的分析是旧的",
+      sub: `最早的一份是 ${hm(oo.oldestTs)} 算的（${names.slice(0, 3).join("、")}${more}），之后没再算出来：K 线拿不到${why}。价格是实时的；卡片上的资金方向、图上的 K 线没跟上` };
+  }
+
   return { runCheck: runCheck, tradingDay: tradingDay, posSummary: posSummary, closeCalc: closeCalc, positionAlerts: positionAlerts, priceAlertsHit: priceAlertsHit,
     stopHit: stopHit, stopOutcome: stopOutcome, closedStats: closedStats, floatingSum: floatingSum, lossState: lossState, lossText: lossText, stopFor: stopFor,
-    quoteStale: quoteStale, staleText: staleText, gapHits: gapHits, gapText: gapText, editPosition: editPosition, reopenClosed: reopenClosed };
+    quoteStale: quoteStale, staleText: staleText, gapHits: gapHits, gapText: gapText, gapUnchecked: gapUnchecked, gapMissText: gapMissText,
+    staleAnalysis: staleAnalysis, staleKText: staleKText, STALE_ANALYSIS_MS: STALE_ANALYSIS_MS, KFAIL_FRESH_MS: KFAIL_FRESH_MS,
+    editPosition: editPosition, reopenClosed: reopenClosed };
 });

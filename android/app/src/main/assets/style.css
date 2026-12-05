@@ -51,6 +51,9 @@ button, .qcard, .symtab { touch-action: manipulation; }   /* 快速连点不触�
   background: #3a2a10; border: 1px solid var(--warn); color: #fde68a; font-size: 13.5px; line-height: 1.45; user-select: none; }
 .stale b { color: #fff; }
 .sheet-head .stale { width: auto; margin: 8px 0 0; padding: 6px 10px; font-size: 12.5px; }
+/* 分析是旧的（K 线拿不到、好几分钟没重算）：信号页名字旁的小标记、品种页结论上面的一行 */
+.mk.old { background: #3a2a10; color: #fde68a; }
+.oldnote { margin-top: 6px; color: #fde68a; font-size: 12.5px; }
 .linkbtn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-decoration: underline dotted; vertical-align: baseline; }   /* 看着是字、其实是按钮：横幅「另有」里的每条、持仓行的止损价 */
 /* 提醒触发时最上面飘的一条（品种页、设置弹层都盖着顶部横幅） */
 .toast { position: fixed; top: calc(var(--sat) + 10px); left: 50%; transform: translateX(-50%); z-index: 45; width: max-content; max-width: calc(100% - 24px);

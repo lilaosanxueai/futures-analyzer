@@ -68,6 +68,7 @@
     quotes: {}, qTs: 0, qTry: 0, qErr: "", qFail: false, qMissing: [],   // qTry：上一次真的去拉行情的时刻（拉失败了 qTs 不动，靠它节流）；qFail：上一次拉取失败了（qErr 里也可能是「代码不对」那种拉成功了的消息）；qMissing：接口没返回的代码
     qSeen: LS.get("szd.qts", 0) || 0,   // 上一次拿到行情的时刻，跨启动记着：App 没开着的那段时间，从这儿到现在补查
     stale: null,                        // 行情停更的提示 { head, sub }｜null（每秒算一次；主页面顶上一条、品种页页头一条）
+    kFail: null,                        // K 线最近一次拿不到 { ts, why }｜null（拿到了就清掉）：旧的分析、补不成的补查，都靠它说出来
     snaps: {}, snapErr: {}, snapFail: {}, busy: {},   // snaps: sym → { snap, sig, daily, ts }；snapFail: sym → 上次算失败的时刻
     min: {},                               // sym → { rows, ts }
     daily: LS.get("szd.daily", {}) || {},  // sym → { rows, ts }（落到本地，下次启动先用旧的）
@@ -173,11 +174,17 @@
   }
 
   let klineIdx = 0;   // K 线接口上次通了的那个前缀的序号，下次从它开始试
-  /** 日线 / 分钟线：新浪换过地址（2026-12-05），按 sources 里的顺序试，哪个通用哪个 */
+  /** 日线 / 分钟线：新浪换过地址（2026-12-05），按 sources 里的顺序试，哪个通用哪个。拿不到时记一笔（st.kFail），页面上好说出「这份是旧的」「补查没做成」 */
   async function klineText(path) {
-    const out = await S.tryKline(url => sinaText(url, "utf-8"), path, klineIdx);
-    klineIdx = out.idx;
-    return out.text;
+    try {
+      const out = await S.tryKline(url => sinaText(url, "utf-8"), path, klineIdx);
+      klineIdx = out.idx;
+      st.kFail = null;
+      return out.text;
+    } catch (e) {
+      st.kFail = { ts: Date.now(), why: errText(e) };
+      throw e;
+    }
   }
 
   let quoteReq = null;   // 正在路上的行情请求。并发的调用方共用它、都等它回来——
@@ -477,6 +484,40 @@
     }
   }
 
+  /** 这个品种手里这份分析是不是旧的（判定在 guard.staleAnalysis）：正在交易、好几分钟没重算、K 线这会儿拿不到 */
+  function analysisIsOld(sym) {
+    const G = window.SzdGuard, c = st.snaps[sym];
+    return !!(G && st.data && c && G.staleAnalysis({
+      snapTs: c.ts, kFailTs: st.kFail ? st.kFail.ts : 0,
+      active: S.domesticSessionActive(pfxOf(sym), st.data.night_close),
+    }));
+  }
+
+  /**
+   * 「K 线没更新」的提示条：价格照常在动，K 线却拿不到，卡片上的资金方向、品种页的分析是好几分钟前的——
+   * 不说的话，旧的和新的长得一模一样。和「行情停更」同一种摆法（主页面顶上一条、品种页页头一条），每次只改文字。
+   * 行情自己都停更时那条已经说了「屏幕上的价格是旧的」，这条不重复；算都没算出来的品种卡片上写着原因，也不在这里提。
+   */
+  function renderKStale() {
+    const G = window.SzdGuard;
+    let txt = null;
+    if (G && st.data && st.kFail && !st.stale) {
+      const cur = st.current && !$("#sheet").hidden ? st.current : null;
+      const old = Array.from(new Set(st.watch.concat(cur ? [cur] : []))).filter(analysisIsOld);
+      if (old.length) {
+        const first = old.reduce((a, s) => (st.snaps[s].ts < st.snaps[a].ts ? s : a), old[0]);
+        txt = G.staleKText({ names: old.map(helpers().symName), oldestTs: st.snaps[first].ts, why: st.kFail.why,
+          name: cur && old.includes(cur) ? helpers().symName(cur) : "", snapTs: cur ? st.snaps[cur].ts : 0 });
+      }
+    }
+    const html = txt && st.V ? st.V.staleHtml(txt) : "";
+    for (const el of [$("#kstale"), $("#sheet").querySelector('[data-f="sheetkstale"]')]) {
+      if (!el) continue;
+      el.hidden = !txt;
+      if (txt && el.innerHTML !== html) el.innerHTML = html;
+    }
+  }
+
   function renderAlert() {
     const el = $("#alert");
     const now = Date.now();
@@ -507,13 +548,15 @@
     const list = [];
     const posItem = x => ({ id: "pos:" + x.kind + ":" + (x.id || ""), kind: x.kind, text: x.text, detail: x.detail, sym: x.sym });
     for (const x of posAlerts) if (x.kind !== "over" && x.kind !== "loss") list.push(posItem(x));
-    // 这次运行里触发的到价提醒、和补查出来的「到过线」「到过价」（还没点「知道了」的）：每条各自一项，各自有自己的「知道了」
+    // 这次运行里触发的到价提醒、补查出来的「到过线」「到过价」、还有补查没做成的（都还没点「知道了」的）：每条各自一项，各自有自己的「知道了」
     for (const a of st.alertLog.filter(x => !st.alertAck[x.key])) {
-      const name = helpers().symName(a.sym), last = st.quotes[a.sym] && st.quotes[a.sym].last;
-      const t = a.gap && G ? G.gapText(a, { nameOf: helpers().symName, last: last, from: a.from, to: a.to })
+      const sym = a.sym || (a.syms && a.syms[0]) || "";
+      const name = helpers().symName(sym), last = st.quotes[sym] && st.quotes[sym].last;
+      const t = a.miss && G ? G.gapMissText(a, { nameOf: helpers().symName, from: a.from, to: a.to })
+        : a.gap && G ? G.gapText(a, { nameOf: helpers().symName, last: last, from: a.from, to: a.to })
         : { text: "⏰ " + name + (a.side === "below" ? " 跌到 " : " 涨到 ") + a.price + "：现价 " + a.last,
             short: name + (a.side === "below" ? "跌到 " : "涨到 ") + a.price, detail: "到价提醒" };
-      list.push(Object.assign({ kind: "fired", id: "fired:" + a.key, sym: a.sym, key: a.key }, t));
+      list.push(Object.assign({ kind: "fired", id: "fired:" + a.key, sym: sym, key: a.key }, t));
     }
     for (const x of posAlerts) if (x.kind === "loss" || x.kind === "over") list.push(posItem(x));
     // 失血钟点：整点，以及开盘前 15 分钟先打招呼（冲动往往在钟点到来之前就开始了）
@@ -742,7 +785,8 @@
     applyWidths(el);
     el.scrollTop = y;
     mountChart();
-    renderStale();   // 页头刚重建，里面那条「行情停更」是空的：马上补上，别空一秒
+    renderStale();   // 页头刚重建，里面那两条提示是空的：马上补上，别空一秒
+    renderKStale();
     // 切换条把当前品种滚到中间
     const on = el.querySelector(".symtab.on"), box = on && on.parentElement;
     if (box) { const x = on.offsetLeft - box.clientWidth / 2 + on.offsetWidth / 2; if (Math.abs(box.scrollLeft - x) > 2) box.scrollLeft = x; }
@@ -914,7 +958,8 @@
 
   /**
    * 补查一遍：from 到 to 是没盯着的那段时间。先把这个品种的分钟线拉成最新的，再逐条线对。
-   * 没碰到的不出声——分钟线拿不到、或者不够长（窗口前头那段没有线）也只是查不到，不说「没碰到过」。
+   * 没碰到的不出声；**没查成的要出声**（noteGapMiss）——分钟线拿不到、或者那段太长前头查不到，和「没碰到过」是两回事，
+   * 不说的话「没消息」会被当成「查过了、没到过线」。
    */
   function runGap(from, to) {
     const levels = gapLevels().filter(l => !gapDone[l.id]);
@@ -927,7 +972,11 @@
         // 只认这段补查里新拉下来的分钟线：拉失败时留下的旧的不拿来凑
         return m && m.ts >= to ? m.rows.map(r => ({ ts: S.barLabelMs(r.datetime), high: r.high, low: r.low })) : null;
       };
-      reportGap(window.SzdGuard.gapHits(levels, rowsOf, start, to), levels, from, to);
+      const hits = window.SzdGuard.gapHits(levels, rowsOf, start, to);
+      reportGap(hits, levels, from, to);
+      // 碰到了的线已经报出去了，不再算「没查成」
+      const hit = new Set(hits.map(x => x.id));
+      noteGapMiss(window.SzdGuard.gapUnchecked(levels.filter(l => !hit.has(l.id)), rowsOf, start, to), from, to);
     });
   }
 
@@ -961,6 +1010,32 @@
     renderPositions(true);
     renderAlert();
     if (st.current) renderSheet(true);
+  }
+
+  /**
+   * 补查没做成的进顶部横幅（点「知道了」才走）：不替用户下「没碰到过」的结论，只说这段时间没人看过。
+   * 同一个时间窗、同一种原因只留一条；之后的某一遍查成了，就把查成的品种从那条里拿掉，拿空了整条撤掉。
+   * u 来自 guard.gapUnchecked：{ noRows: 分钟线没拿到的品种, tooLong: 前头那段查不到的品种 }
+   */
+  function noteGapMiss(u, from, to) {
+    const G = window.SzdGuard, h = helpers();
+    let changed = false;
+    for (const [kind, syms, why] of [["norows", u.noRows, st.kFail ? st.kFail.why : ""], ["toolong", u.tooLong, ""]]) {
+      const key = "gapmiss:" + from + ":" + to + ":" + kind;
+      const cur = st.alertLog.find(x => x.key === key);
+      if (cur) {
+        const keep = cur.syms.filter(s => syms.includes(s));   // 上一遍没查成、这一遍查成了的不再提
+        if (keep.length !== cur.syms.length) { changed = true; cur.syms = keep; }
+        if (!keep.length) { st.alertLog = st.alertLog.filter(x => x.key !== key); continue; }
+        cur.why = why || cur.why;
+        continue;
+      }
+      if (!syms.length) continue;
+      st.alertLog.unshift({ key: key, miss: kind, syms: syms.slice(), why: why, from: from, to: to, logged: Date.now() });
+      changed = true;
+      toast("<b>" + esc(G.gapMissText({ miss: kind, syms: syms, why: why }, { nameOf: h.symName, from: from, to: to }).text) + "</b>　到没到过线，请自己对一下那段时间的成交", syms[0]);
+    }
+    if (changed) { st.alertLog = st.alertLog.slice(0, 6); renderAlert(); }
   }
 
   // ---- 手里的单（手动登记）
@@ -1817,6 +1892,7 @@
     if (watch !== lastWatch) { lastWatch = watch; if (watch) { wakeMs = Date.now(); loop(); } }
     renderTop();
     renderStale();
+    renderKStale();
     renderAlert();
     if (chat.busy) {
       const t = $("#thinking");
