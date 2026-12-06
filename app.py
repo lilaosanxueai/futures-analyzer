@@ -32,6 +32,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import psychology as psy
+import spotbasis
+
+try:  # 生意社基差表里的中文商品名 → 品种代码，用的是 akshare 自带的那张对照表
+    from akshare.futures.symbol_var import chinese_to_english
+except Exception:  # akshare 改了内部路径时：认不出名字 → 整张表都跳过 → 基差拿不到，但不影响别的
+    chinese_to_english = None
 
 try:
     from pypinyin import Style, lazy_pinyin
@@ -4088,9 +4094,11 @@ FUND_TTL = 3600.0        # 成功 1 小时
 FUND_NEG_TTL = 600.0     # 空/失败 10 分钟负缓存
 _EM_NAME_SKIP = {"SC", "EC", "LU", "NR", "IM", "IF", "IH", "IC", "T", "TF", "TS", "TL", "AU", "AG"}
 
-# 生意社现货价格表是全市场一张、按日期取。按日期全局缓存，别每个品种各拉一遍：
-# akshare 内部对没数据的日期还会重试 5 次，旧版 8 个自选 × 2 个还没发布的日期 = 80 次失败请求，每 10 分钟来一轮。
-_SPOT_TABLE_CACHE: dict[str, tuple[float, Optional[object]]] = {}
+# 生意社现货价格表是全市场一张、按日期取。按日期全局缓存，别每个品种各拉一遍。
+# 2026-12-06 数据源换成 ak.futures_spot_price_previous：原来的 ak.futures_spot_price 在生意社 12 月初的页面加了「氢氧化锂」
+# 这一行之后，新日期的表一律重试 5 次、返回空表（akshare 1.18.94 认不出这个名字；更早的日期还能取），基差静默消失了小半个月——
+# 整理和口径见 spotbasis.py。
+_SPOT_TABLE_CACHE: dict[str, tuple[float, Optional[dict]]] = {}
 _SPOT_LOCK: Optional[asyncio.Lock] = None
 SPOT_OK_TTL = 6 * 3600.0            # 取到的表 6 小时内复用（过去的日期根本不会再变）
 SPOT_NEG_TTL_TODAY = 1800.0         # 当天没数据：半小时后再试（可能只是还没发布）
@@ -4098,7 +4106,7 @@ SPOT_NEG_TTL_PAST = 24 * 3600.0     # 过去的日期没数据：一天内不再
 
 
 async def _spot_table(day: str):
-    """某一天的现货价格表（DataFrame）；取不到返回 None。"""
+    """某一天的现货 / 基差表，已经整理成 {品种代码: {...}}（spotbasis.normalize_previous）；取不到返回 None。"""
     global _SPOT_LOCK
     if _SPOT_LOCK is None:
         _SPOT_LOCK = asyncio.Lock()
@@ -4111,19 +4119,21 @@ async def _spot_table(day: str):
             if now - hit[0] < ttl:
                 return hit[1]
         try:
-            df = await _call_ak_side(ak.futures_spot_price, date=day, timeout=15)
+            if chinese_to_english is None:
+                raise RuntimeError("akshare 的 chinese_to_english 不在了")
+            df = await _call_ak_side(ak.futures_spot_price_previous, date=day, timeout=15)
+            rows = spotbasis.normalize_previous(df, chinese_to_english) if df is not None and len(df) else None
         except Exception:
-            _SPOT_TABLE_CACHE[day] = (now, None)
-            return None
-        _SPOT_TABLE_CACHE[day] = (now, df)
-        return df
+            rows = None
+        _SPOT_TABLE_CACHE[day] = (now, rows)
+        return rows
 
 
 async def _variety_fundamentals(symbol: str) -> dict:
     """品种供需量化：交易所库存（最新+两周变化）+ 现货价/主力基差（升贴水）。
     需求侧的实时读数——累库=需求弱于供给，去库=需求消化快；期货升水=现货充裕、现货升水=产业惜售。
     接口实测口径（akshare 1.18）：库存接口入参用中文名、列固定为 日期/库存/增减；
-    现货表英文列、symbol 为品种前缀代码、dom_basis=主力-现货。纯 requests+pandas，走侧路线程池。"""
+    现货 / 基差表来自 ak.futures_spot_price_previous，整理成 {品种代码: …}（spotbasis.py）：basis = 主力 − 现货。走侧路线程池。"""
     pfx = _variety_prefix(symbol)
     out: dict = {}
     if not pfx:
@@ -4149,23 +4159,21 @@ async def _variety_fundamentals(symbol: str) -> dict:
                         out["inv_chg2w_pct"] = round((float(cur) / two_ago - 1) * 100, 1)
         except Exception:
             pass
-    # ② 现货价与主力基差（全市场单表，工作日回溯 5 天找最近一期；按日期全局缓存）
+    # ② 现货价与主力基差（全市场单表，回溯 5 天找最近一期；按日期全局缓存）
+    #    basis = 主力 − 现货（负数 = 现货升水），basis_pct 是同一个数的百分比——点位跨品种不能比，判读时看百分比
     for back in range(5):
         day = (datetime.now() - timedelta(days=back)).strftime("%Y%m%d")
-        df = await _spot_table(day)
-        if df is None:
+        rows = await _spot_table(day)
+        if not rows:
             continue
-        hit = next((r for r in df.to_dict("records")
-                    if str(r.get("symbol", "")).upper() == pfx
-                    and _num(r.get("spot_price")) is not None), None)
-        if hit:
-            out["spot"] = _num(hit.get("spot_price"))
-            out["dominant"] = _num(hit.get("dominant_contract_price"))
-            basis = _num(hit.get("dom_basis"))
-            if basis is None and out.get("spot") is not None and out.get("dominant") is not None:
-                basis = round(out["dominant"] - out["spot"], 1)
-            if basis is not None:
-                out["basis"] = round(float(basis), 1)
+        hit = rows.get(pfx)
+        if hit and (hit.get("basis") is not None or hit.get("dominant") is not None):
+            out["spot"] = hit.get("spot")
+            out["dominant"] = hit.get("dominant")
+            if hit.get("basis") is not None:
+                out["basis"] = round(float(hit["basis"]), 1)
+            if hit.get("basis_pct") is not None:
+                out["basis_pct"] = round(float(hit["basis_pct"]), 1)
             out["spot_date"] = day
             break
     _FUND_CACHE[pfx] = (loop_now, out)
@@ -4184,8 +4192,10 @@ def _fund_text(sym: str, f: dict) -> str:
         parts.append(f"库存 {f['inventory']:,.0f}{chg_txt}（{f.get('inv_date', '')}）→ {tone}")
     if f.get("basis") is not None:
         tone = "现货升水（产业惜售/现货紧）" if f["basis"] < 0 else "期货升水（现货充裕）"
-        sp = f"，现货 {f['spot']}" if f.get("spot") is not None else ""
-        parts.append(f"基差 {f['basis']:+.0f}{sp} → {tone}")
+        sp = f"，现货 {f['spot']:g}" if f.get("spot") is not None else ""
+        # 点位跨品种不能比：同时写出主力比现货高 / 低百分之几
+        pct = f"（主力比现货{'低' if f['basis'] < 0 else '高'} {abs(f['basis_pct']):.1f}%）" if f.get("basis_pct") is not None else ""
+        parts.append(f"基差 {f['basis']:+.0f}{pct}{sp} → {tone}")
     if not parts:
         return ""
     return (f"【{sym} 供需温度计（库存与基差是需求侧的实时读数：累库=需求弱于供给、现货升水=产业看涨）】\n"
@@ -6226,18 +6236,16 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
     # ④ 供需温度计
     f = snap.get("fundamentals") or {}
     inv_chg = f.get("inv_chg2w_pct")
-    basis = f.get("basis")
+    basis, basis_pct = f.get("basis"), f.get("basis_pct")   # 只用于下面的长期证据文字
     if inv_chg is not None:
         evi = f"库存2周{inv_chg:+.1f}%"
         if inv_chg < -3:
             votes.append(("long", _SIGNAL_WEIGHTS["supply"], evi + "（去库加速）"))
         elif inv_chg > 3:
             votes.append(("short", _SIGNAL_WEIGHTS["supply"], evi + "（累库压力）"))
-    if basis is not None and abs(basis) > 50:
-        if basis > 0:
-            votes.append(("long", _SIGNAL_WEIGHTS["supply"] * 0.5, f"基差{basis:+.0f}（现货升水）"))
-        else:
-            votes.append(("short", _SIGNAL_WEIGHTS["supply"] * 0.5, f"基差{basis:+.0f}（现货贴水）"))
+    # 基差不投票。这里原来有一票（|基差| > 50 点、半权重），但方向是按「现货 − 期货」写的，接口给的却是「主力 − 现货」——
+    # 现货升水时它投的是空。2026-12 初数据源失效后它没再投过；2026-12-06 修数据源时把这一票拿掉了：
+    # 方向和门槛（50 点跨品种根本不可比）都没有回测过，要加回来得先定规则、再拿历史数据验证，别顺手改个符号就上线。
 
     # ⑤ 外盘锚
     intl_refs = _INTL_MAP.get(sym, ())
@@ -6315,7 +6323,7 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
     if inv_chg is not None:
         long_evi_parts.append(f"库存趋势{inv_chg:+.1f}%/2周")
     if basis is not None:
-        long_evi_parts.append(f"基差{basis:+.0f}")
+        long_evi_parts.append(f"基差{basis:+.0f}" + (f"（{basis_pct:+.1f}%）" if basis_pct is not None else ""))
     if oi5:
         long_evi_parts.append(f"5日持仓{oi5:+.1f}%")
     long_dir = medium_dir  # 长期跟随中期结构
@@ -11044,7 +11052,7 @@ async def _generate_report() -> str:
         if f.get("inventory") is not None and f.get("inv_chg2w_pct") is not None:
             fund_short = f"库存{f['inv_chg2w_pct']:+.1f}%/2周"
         if f.get("basis") is not None:
-            fund_short += ("，" if fund_short else "") + f"基差{f['basis']:+.0f}"
+            fund_short += ("，" if fund_short else "") + f"基差{f['basis']:+.0f}" + (f"（{f['basis_pct']:+.1f}%）" if f.get("basis_pct") is not None else "")
         seat = snap.get("seats") or {}
         seat_short = f"席位净变{seat['net_chg']:+,}" if seat.get("net_chg") is not None else ""
         lines.append(

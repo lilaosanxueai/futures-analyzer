@@ -208,8 +208,10 @@ ${(() => {
         }
         if (f.basis != null) {
           const tone = f.basis < 0 ? "现货升水 · 产业惜售/现货紧" : "期货升水 · 现货充裕";
+          // 点位跨品种不可比：后端给了百分比就一并写出来（主力比现货高 / 低百分之几）
+          const pctTxt = f.basis_pct != null ? "（主力比现货" + (f.basis < 0 ? "低" : "高") + " " + Math.abs(f.basis_pct) + "%）" : "";
           rows.push('<div class="kv"><span class="k">现货 / 基差</span><span class="v">' +
-            (f.spot != null ? fmtNum(f.spot) : "--") + ' / <b class="' + (f.basis < 0 ? "num-up" : "") + '">' + (f.basis > 0 ? "+" : "") + f.basis + "</b> · " + tone +
+            (f.spot != null ? fmtNum(f.spot) : "--") + ' / <b class="' + (f.basis < 0 ? "num-up" : "") + '">' + (f.basis > 0 ? "+" : "") + f.basis + pctTxt + "</b> · " + tone +
             ' <span class="muted small">' + esc((f.spot_date || "").slice(4, 6) + "-" + (f.spot_date || "").slice(6)) + "</span></span></div>");
         }
         return '<div class="card" id="fundCard"><div class="card-head"><h2>⚖ 供需温度计 <span class="muted small">需求侧实时读数 · 库存与基差</span></h2></div>' +

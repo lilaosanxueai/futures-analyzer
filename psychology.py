@@ -810,7 +810,12 @@ def _party_industry(ts: dict, fund: Optional[dict] = None) -> dict:
         if fund.get("inventory") is not None:
             f_ev.append(f"库存 {fund['inventory']:,.0f}" + (f"（两周 {chg:+.1f}%）" if chg is not None else ""))
         if basis is not None:
-            f_ev.append(f"基差 {basis:+.0f}（{'现货升水' if basis < 0 else '期货升水'}）")
+            # 点位跨品种不可比：带上百分比（老快照没有这个字段就只写点位）
+            side = "现货升水" if basis < 0 else "期货升水"
+            b_txt = f"基差 {basis:+.0f}（{side}" + (f" {abs(fund['basis_pct']):.1f}%）" if fund.get("basis_pct") is not None else "）")
+            f_ev.append(b_txt)
+        else:
+            b_txt = ""
         f_txt = "；".join(f_ev)
         # 深度现货升水 + 未暴累库 → 产业惜售偏多
         if basis is not None and basis < 0 and (chg is None or chg < 20):
@@ -819,7 +824,7 @@ def _party_industry(ts: dict, fund: Optional[dict] = None) -> dict:
                     "intent": "卖出保值盘收敛，实盘托底；回调遇到实盘买气", "confidence": "high"}
         # 暴累库 + 期货升水 → 现货充裕偏空
         if chg is not None and chg > 20 and (basis is None or basis > 0):
-            return {"stance": "现货压力偏空", "evidence": f"{pos_txt}库存两周 {chg:+.1f}% 暴累，" + (f"基差 {basis:+.0f} 期货升水" if basis is not None else "") + " → 货卖不动，产业卖保意愿强",
+            return {"stance": "现货压力偏空", "evidence": f"{pos_txt}库存两周 {chg:+.1f}% 暴累，" + (f"{b_txt} " if basis is not None else "") + "→ 货卖不动，产业卖保意愿强",
                     "intent": "上游主动抛货+卖出保值，反弹都被实盘卖单压制", "confidence": "high"}
         # 快速去库 → 需求消化快（中性偏多支撑）
         if chg is not None and chg < -15:
