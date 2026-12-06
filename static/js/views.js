@@ -200,21 +200,23 @@ ${(() => {
         const rows = [];
         if (f.inventory != null) {
           const chg = f.inv_chg2w_pct;
-          const chgCls = chg == null ? "" : chg > 1 ? "num-down" : chg < -1 ? "num-up" : "";
-          const tone = chg == null ? "" : chg > 1 ? "累库 · 需求弱于供给" : chg < -1 ? "去库 · 需求消化快" : "平稳";
-          rows.push('<div class="kv"><span class="k">交易所库存</span><span class="v">' +
-            fmtNum(f.inventory, 0) + (chg != null ? '（两周 <span class="' + chgCls + '">' + (chg > 0 ? "+" : "") + chg + '%</span>）' : "") +
-            (tone ? " · " + tone : "") + ' <span class="muted small">' + esc(f.inv_date || "") + "</span></span></div>");
+          // 这是交易所仓单，不是库存：增减跟着注册 / 注销 / 交割 / 到期走，所以不分多空、不上色
+          const tone = chg == null ? "没有两周前的数可比" : Math.abs(chg) < 1 ? "仓单没变" : chg > 0 ?
+            "可交割货源变多（临近交割月集中注册也会这样）" : "仓单在减少：注销、到期、交割后都会这样，不等于库存下降";
+          rows.push('<div class="kv"><span class="k">交易所仓单</span><span class="v">' +
+            fmtNum(f.inventory, 0) + (chg != null ? "（两周 " + (chg > 0 ? "+" : "") + chg + "%）" : "") +
+            " · " + tone + ' <span class="muted small">' + esc(f.inv_date || "") + "</span></span></div>");
         }
         if (f.basis != null) {
-          const tone = f.basis < 0 ? "现货升水 · 产业惜售/现货紧" : "期货升水 · 现货充裕";
-          // 点位跨品种不可比：后端给了百分比就一并写出来（主力比现货高 / 低百分之几）
-          const pctTxt = f.basis_pct != null ? "（主力比现货" + (f.basis < 0 ? "低" : "高") + " " + Math.abs(f.basis_pct) + "%）" : "";
+          const low = f.basis < 0;
+          // 点位跨品种不可比：写百分比，再写它在自己近 180 日区间里的位置（越高越升水）。只报事实——回看一年，深位升水之后的涨跌没有可检出的差别
+          const pctTxt = f.basis_pct != null ? "，主力比现货" + (low ? "低" : "高") + " " + Math.abs(f.basis_pct) + "%" : "";
+          const posTxt = f.basis_pos != null ? "，处 180 日 " + f.basis_pos + "% 位置" : "";
           rows.push('<div class="kv"><span class="k">现货 / 基差</span><span class="v">' +
-            (f.spot != null ? fmtNum(f.spot) : "--") + ' / <b class="' + (f.basis < 0 ? "num-up" : "") + '">' + (f.basis > 0 ? "+" : "") + f.basis + pctTxt + "</b> · " + tone +
+            (f.spot != null ? fmtNum(f.spot) : "--") + " / <b>" + (f.basis > 0 ? "+" : "") + f.basis + pctTxt + posTxt + "</b> · " + (low ? "现货升水" : "期货升水") +
             ' <span class="muted small">' + esc((f.spot_date || "").slice(4, 6) + "-" + (f.spot_date || "").slice(6)) + "</span></span></div>");
         }
-        return '<div class="card" id="fundCard"><div class="card-head"><h2>⚖ 供需温度计 <span class="muted small">需求侧实时读数 · 库存与基差</span></h2></div>' +
+        return '<div class="card" id="fundCard"><div class="card-head"><h2>⚖ 供需温度计 <span class="muted small">交易所仓单与主力基差 · 两个公开读数</span></h2></div>' +
           '<div class="kv-list" style="padding:8px 14px">' + rows.join("") + "</div></div>";
       })()}
 

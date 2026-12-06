@@ -4130,10 +4130,13 @@ async def _spot_table(day: str):
 
 
 async def _variety_fundamentals(symbol: str) -> dict:
-    """品种供需量化：交易所库存（最新+两周变化）+ 现货价/主力基差（升贴水）。
-    需求侧的实时读数——累库=需求弱于供给，去库=需求消化快；期货升水=现货充裕、现货升水=产业惜售。
-    接口实测口径（akshare 1.18）：库存接口入参用中文名、列固定为 日期/库存/增减；
-    现货 / 基差表来自 ak.futures_spot_price_previous，整理成 {品种代码: …}（spotbasis.py）：basis = 主力 − 现货。走侧路线程池。"""
+    """品种的两个公开读数：交易所仓单（最新 + 两周变化）+ 现货价 / 主力基差。走侧路线程池。
+
+    字段名沿用旧的（inventory / inv_chg2w_pct），但 inventory 是**仓单不是库存**：东财接口字段 ON_WARRANT_NUM，
+    和郑商所仓单日报逐日对得上（2026-12-06 核过）。仓单增减跟着注册 / 注销 / 到期 / 交割走，不能读成供需松紧。
+    接口实测口径（akshare 1.18）：仓单接口入参用中文名、列固定为 日期/库存/增减（它自己也把仓单叫库存）；
+    现货 / 基差表来自 ak.futures_spot_price_previous，整理成 {品种代码: …}（spotbasis.py）：basis = 主力 − 现货，
+    basis_pos 是基差在自己近 180 日区间里的位置（0~100，越高越升水）。"""
     pfx = _variety_prefix(symbol)
     out: dict = {}
     if not pfx:
@@ -4144,7 +4147,7 @@ async def _variety_fundamentals(symbol: str) -> dict:
     if cached and loop_now - cached[0] < ttl:
         return cached[1]
     cn = _PREFIX_CN.get(pfx, "")
-    # ① 交易所库存（东财；贵金属/原油/金融等不覆盖或语义不符的跳过）
+    # ① 交易所仓单（东财；贵金属/原油/金融等不覆盖或语义不符的跳过）
     if cn and pfx not in _EM_NAME_SKIP:
         try:
             df = await _call_ak_side(ak.futures_inventory_em, symbol=cn, timeout=15)
@@ -4174,6 +4177,8 @@ async def _variety_fundamentals(symbol: str) -> dict:
                 out["basis"] = round(float(hit["basis"]), 1)
             if hit.get("basis_pct") is not None:
                 out["basis_pct"] = round(float(hit["basis_pct"]), 1)
+            if hit.get("basis_pos") is not None:
+                out["basis_pos"] = int(hit["basis_pos"])
             out["spot_date"] = day
             break
     _FUND_CACHE[pfx] = (loop_now, out)
@@ -4181,24 +4186,33 @@ async def _variety_fundamentals(symbol: str) -> dict:
 
 
 def _fund_text(sym: str, f: dict) -> str:
-    """供需读数的注入文本（含方向判读提示）"""
+    """供需读数的注入文本：两个公开读数各是什么、怎么读写在每一行里，不在这里下方向结论"""
     if not f:
         return ""
     parts = []
     if f.get("inventory") is not None:
         chg = f.get("inv_chg2w_pct")
         chg_txt = f"，两周 {chg:+.1f}%" if chg is not None else ""
-        tone = "累库（需求消化慢于供给）" if (chg or 0) > 1 else ("去库（需求消化快）" if (chg or 0) < -1 else "库存平稳")
-        parts.append(f"库存 {f['inventory']:,.0f}{chg_txt}（{f.get('inv_date', '')}）→ {tone}")
+        if chg is None:
+            note = "没有两周前的数可比"
+        elif abs(chg) < 1:
+            note = "仓单没变"
+        elif chg > 0:
+            note = "仓单在增加：可交割货源变多（临近交割月集中注册也会这样）"
+        else:
+            note = "仓单在减少：注销、到期、交割后注销都会这样，不等于库存下降"
+        parts.append(f"交易所仓单 {f['inventory']:,.0f}{chg_txt}（{f.get('inv_date', '')}）→ {note}")
     if f.get("basis") is not None:
-        tone = "现货升水（产业惜售/现货紧）" if f["basis"] < 0 else "期货升水（现货充裕）"
+        low = f["basis"] < 0
+        # 点位跨品种不能比：写百分比，再写它在自己近 180 日区间里的位置（越高越升水）
+        pct = f" {abs(f['basis_pct']):.1f}%" if f.get("basis_pct") is not None else ""
+        where = f"，处 180 日 {f['basis_pos']:.0f}% 位置" if f.get("basis_pos") is not None else ""
         sp = f"，现货 {f['spot']:g}" if f.get("spot") is not None else ""
-        # 点位跨品种不能比：同时写出主力比现货高 / 低百分之几
-        pct = f"（主力比现货{'低' if f['basis'] < 0 else '高'} {abs(f['basis_pct']):.1f}%）" if f.get("basis_pct") is not None else ""
-        parts.append(f"基差 {f['basis']:+.0f}{pct}{sp} → {tone}")
+        parts.append(f"基差 {f['basis']:+.0f}（主力比现货{'低' if low else '高'}{pct}{where}）{sp} → {'现货升水' if low else '期货升水'}")
     if not parts:
         return ""
-    return (f"【{sym} 供需温度计（库存与基差是需求侧的实时读数：累库=需求弱于供给、现货升水=产业看涨）】\n"
+    return (f"【{sym} 供需温度计（交易所仓单与主力基差是两个公开读数：仓单增减跟着注册 / 注销 / 交割 / 到期走，"
+            "不要读成库存增减；基差 = 主力 − 现货，点位跨品种不可比、看百分比和位置）】\n"
             + "\n".join("- " + p for p in parts))
 
 
@@ -5626,7 +5640,7 @@ SYSTEM_PROMPT = """你是「反幻想交易教练」——国内期货资金博�
 - 你的唯一职责：拆穿散户幻想，让用户顺应大势、顺应资金方向、顺应品种现状、顺应情绪。
 
 每次回答的分析框架：
-1. **品种现状**：价格在周期中的位置（区间分位）、大势方向、波动状态、博弈周期阶段（吸筹/洗盘/主升/出货/出清）——只用价格与量仓数据说话。若上下文带【供需温度计】，必须先引用库存与基差数据定性供需，再谈位置（实盘数据优先于图形推断）。
+1. **品种现状**：价格在周期中的位置（区间分位）、大势方向、波动状态、博弈周期阶段（吸筹/洗盘/主升/出货/出清）——只用价格与量仓数据说话。若上下文带【供需温度计】，先照着引用仓单与基差这两个读数，再谈位置：仓单增减跟着注册 / 注销 / 交割 / 到期走，不要说成库存增减或需求强弱；基差看百分比和 180 日位置，不跨品种比点位。
 2. **四方动机审计**：产业 / 主力 / 投机 / 散户各自的立场、**动机（他的利润从哪里来、谁在为他买单）**与意图推断，引用持仓量变化作为证据，标注置信度。
 3. **散户怎么想、会怎么做**：此刻典型散户的心理活动与潜在操作，并**点名支配该行为的人性定律**（这是你的核心输出，要具体到"他为什么此刻忍不住想开单"）。
 4. **主力怎么利用**：诱多 / 诱空 / 洗盘 / 逼仓 / 出货的剧本推演与收割链（谁的动作成为谁的燃料），指出识别标志。
@@ -6182,7 +6196,7 @@ _SIGNAL_WEIGHTS = {
     "capital_flow": 3.0,    # 日线资金方向（最重：新钱方向=核心驱动力）
     "regime": 2.0,          # 60日剧本阶段
     "seats": 1.5,           # 席位净变化方向
-    "supply": 1.5,          # 供需温度计
+    "supply": 1.5,          # 供需：2026-12-06 起不投票（见 _signal_from_snapshot ④）；键保留——导出给手机版的是同一份
     "intl": 1.0,            # 外盘锚
     "trap_risk": -0.5,      # 高陷阱 → 降置信度
 }
@@ -6233,19 +6247,15 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
         elif "空" in bias:
             votes.append(("short", _SIGNAL_WEIGHTS["seats"], f"席位净变化{net:+,}（{bias}）"))
 
-    # ④ 供需温度计
+    # ④ 供需：不投票，只留文字。这里原有两票，2026-12-06 都拿掉了：
+    #  · 基差那一票方向写反（按「现货 − 期货」写的，数据是「主力 − 现货」），门槛 50 点跨品种不可比；
+    #  · 仓单那一票（两周 < -3% 投多「去库加速」、> +3% 投空「累库压力」）把仓单当成了库存——接口给的是交易所仓单
+    #    （东财字段 ON_WARRANT_NUM），增减跟着注册 / 注销 / 到期 / 交割走：豆粕每年 11 月底清零重注、玉米 1 月合约前
+    #    老仓单注销，年底这一票系统性地投「去库加速 → 做多」。
+    #  两票都没回测过。要恢复供需投票：先找到真正的库存序列（交易所周度库存），再定规则、拿历史数据验证。
     f = snap.get("fundamentals") or {}
     inv_chg = f.get("inv_chg2w_pct")
     basis, basis_pct = f.get("basis"), f.get("basis_pct")   # 只用于下面的长期证据文字
-    if inv_chg is not None:
-        evi = f"库存2周{inv_chg:+.1f}%"
-        if inv_chg < -3:
-            votes.append(("long", _SIGNAL_WEIGHTS["supply"], evi + "（去库加速）"))
-        elif inv_chg > 3:
-            votes.append(("short", _SIGNAL_WEIGHTS["supply"], evi + "（累库压力）"))
-    # 基差不投票。这里原来有一票（|基差| > 50 点、半权重），但方向是按「现货 − 期货」写的，接口给的却是「主力 − 现货」——
-    # 现货升水时它投的是空。2026-12 初数据源失效后它没再投过；2026-12-06 修数据源时把这一票拿掉了：
-    # 方向和门槛（50 点跨品种根本不可比）都没有回测过，要加回来得先定规则、再拿历史数据验证，别顺手改个符号就上线。
 
     # ⑤ 外盘锚
     intl_refs = _INTL_MAP.get(sym, ())
@@ -6321,7 +6331,7 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
 
     long_evi_parts = []
     if inv_chg is not None:
-        long_evi_parts.append(f"库存趋势{inv_chg:+.1f}%/2周")
+        long_evi_parts.append(f"仓单两周{inv_chg:+.1f}%")
     if basis is not None:
         long_evi_parts.append(f"基差{basis:+.0f}" + (f"（{basis_pct:+.1f}%）" if basis_pct is not None else ""))
     if oi5:
@@ -8038,19 +8048,8 @@ async def _diagnose_trade(t: dict, snap: Optional[dict], price: Optional[float])
                 out.append(_issue("D08", "warn", "杀跌追空（日内 {p:.0f}% 分位）".format(p=pos_pct),
                                   f"入场贴近日内低点（{pos_pct:.0f}% 分位），15 分钟已跌 {c15:+.2f}%——恐慌追空位",
                                   "恐慌末端追空容易吃反弹。等反抽衰竭再进。", sym, t.get("id", "")))
-    # D17 逆供需信号开仓（慢变量 warn 级：暴累库做多=接供给压力，快速去库做空=逆需求）
-    if snap:
-        f = snap.get("fundamentals") or {}
-        chg = f.get("inv_chg2w_pct")
-        basis = f.get("basis")
-        if chg is not None and chg > 20 and side == "long" and (basis is None or basis > 0):
-            out.append(_issue("D17", "warn", "逆供需信号做多（暴累库）",
-                              f"库存两周 {chg:+.1f}% 暴累" + (f"，基差 {basis:+.0f} 期货升水" if basis is not None else "") + "——供给压力未被消化",
-                              "累库+期货升水=货卖不动的实锤：反弹是产业抛货的机会。逆供需做多需要更强的独立逻辑", sym, t.get("id", "")))
-        elif chg is not None and chg < -15 and side == "short":
-            out.append(_issue("D17", "warn", "逆供需信号做空（快速去库）",
-                              f"库存两周 {chg:+.1f}% 快速去化——需求消化快于供给",
-                              "去库说明实盘在接货，深跌缺乏现货配合；空单要等去库放缓或重新累库的信号", sym, t.get("id", "")))
+    # D17「逆供需信号开仓」2026-12-06 删了：它读的「库存」其实是交易所仓单（见 _variety_fundamentals），仓单增减跟着
+    # 注册 / 注销 / 到期 / 交割走；回看一年，「仓单两周大增」之后的涨跌看不出方向（样本也太少）。供需温度计只报事实。
     return out
 
 
@@ -11050,7 +11049,7 @@ async def _generate_report() -> str:
         f = snap.get("fundamentals") or {}
         fund_short = ""
         if f.get("inventory") is not None and f.get("inv_chg2w_pct") is not None:
-            fund_short = f"库存{f['inv_chg2w_pct']:+.1f}%/2周"
+            fund_short = f"仓单{f['inv_chg2w_pct']:+.1f}%/2周"
         if f.get("basis") is not None:
             fund_short += ("，" if fund_short else "") + f"基差{f['basis']:+.0f}" + (f"（{f['basis_pct']:+.1f}%）" if f.get("basis_pct") is not None else "")
         seat = snap.get("seats") or {}

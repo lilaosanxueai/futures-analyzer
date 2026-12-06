@@ -15,7 +15,9 @@ akshare 里另一个函数 futures_spot_price_previous(date) 走的是另一个�
 对不上就当现货价不可靠（spot = None），页面哪天换了算法也不会报出错的价格。
 
 本 App 内部统一用 basis = 主力 − 现货（_variety_fundamentals / psychology._party_industry 原来的口径：负数 = 现货升水），
-所以页面的基差和百分比在这里取负。点位跨品种不能比，所以百分比一并给出（basis_pct）。
+所以页面的基差和百分比在这里取负。点位跨品种不能比，所以百分比一并给出（basis_pct）；表里还有「180日内主力基差
+最高 / 最低」，据此算 basis_pos：今天的基差在自己近半年区间里的位置（0 = 期货升水最深，100 = 现货升水最深）——
+「现货升水算不算深」只能拿品种自己和自己的历史比（甲醇升水 11% 是常态，螺纹钢升水 3.5% 已近半年最高）。
 """
 import math
 import re
@@ -27,6 +29,8 @@ UNIT_FACTOR = {"FG": 80.0, "JD": 500.0, "LH": 1000.0, "SH": 3.125}
 # 表头、交易所分组、无数据：这些不是品种
 _SKIP_NAMES = {"", "商品", "价格", "上海期货交易所", "郑州商品交易所", "大连商品交易所", "广州期货交易所", "暂无数据"}
 _COLS = ("商品", "现货价格", "主力合约价格", "主力合约基差", "主力合约变动百分比")
+# 180 日区间这两列可有可无：缺了只是算不出位置，不影响表里的其他数
+_POS_LO, _POS_HI = "180日内主力基差最低", "180日内主力基差最高"
 
 
 def _num(x) -> Optional[float]:
@@ -64,6 +68,7 @@ def normalize_previous(df, mapper: Callable) -> dict:
 
     basis = 主力 − 现货（页面基差取负）；basis_pct 是同口径的百分比；spot 是折成期货单位的现货价，
     折不准的（折完和页面基差对不上）或者表里没给基差的，spot 为 None（spot_ok = False）。
+    basis_pos = 基差在自己近 180 日区间里的位置 0~100（表里没给区间就是没有这个键）。
     """
     out: dict = {}
     if df is None or any(c not in getattr(df, "columns", []) for c in _COLS):
@@ -86,5 +91,9 @@ def normalize_previous(df, mapper: Callable) -> dict:
             row["basis"] = -page_basis
         if page_pct is not None:
             row["basis_pct"] = -page_pct
+        lo, hi = _num(r.get(_POS_LO)), _num(r.get(_POS_HI))
+        if page_basis is not None and lo is not None and hi is not None and hi > lo:
+            # 今天的基差越出 180 日区间（创新高 / 新低）时夹到 0 / 100
+            row["basis_pos"] = round(min(1.0, max(0.0, (page_basis - lo) / (hi - lo))) * 100)
         out[code] = row
     return out

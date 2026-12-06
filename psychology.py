@@ -798,57 +798,49 @@ def detect_traps(minute: list, ts: dict, cap: dict, intra: dict, regime_key: str
 # ---------------------------------------------------------------- 四方立场推断
 
 def _party_industry(ts: dict, fund: Optional[dict] = None) -> dict:
-    """产业资本：价格周期位置推断套保盘行为 + 供需数据（库存/基差）修正立场。
-    现货升水=产业惜售偏多、深期货升水+累库=现货充裕偏空——实盘数据优先于位置推断。"""
+    """产业资本：由价格周期位置推断套保盘行为；带公开读数时把它们当事实附在证据后面，不据此另立立场。
+
+    为什么不立（2026-12-06）：fund["inventory"] 是交易所仓单不是库存（东财字段 ON_WARRANT_NUM），增减跟着注册 / 注销 /
+    到期 / 交割走；basis = 主力 − 现货，basis_pos 是它在近 180 日区间里的位置（0~100，越高越升水）。回看 2025-11-03~
+    2026-12-04（54 个品种、不换月窗口、同一合约收盘价）：深位现货升水之后 5 / 10 / 20 日的涨跌和其余品种没有可检出的
+    差别，仓单两周大增的样本太少看不出方向——原来「现货升水 → 惜售偏多（high）」「暴累库 → 偏空」「快速去库 → 偏多」
+    三条都没有依据，拿掉了。要恢复得先定规则、再拿更长的历史验证。"""
     pct = ts.get("pct60")
     pos_txt = f"价格处 60 日 {pct:.0f}% " if pct is not None else ""
-    # 供需实况修正（有数据时优先）
+    extra = ""      # 公开读数：当事实附在位置推断的后面
     if fund:
         chg = fund.get("inv_chg2w_pct")
         basis = fund.get("basis")
         f_ev = []
         if fund.get("inventory") is not None:
-            f_ev.append(f"库存 {fund['inventory']:,.0f}" + (f"（两周 {chg:+.1f}%）" if chg is not None else ""))
+            f_ev.append(f"仓单 {fund['inventory']:,.0f}" + (f"（两周 {chg:+.1f}%）" if chg is not None else ""))
         if basis is not None:
-            # 点位跨品种不可比：带上百分比（老快照没有这个字段就只写点位）
-            side = "现货升水" if basis < 0 else "期货升水"
-            b_txt = f"基差 {basis:+.0f}（{side}" + (f" {abs(fund['basis_pct']):.1f}%）" if fund.get("basis_pct") is not None else "）")
+            # 点位跨品种不可比：带上百分比（老快照没有这个字段就只写点位）和 180 日位置
+            b_txt = f"基差 {basis:+.0f}（{'现货升水' if basis < 0 else '期货升水'}" + (f" {abs(fund['basis_pct']):.1f}%）" if fund.get("basis_pct") is not None else "）")
+            if fund.get("basis_pos") is not None:
+                b_txt += f"，处 180 日 {fund['basis_pos']:.0f}% 位置"
             f_ev.append(b_txt)
-        else:
-            b_txt = ""
-        f_txt = "；".join(f_ev)
-        # 深度现货升水 + 未暴累库 → 产业惜售偏多
-        if basis is not None and basis < 0 and (chg is None or chg < 20):
-            return {"stance": "惜售偏多（现货紧）",
-                    "evidence": f"{pos_txt}{f_txt} → 现货升水且未暴累库，产业惜售、下游被迫接受高价",
-                    "intent": "卖出保值盘收敛，实盘托底；回调遇到实盘买气", "confidence": "high"}
-        # 暴累库 + 期货升水 → 现货充裕偏空
-        if chg is not None and chg > 20 and (basis is None or basis > 0):
-            return {"stance": "现货压力偏空", "evidence": f"{pos_txt}库存两周 {chg:+.1f}% 暴累，" + (f"{b_txt} " if basis is not None else "") + "→ 货卖不动，产业卖保意愿强",
-                    "intent": "上游主动抛货+卖出保值，反弹都被实盘卖单压制", "confidence": "high"}
-        # 快速去库 → 需求消化快（中性偏多支撑）
-        if chg is not None and chg < -15:
-            return {"stance": "去库支撑（偏多）", "evidence": f"{pos_txt}库存两周 {chg:+.1f}% 快速去化 → 需求消化快于供给",
-                    "intent": "实盘需求在接货，深跌缺乏现货配合", "confidence": "medium"}
+        if f_ev:
+            extra = "；" + "；".join(f_ev)
     if pct is None:
-        return {"stance": "未知", "evidence": "数据不足", "intent": "—", "confidence": "low"}
+        return {"stance": "未知", "evidence": f"数据不足{extra}", "intent": "—", "confidence": "low"}
     if pct >= 78:
         return {
             "stance": "卖保压制（偏空）",
-            "evidence": f"价格处 60 日 {pct:.0f}% 高位，产业卖出保值意愿强",
+            "evidence": f"价格处 60 日 {pct:.0f}% 高位，产业卖出保值意愿强{extra}",
             "intent": "每一次冲高都会遇到套保卖单，上方空间被实盘压制",
             "confidence": "medium",
         }
     if pct <= 22:
         return {
             "stance": "买保支撑（偏多）",
-            "evidence": f"价格处 60 日 {pct:.0f}% 低位，下游买保与产业惜售渐成支撑",
+            "evidence": f"价格处 60 日 {pct:.0f}% 低位，下游买保与产业惜售渐成支撑{extra}",
             "intent": "下方接盘变实，深跌需要更强的空头理由",
             "confidence": "medium",
         }
     return {
         "stance": "按需套保（中性）",
-        "evidence": f"价格处 60 日 {pct:.0f}% 中位，产业不构成主导力量",
+        "evidence": f"价格处 60 日 {pct:.0f}% 中位，产业不构成主导力量{extra}",
         "intent": "跟随现货节奏常规套保",
         "confidence": "low",
     }
