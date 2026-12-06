@@ -18,7 +18,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Optional
@@ -190,16 +190,25 @@ DEFAULT_CONFIG = {
     },
 }
 
-# 合约乘数（元/点/手），用于风险金额估算与仓位预警；未收录品种不计算金额
+# 合约乘数（元/点/手），用于风险金额估算与仓位预警。⚠ 下面几处取值写的是 .get(前缀, 10)：没收录的品种会被悄悄按 10 算，
+# 所以新品种上线要记得补进来（test_sessions.py 会查电脑版认识的品种是否都在表里）。2026-12-06 拿各品种合约页的「交易单位」
+# 逐个核过（表里现在 70 个，和夜盘表是同一批品种）：碳酸锂 1 吨/手（原写 5）、烧碱 30 吨/手（原写 20），并补上原来没收录的国际铜 / 纸浆 /
+# 鸡蛋 / 生猪 / PX / 短纤 / 瓶片 / 棉纱 / 线材。工业硅 5 吨、锰硅 5 吨（新浪页面没给数，查的是交易所合约）。
+# 金融期货和集运指数是「每点多少钱」：IF/IH 300、IC/IM 200（中金所合约表）；国债 = 面值 ÷ 100（T/TF/TL 100 万 → 10000，
+# TS 200 万 → 20000）；EC 每点 50 元（上期所标准合约页的「合约乘数」）。
 CONTRACT_MULTIPLIER: dict[str, float] = {
     "RB": 10, "HC": 10, "I": 100, "J": 100, "JM": 60, "SF": 5, "SM": 5,
     "CU": 5, "AL": 5, "ZN": 5, "PB": 5, "NI": 1, "SN": 1, "SS": 5,
     "AU": 1000, "AG": 15, "SC": 1000, "FU": 10, "BU": 10, "RU": 10, "NR": 10, "LU": 10, "BR": 5,
+    "SP": 10, "AO": 20, "BC": 5, "WR": 10,
     "M": 10, "Y": 10, "P": 10, "OI": 10, "RM": 10, "C": 10, "CS": 10, "A": 10, "B": 10,
-    "CF": 5, "SR": 10, "AP": 10, "CJ": 5, "PK": 5,
+    "JD": 5, "LH": 16,
+    "CF": 5, "SR": 10, "AP": 10, "CJ": 5, "PK": 5, "CY": 5,
     "TA": 5, "MA": 10, "EG": 10, "EB": 5, "PP": 5, "L": 5, "V": 5, "PG": 20,
-    "FG": 20, "SA": 20, "UR": 20, "AO": 20, "SH": 20, "LC": 5, "SI": 5,
+    "FG": 20, "SA": 20, "UR": 20, "PX": 5, "PF": 5, "PR": 15, "SH": 30,
+    "LC": 1, "SI": 5,
     "IF": 300, "IH": 300, "IC": 200, "IM": 200, "T": 10000, "TF": 10000, "TS": 20000, "TL": 10000,
+    "EC": 50,
 }
 
 # 高相关品种组（同向持仓 = 隐形杠杆，诊断引擎合并预警）
@@ -3531,13 +3540,42 @@ def market_of(symbol: str) -> str:
     return "CFFEX" if _CFFEX_RE.match(symbol.upper()) else "CF"
 
 
-# 国内期货夜盘收盘时间（分钟数，按品种前缀；夜盘统一 21:00 开始）
+# 国内期货夜盘收盘时间（分钟数，按品种前缀；夜盘统一 21:00 开始），None = 没有夜盘；表里没有的默认 23:00。
+# 2026-12-06 拿 71 个品种的真实分钟线（12-02~12-05）逐个核过，核过的都列在这里，共 70 个（动力煤 ZC 没列：
+# 基本没有成交，默认 23:00 和它的零星线对得上）。原来没列、被默认成 23:00 的无夜盘品种补成了 None——
+# 表里没列 = 默认有夜盘，这是个坑，新品种上线要记得补（test_sessions.py 会查电脑版认识的品种是否都在表里）。
 _NIGHT_CLOSE = {
     "SC": 150, "AU": 150, "AG": 150,                     # 原油/黄金/白银 至 02:30
     "CU": 60, "AL": 60, "ZN": 60, "PB": 60, "NI": 60,    # 金属 至 01:00
     "SN": 60, "SS": 60, "BC": 60, "AO": 60,
-    "AP": None, "CJ": None, "JD": None, "LH": None, "PK": None,  # 无夜盘
+    "RB": 1380, "HC": 1380, "I": 1380, "J": 1380, "JM": 1380,                     # 黑色
+    "M": 1380, "Y": 1380, "P": 1380, "OI": 1380, "RM": 1380, "C": 1380,           # 油脂油料 + 豆一豆二玉米淀粉（这四个也有夜盘，
+    "A": 1380, "B": 1380, "CS": 1380,                                          #   12-02~12-05 三个晚上都是完整的 21:01–23:00）
+    "TA": 1380, "MA": 1380, "EG": 1380, "EB": 1380, "PP": 1380, "L": 1380, "V": 1380, "PG": 1380,   # 能化
+    "FG": 1380, "SA": 1380, "UR": 1380, "PX": 1380, "PF": 1380, "PR": 1380, "SH": 1380,   # 能化（瓶片 12-03 晚上多过一根 23:01，按 23:00 收）
+    "BU": 1380, "RU": 1380, "NR": 1380, "LU": 1380, "FU": 1380, "BR": 1380,
+    "CF": 1380, "SR": 1380, "CY": 1380, "SP": 1380,                             # 软商品 / 板材
+    "AP": None, "CJ": None, "JD": None, "LH": None, "PK": None,     # 郑商所 / 大商所的无夜盘品种
+    "EC": None, "LC": None, "SI": None, "UR": None, "SF": None, "SM": None, "WR": None,   # 能源中心 / 广期所 / 郑商所 / 上期所
+    "IF": None, "IH": None, "IC": None, "IM": None, "T": None, "TF": None, "TS": None, "TL": None,  # 金融期货
 }
+
+_CFFEX_INDEX = frozenset({"IF", "IH", "IC", "IM"})      # 股指期货：09:30 开盘、没有小节休息、15:00 收
+_CFFEX_BOND = frozenset({"T", "TF", "TS"})              # 国债期货：09:15 开盘、13:00 开盘、15:15 收
+_COMMODITY_DAY = ((9 * 60, 10 * 60 + 15), (10 * 60 + 30, 11 * 60 + 30), (13 * 60 + 30, 15 * 60))
+
+
+def day_sessions(prefix: str) -> tuple:
+    """日盘各节 [开始, 结束)，分钟数。商品期货三节；股指期货 09:30–11:30、13:00–15:00；
+    国债期货 13:00 开盘、15:15 收（T/TF/TS 09:15 开盘，TL 09:30）。金融期货按合约页写的交易时间——
+    2026-12-06 核真实分钟线时股指和国债都是 09:31 起有第一根线，国债 09:15 开盘那一刻新浪没有给线。"""
+    if prefix in _CFFEX_INDEX:
+        return ((9 * 60 + 30, 11 * 60 + 30), (13 * 60, 15 * 60))
+    if prefix in _CFFEX_BOND:
+        return ((9 * 60 + 15, 11 * 60 + 30), (13 * 60, 15 * 60 + 15))
+    if prefix == "TL":
+        return ((9 * 60 + 30, 11 * 60 + 30), (13 * 60, 15 * 60 + 15))
+    return _COMMODITY_DAY
 
 
 def _night_close_min(prefix: str):
@@ -3548,14 +3586,13 @@ def _night_close_min(prefix: str):
 
 
 def domestic_session_active(prefix: str, now: Optional[datetime] = None) -> bool:
-    """单品种国内交易时段判断（日盘 9:00-15:00 分三节 + 品种分档夜盘）"""
+    """单品种国内交易时段判断（日盘按品种分节，见 day_sessions + 品种分档夜盘）"""
     now = now or datetime.now()
     wd, t = now.weekday(), now.time()
     nm = t.hour * 60 + t.minute
     if wd <= 4:
-        for a, b in ((dtime(9, 0), dtime(10, 15)), (dtime(10, 30), dtime(11, 30)), (dtime(13, 30), dtime(15, 0))):
-            a_m, b_m = a.hour * 60 + a.minute, b.hour * 60 + b.minute
-            if a_m <= nm < b_m:
+        for a, b in day_sessions(prefix):
+            if a <= nm < b:
                 return True
     close = _night_close_min(prefix)
     if close is None:
@@ -3569,14 +3606,13 @@ def domestic_session_active(prefix: str, now: Optional[datetime] = None) -> bool
 
 
 def is_trading_time(now: Optional[datetime] = None) -> bool:
-    """国内期货总体交易时段（任一品种在交易，即夜盘最晚至 02:30）"""
+    """国内期货总体交易时段（任一品种在交易）：日盘 = 商品三节 ∪ 金融期货 → 09:00–11:30、13:00–15:15；夜盘最晚至 02:30"""
     now = now or datetime.now()
     wd, t = now.weekday(), now.time()
     nm = t.hour * 60 + t.minute
     if wd <= 4:
-        for a, b in ((dtime(9, 0), dtime(10, 15)), (dtime(10, 30), dtime(11, 30)), (dtime(13, 30), dtime(15, 0))):
-            if a.hour * 60 + a.minute <= nm < b.hour * 60 + b.minute:
-                return True
+        if (9 * 60 <= nm < 11 * 60 + 30) or (13 * 60 <= nm < 15 * 60 + 15):
+            return True
         if 21 * 60 <= nm:
             return True
     if nm < 150 and (wd == 5 or 1 <= wd <= 4):
@@ -3675,8 +3711,38 @@ async def get_daily(symbol: str, max_age: float = 60.0, probe: bool = False) -> 
     return records
 
 
+def _drop_off_session(symbol: str, rows: list[dict]) -> list[dict]:
+    """剔掉不在交易时段里的分钟线。1 分钟和 5/15/30/60 分钟通用：bar 标的是它结束的时刻，最后一分钟落在某一节里的才是真线
+    （15 分钟线 10:45 覆盖 10:30–10:45，60 分钟线 11:15 跨过小节休息，都算在时段里）。
+    起因是个每周都来的毛病：新浪给 12 个夜盘跨零点的品种（铜、铝、锌、铅、镍、锡、不锈钢、国际铜、氧化铝、黄金、白银、原油）
+    把周五夜盘 23:59–24:00 那一根真实线标成「下周一 00:00:00」，排在整段最后（2026-12-05 铜连续：开 93630 收 93660
+    持仓 195620，正好接在周四 23:59 收 93620 和 00:01 开 93650 之间）。周六凌晨到周一早上它就是「最新一根」——日内读数
+    凭空多出一根跳水（94210 → 93660）和「增仓下行」；周一开盘后留在序列中间，被算进当天的线。只能按时间剔。
+    例外只给最后一根：它可能正在形成，新浪要是按开始的钟点标（09:00），中点会落在开盘前——
+    它标的那个时刻正好是某一节开盘的，就留着。认不出时间的线也剔掉。"""
+    pfx = _variety_prefix(symbol)
+
+    def _label(row) -> Optional[datetime]:
+        try:
+            return datetime.fromisoformat(str(row.get("datetime") or ""))
+        except (TypeError, ValueError):
+            return None
+
+    def _real(row) -> bool:
+        label = _label(row)
+        return label is not None and domestic_session_active(pfx, label - timedelta(seconds=30))
+
+    out = [r for r in rows if _real(r)]
+    if rows and len(out) < len(rows) and not _real(rows[-1]):
+        label = _label(rows[-1])
+        if (label is not None and domestic_session_active(pfx, label)
+                and not domestic_session_active(pfx, label - timedelta(seconds=1))):
+            out.append(rows[-1])
+    return out
+
+
 async def get_minute(symbol: str, period: str, probe: bool = False) -> list[dict]:
-    """分钟 K 线（标准化字段，带缓存）。probe=True：探测路径不触发熔断。"""
+    """分钟 K 线（标准化字段，带缓存；不在交易时段里的线已剔掉，见 _drop_off_session）。probe=True：探测路径不触发熔断。"""
     symbol = symbol.upper()
     key = (symbol, period)
     loop_now = asyncio.get_event_loop().time()
@@ -3696,6 +3762,7 @@ async def get_minute(symbol: str, period: str, probe: bool = False) -> list[dict
         }
         for r in df.to_dict("records")
     ]
+    rows = _drop_off_session(symbol, rows)
     _minute_cache[key] = (loop_now, rows)
     return rows
 
@@ -3726,6 +3793,10 @@ async def _hq_quote(symbol: str) -> Optional[dict]:
     f = m.group(1).split(",")
     if len(f) < 15:
         return None
+    # 只认商品期货这一种排布（第二项是时间）。金融期货是另一种排布——第一项就是开盘价、没有时间位，后面整体错一位——
+    # 照商品的位置去读会得到「最新价 0、最低价 = 成交量」这种数（2026-12-06 实测 IM0），所以宁可说没有行情
+    if not re.fullmatch(r"\d{6}", f[1].strip()):
+        return None
 
     def n(i: int):
         try:
@@ -3738,7 +3809,8 @@ async def _hq_quote(symbol: str) -> Optional[dict]:
     if last is None:
         return None
     info = _dir_cache.get("data", {}).get(symbol, {})
-    name = info.get("name", "") or (str(f[15]).strip() if len(f) > 15 else "")
+    # 行情里 [15] 是交易所的简称（沪 / 郑 / 大）、[16] 才是品种名
+    name = info.get("name", "") or (str(f[16]).strip() if len(f) > 16 else "")
     if not name:
         pm = re.match(r"^([A-Za-z]{1,2})", symbol)
         name = _PREFIX_CN.get(pm.group(1).upper(), "") if pm else ""

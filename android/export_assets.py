@@ -47,16 +47,19 @@ def main() -> int:
         "variety_profile": app.VARIETY_PROFILE,
         "prefix_cn": app._PREFIX_CN,
         "core_varieties": app.CORE_VARIETIES,
-        # 手机版「搜品种」用的目录：主连代码 + 中文名 + 拼音首字母 / 全拼（与电脑版 main_list 的搜索口径一致）
+        # 手机版「搜品种」用的目录：主连代码 + 中文名 + 拼音首字母 / 全拼（与电脑版 main_list 的搜索口径一致）。
+        # 不含金融期货：新浪的金融期货行情是另一种字段排布，手机版和电脑版的解析都只认商品期货那一种，
+        # 列进去只会得到「没有实时行情」（电脑版目录里还留着中证1000，只是为了给同花顺导入的代码认名字）
         "directory": [
             {"sym": f"{p}0", "name": name, "py": app._py_initials(name), "pyf": app._py_full(name)}
             for p, name in sorted(app._PREFIX_CN.items(), key=lambda kv: (app._py_full(kv[1]), kv[0]))
+            if p not in app._CFFEX_PREFIX
         ],
         "domestic_to_intl": app.DOMESTIC_TO_INTL,
         "intl_defs": app._INTL_DEFS,
         "night_close": app._NIGHT_CLOSE,
-        "multiplier": {k: v for k, v in app.CONTRACT_MULTIPLIER.items()
-                       if k in set(app.CORE_VARIETIES)},
+        # 整张表都导出（原来只导核心 16 个，别的品种在手机上算不了金额）：2026-12-06 按合约页逐个核过 71 个品种
+        "multiplier": app.CONTRACT_MULTIPLIER,
         "signal_weights": app._SIGNAL_WEIGHTS,
         "intl_map": {k: list(v) for k, v in app._INTL_MAP.items()},
         "system_prompt": app.SYSTEM_PROMPT,

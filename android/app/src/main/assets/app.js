@@ -254,7 +254,8 @@
     const m = st.min[sym];
     const ttl = S.isTradingTime() ? 45000 : 600000;   // 收盘后分钟线不再变，10 分钟换一次就够
     if (!force && m && Date.now() - m.ts < ttl) return m.rows;
-    const rows = S.parseMinute(await klineText(S.MIN_PATH + sym + "&type=1"));
+    // 不在交易时段里的 bar 剔掉再缓存（sources.dropOffSession 里有来龙去脉）：不剔的话周末的日内读数会被那根错标的线带偏
+    const rows = S.dropOffSession(S.parseMinute(await klineText(S.MIN_PATH + sym + "&type=1")), pfxOf(sym), st.data.night_close);
     if (!rows) throw new Error("分钟线解析失败");
     st.min[sym] = { ts: Date.now(), rows: rows };
     return rows;

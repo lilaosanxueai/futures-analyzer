@@ -3,13 +3,14 @@
  *
  * 纯 Canvas 2D，不碰网络、不碰 localStorage。数据整理（合成 N 分钟、均线、分时时间轴）是纯函数，
  * 可以在 node 里测（android/test_chart.js）；画图和手势在 mount() 里，由 app.js 在品种页调用。
+ * 只依赖 sources.js 的日盘时段表（index.html 里 sources.js 排在前面）。
  * 画的规矩照主流行情软件：涨红跌绿；分时图左边价格、右边涨跌幅，以昨结为中轴；K 线右边价格轴。
  * 单指拖动平移、长按出十字光标、双指缩放；分时图一按就出十字光标。
  */
 (function (root, factory) {
-  if (typeof module === "object" && module.exports) module.exports = factory();
-  else root.SzdChart = factory();
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  if (typeof module === "object" && module.exports) module.exports = factory(require("./sources.js"));
+  else root.SzdChart = factory(root.SzdSources);
+})(typeof globalThis !== "undefined" ? globalThis : this, function (S) {
   "use strict";
 
   const UP = "#f6465d", DOWN = "#2ebd85", GRID = "#1d2b46", AXIS = "#8ea2c4", CROSS = "#cbd5e1";
@@ -47,18 +48,21 @@
   /** 交易日 id（YYYY-MM-DD 的 UTC 零点）→ "MM-DD" */
   const dayLabel = id => { const d = new Date(id); return pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate()); };
 
+  /** 某一时刻所在的墙钟分钟（整数）。00:00 那一分钟是 23:59–24:00，在夜盘跨零点的时间轴上归在末尾的 1440（别的时间轴没有这个槽位，照旧找不到） */
+  const minuteOfDay = ms => { const m = Math.floor(((ms + BJ) % DAY) / 60000); return m === 0 ? 1440 : m; };
+
   /** 北京墙钟的各部分 */
   function wallParts(ms) {
     const d = new Date(ms + BJ);
     return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), hh: d.getUTCHours(), mm: d.getUTCMinutes() };
   }
 
-  /** 日盘各节 [开始, 结束]，单位是墙钟分钟。金融期货比商品期货晚开盘半小时，国债期货 15:15 收 */
-  function daySessions(prefix) {
-    if (/^(IF|IH|IC|IM)$/.test(prefix)) return [[570, 690], [780, 900]];
-    if (/^(TL|TF|TS|T)$/.test(prefix)) return [[570, 690], [780, 915]];
-    return [[540, 615], [630, 690], [810, 900]];
-  }
+  /**
+   * 日盘各节 [开始, 结束]，单位是墙钟分钟。和 sources.js 共用一张表（那头按 71 个品种的真实分钟线核过）：
+   * 商品期货三节；股指 09:30 开、15:00 收；国债 T/TF/TS 09:15 开、15:15 收，TL 09:30 开。
+   * 国债 09:15 开盘那一刻新浪的分钟线还没开始给线（第一根是 09:31），所以时间轴开头那 15 个槽位是空的。
+   */
+  const daySessions = S.daySessions;
 
   /**
    * 一个交易日里分钟 bar 的时间轴：夜盘（如有）在前、日盘在后。每个元素是 bar 的标签（这一分钟结束时的墙钟分钟数）——
@@ -103,7 +107,7 @@
     let sumV = 0, sumPV = 0;
     for (const o of timed) {
       if (tradingDayId(o.ms) !== last) continue;
-      const i = slotOf.get((o.ms + BJ) % DAY / 60000);
+      const i = slotOf.get(minuteOfDay(o.ms));
       if (i === undefined) continue;
       const r = o.r, v = r.volume || 0;
       sumV += v;
@@ -214,7 +218,7 @@
   function appendLive(d, q, qMs) {
     if (!d.count || d.tday === null || tradingDayId(qMs) !== d.tday) return d;
     // 实时价的时间是真实时刻（带秒），落在它所在的那一分钟里——不像分钟线的标签那样是结束时刻
-    const i = d.slots.indexOf(Math.floor((qMs + BJ) % DAY / 60000));
+    const i = d.slots.indexOf(minuteOfDay(qMs));
     if (i < 0) return d;
     let lastI = -1, lastAvg = null;
     for (let k = d.n - 1; k >= 0; k--) if (d.close[k] !== null) { lastI = k; lastAvg = d.avg[k]; break; }
@@ -314,7 +318,7 @@
    */
   function timelineSlot(tl, ts) {
     if (!tl || tl.tday === null || tl.tday === undefined || tradingDayId(ts) !== tl.tday) return -1;
-    return tl.slots.indexOf(Math.floor((ts + BJ) % DAY / 60000));
+    return tl.slots.indexOf(minuteOfDay(ts));
   }
 
   /**

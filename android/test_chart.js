@@ -40,9 +40,53 @@ ok("原油：夜盘到 02:30，跨零点连续，多一个 00:00 刻度");
 const iff = C.timelineTemplate("IF", null);
 assert.strictEqual(iff.slots.length, 240);
 assert.deepStrictEqual(iff.marks.map(m => m.label), ["09:30", "13:00", "15:00"]);
-assert.strictEqual(C.timelineTemplate("T", null).slots.length, 255);
+// 国债 T/TF/TS 09:15 开盘、15:15 收：09:16–11:30（135 根）+ 13:01–15:15（135 根）。新浪的分钟线 09:31 才有第一根，开头 15 个槽位空着
+const ten = C.timelineTemplate("T", null);
+assert.strictEqual(ten.slots.length, 270);
+assert.deepStrictEqual([ten.slots[0], ten.slots[134], ten.slots[135], ten.slots[269]], [556, 690, 781, 915]);
+assert.deepStrictEqual(ten.marks.map(m => m.label), ["09:15", "13:00", "15:15"]);
+for (const p of ["TF", "TS"]) assert.deepStrictEqual(C.timelineTemplate(p, null), ten);
+assert.strictEqual(C.timelineTemplate("TL", null).slots.length, 255);        // 三十债 09:30 开盘、15:15 收
 assert.strictEqual(C.timelineTemplate("MA", null).slots.length, 225);        // 明确传 null / 不传 = 没有夜盘（App 传的是 sources.nightCloseMin 的结果）
-ok("股指/国债：无夜盘、9:30 开盘，国债 15:15 收");
+ok("股指/国债：无夜盘；股指 9:30 开盘 15:00 收，国债 9:15 开盘 15:15 收（TL 9:30）");
+
+// 真实的国债分钟线（2026-12-04 T0：09:31 … 11:30，13:01 … 15:15，共 255 根）铺到时间轴上：从第 15 个槽位起有数，收盘那根落在最后一格
+const at = (date, hm, o, h, l, c, v, p) => ({ datetime: date + " " + hm + ":00", open: o, high: h, low: l, close: c, volume: v, position: p });
+const pad2 = n => (n < 10 ? "0" : "") + n;
+const hhmm = m => pad2(Math.floor(m / 60)) + ":" + pad2(m % 60);
+const tDay = [];
+for (let m = 571; m <= 690; m++) tDay.push(at("2026-12-04", hhmm(m), 110.2, 110.3, 110.1, 110.2, 5, 90000));
+for (let m = 781; m <= 915; m++) tDay.push(at("2026-12-04", hhmm(m), 110.2, 110.3, 110.1, 110.21, 5, 90100));
+const tTl = C.timelineData(tDay, "T", null);
+assert.strictEqual(tTl.n, 270);
+assert.strictEqual(tTl.count, 255);
+assert.strictEqual(tTl.close[14], null);
+assert.strictEqual(tTl.close[15], 110.2);                  // 09:31
+assert.strictEqual(tTl.close[269], 110.21);                // 15:15
+assert.strictEqual(tTl.vol[0], null);
+ok("国债分时：真实的 255 根线各就各位，09:15–09:30 是空的");
+
+// 新浪把周五夜盘 00:00 那一根标成「下周一 00:00:00」：不剔的话它的交易日（周一）成了最新的一天，别的线全被筛掉，
+// 分时图上只剩它孤零零一个点（真实行情 595.6，它 587.3）
+const S0 = require("./app/src/main/assets/sources.js");
+const scNight = [];
+for (let m = 1261; m <= 1439; m++) scNight.push(at("2026-12-04", hhmm(m), 594, 595, 593, 594.5, 20, 19000));      // 周五 21:01 … 23:59
+scNight.push(at("2026-12-05", "00:00", 594.5, 595, 594, 594.8, 30, 19020));                                       // 零点那一根（真实线里它排在 00:01 前面）
+for (let m = 1; m <= 150; m++) scNight.push(at("2026-12-05", hhmm(m), 594, 595, 593, 594.6, 20, 19010));        // 周六 00:01 … 02:30
+const stray = at("2026-12-07", "00:00", 586.4, 587.3, 586.2, 587.3, 88, 19169);                                  // 真实的错标线（原油连续）
+const scTl = C.timelineData(S0.dropOffSession(scNight.concat([stray]), "SC", { SC: 150 }), "SC", 150);
+assert.strictEqual(C.timelineData(scNight.concat([stray]), "SC", 150).count, 1);   // 只画出那根错标线
+assert.strictEqual(scTl.count, 330);
+assert.strictEqual(scTl.close[179], 594.8);                 // 00:00 那一根落在 1440 的槽位上，以前这里一直是空的
+assert.strictEqual(scTl.close[180], 594.6);                 // 00:01
+// 零点那一分钟里的实时价 / 下单时刻（00:00:20）也认得这个槽位：以前 indexOf(0) 找不到，这一分钟实时线是断的、单子标不上
+const beforeMidnight = C.timelineData(scNight.slice(0, 179), "SC", 150);          // 只到 23:59
+const justAfter = Date.UTC(2026, 11, 4, 16, 0, 20);                                // 北京时间 12-05 00:00:20
+const live = C.appendLive(beforeMidnight, { last: 594.9, position: 19030 }, justAfter);
+assert.strictEqual(live.close[179], 594.9);
+assert.strictEqual(C.timelineSlot(scTl, justAfter), 179);
+assert.strictEqual(C.timelineSlot(C.timelineTemplate("MA", 1380) && C.timelineData([], "MA", 1380), justAfter), -1);   // 不跨零点的时间轴没有这一格
+ok("原油周末分时：剔掉错标线之后周五夜盘的 330 根线回来了，零点那一根也归位，实时价和下单时刻跟得上");
 
 // ---- 合成 N 分钟
 const row = (date, hm, o, h, l, c, v, p) => ({ datetime: date + " " + hm + ":00", open: o, high: h, low: l, close: c, volume: v, position: p });

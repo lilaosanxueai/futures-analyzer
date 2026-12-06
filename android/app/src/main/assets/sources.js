@@ -35,7 +35,9 @@
   }
 
   /** 新浪 hq 文本（国内期货 nf_）→ { 代码: 行情 }。
-   *  字段：[0]名称 [1]时间 [2]开 [3]高 [4]低 [6]买 [7]卖 [8]最新 [10]昨结 [11]买量 [12]卖量 [13]持仓 [14]成交量 [15]交易所 [16]名称 [17]日期 */
+   *  字段：[0]名称 [1]时间 [2]开 [3]高 [4]低 [6]买 [7]卖 [8]最新 [10]昨结 [11]买量 [12]卖量 [13]持仓 [14]成交量 [15]交易所 [16]名称 [17]日期。
+   *  只认商品期货这一种排布（第二项是时间）。金融期货是另一种排布——第一项就是开盘价、没有时间位，后面整体错一位——
+   *  照商品的位置去读会得到「最新价 0、涨跌 -100%」（2026-12-06 实测 IM0），所以这种直接不给，页面上写「没有实时行情」 */
   function parseHq(text) {
     const out = {};
     const re = /hq_str_nf_([A-Za-z0-9]+)="([^"]*)"/g;
@@ -43,7 +45,7 @@
     while ((m = re.exec(String(text)))) {
       const sym = m[1].toUpperCase();
       const f = m[2].split(",");
-      if (f.length < 15) continue;
+      if (f.length < 15 || !/^\d{6}$/.test(String(f[1] || "").trim())) continue;
       const last = num(f[8]), prevSettle = num(f[10]);
       if (last === null) continue;
       const change = prevSettle ? E.pyRound(last - prevSettle, 2) : null;
@@ -175,20 +177,33 @@
     return new Date(now + (480 + new Date(now).getTimezoneOffset()) * 60000);
   }
 
-  /** 国内期货总体交易时段（任一品种在交易，即夜盘最晚至 02:30） */
+  /** 国内期货总体交易时段（任一品种在交易）：日盘 = 商品三节 ∪ 金融期货 → 09:00–11:30、13:00–15:15；夜盘最晚至 02:30 */
   function isTradingTime(nowMs) {
     const d = bjDate(nowMs);
     const wd = (d.getDay() + 6) % 7; // 周一=0 … 周日=6
     const nm = d.getHours() * 60 + d.getMinutes();
     if (wd <= 4) {
-      if ((nm >= 540 && nm < 615) || (nm >= 630 && nm < 690) || (nm >= 810 && nm < 900)) return true;
+      if ((nm >= 540 && nm < 690) || (nm >= 780 && nm < 915)) return true;
       if (nm >= 21 * 60) return true;
     }
     return nm < 150 && (wd === 5 || (wd >= 1 && wd <= 4));
   }
 
-  /** 没有夜盘的品种前缀：金融期货（电脑版的表里没列，默认当成 23:00 收，这里按真实交易时段来） */
+  /** 没有夜盘的品种前缀。电脑版的 _NIGHT_CLOSE 表里它们是 null，随 data.json 导出；这里管的是表里没有的情况 */
   const NO_NIGHT = ["IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"];
+
+  /**
+   * 日盘各节 [开始, 结束)，北京时间的分钟数。2026-12-06 拿 71 个品种的真实分钟线核过：商品期货都是三节；
+   * 股指 09:30 开、小节不休息、15:00 收；国债 T/TF/TS 09:15 开、13:00 开、15:15 收，TL 09:30 开（按合约页的交易时间——
+   * 国债 09:15 开盘那一刻新浪的分钟线还没开始给线，第一根是 09:31）。
+   */
+  const COMMODITY_DAY = [[540, 615], [630, 690], [810, 900]];
+  function daySessions(prefix) {
+    if (prefix === "IF" || prefix === "IH" || prefix === "IC" || prefix === "IM") return [[570, 690], [780, 900]];
+    if (prefix === "T" || prefix === "TF" || prefix === "TS") return [[555, 690], [780, 915]];
+    if (prefix === "TL") return [[570, 690], [780, 915]];
+    return COMMODITY_DAY;
+  }
 
   /** 夜盘收盘钟点（分钟）：原油/黄金/白银 02:30，部分金属 01:00，多数 23:00；无夜盘的品种为 null */
   function nightCloseMin(prefix, nightClose) {
@@ -197,17 +212,49 @@
     return 23 * 60;
   }
 
-  /** 单品种是否在其交易时段（日盘三节 + 按品种分档的夜盘） */
+  /** 单品种是否在其交易时段（日盘按品种分节 + 按品种分档的夜盘） */
   function domesticSessionActive(prefix, nightClose, nowMs) {
     const d = bjDate(nowMs);
     const wd = (d.getDay() + 6) % 7;
     const nm = d.getHours() * 60 + d.getMinutes();
-    if (wd <= 4 && ((nm >= 540 && nm < 615) || (nm >= 630 && nm < 690) || (nm >= 810 && nm < 900))) return true;
+    if (wd <= 4) {
+      const ds = daySessions(prefix);
+      for (let i = 0; i < ds.length; i++) if (nm >= ds[i][0] && nm < ds[i][1]) return true;
+    }
     const close = nightCloseMin(prefix, nightClose);
     if (close === null) return false;
     if (close > 21 * 60) return wd <= 4 && nm >= 21 * 60 && nm < close;
     if (wd <= 4 && nm >= 21 * 60) return true;
     return nm < close && (wd === 5 || (wd >= 1 && wd <= 4));
+  }
+
+  /**
+   * 剔掉分钟线里不在交易时段的 bar（和电脑版 _drop_off_session 同一个规矩）。
+   * 起因是个每周都来的毛病：新浪给 12 个夜盘跨零点的品种（铜、铝、锌、铅、镍、锡、不锈钢、国际铜、氧化铝、黄金、白银、原油）
+   * 把周五夜盘 23:59–24:00 那一根真实 bar 标成「下周一 00:00:00」，排在整段最后（2026-12-05 铜连续：开 93630 收 93660
+   * 持仓 195620，正好接在周四 23:59 收 93620 和 00:01 开 93650 之间）。周六凌晨到周一早上它就是「最新一根」——日内读数
+   * 凭空多出一根跳水（94210 → 93660）和「增仓下行」，到价提醒补查也可能被它误触；周一开盘后留在序列中间，被算进当天的 bar。
+   * bar 标的是它结束的时刻，判「在不在时段里」用它最后一分钟的中点。例外只给最后一根：它可能正在形成，新浪要是按开始的
+   * 钟点标（09:00），中点会落在开盘前——它标的那个时刻正好是某一节开盘的，就留着。认不出时间的 bar 也剔掉。
+   */
+  function dropOffSession(rows, prefix, nightClose) {
+    if (!rows || !rows.length) return rows;
+    const lastMinOk = r => {
+      const ms = barLabelMs(r.datetime);
+      return ms !== null && domesticSessionActive(prefix, nightClose, ms - 30000);
+    };
+    const cut = rows.findIndex(r => !lastMinOk(r));
+    if (cut < 0) return rows;
+    const out = rows.slice(0, cut);
+    for (let i = cut; i < rows.length; i++) {
+      const r = rows[i];
+      if (lastMinOk(r)) { out.push(r); continue; }
+      if (i === rows.length - 1) {                      // 正在形成的第一根：标的是开盘那一刻
+        const ms = barLabelMs(r.datetime);
+        if (ms !== null && domesticSessionActive(prefix, nightClose, ms) && !domesticSessionActive(prefix, nightClose, ms - 1000)) out.push(r);
+      }
+    }
+    return out;
   }
 
   /** 大盘时段状态（电脑版 _market_session 的简化模型） */
@@ -255,8 +302,10 @@
     barLabelMs: barLabelMs,
     bjDate: bjDate,
     isTradingTime: isTradingTime,
+    daySessions: daySessions,
     nightCloseMin: nightCloseMin,
     domesticSessionActive: domesticSessionActive,
+    dropOffSession: dropOffSession,
     marketSession: marketSession,
   };
 });
