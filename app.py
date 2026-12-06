@@ -9586,12 +9586,11 @@ async def discipline_config_get():
 
 @app.get("/api/multipliers")
 async def multipliers():
-    """合约乘数表 + 账户权益 + 常见品种手续费参考（前端风险金额与手续费预览用）"""
+    """合约乘数表 + 账户权益（前端开仓表单的风险金额用）。原来还带一份「手续费参考」（乘数 × 0.4 元/点）——
+    没有依据的粗估，前端也从来没显示过，2026-12-06 删了；要看手续费就看你自己的成交记录（_t_fee）"""
     d = load_config()["discipline"]
-    fee_ref = {p: round(m * 0.4, 1) for p, m in CONTRACT_MULTIPLIER.items()}   # 粗估：开+平双边约 0.4 元/点/手
     return {"ok": True, "multipliers": dict(CONTRACT_MULTIPLIER),
-            "account_size": float(d.get("account_size") or 0),
-            "fee_ref": fee_ref}
+            "account_size": float(d.get("account_size") or 0)}
 
 
 # ---------------------------------------------------------------- 行为画像（真实交易数据驱动，按金额）

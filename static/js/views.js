@@ -883,14 +883,13 @@ ${(() => {
   setInterval(() => { if (FA.state.currentView === "real") loadThsSrc(); }, 30000);
 
   // 开仓表单实时风险金额：点数 → 真金白银的痛感前置
-  let _mults = null, _acctSize = 0, _feeRef = {};
+  let _mults = null, _acctSize = 0;
   async function ensureMults() {
     if (_mults) return;
     try {
       const d = await api("/api/multipliers");
       _mults = d.multipliers || {};
       _acctSize = d.account_size || 0;
-      _feeRef = d.fee_ref || {};
     } catch (e) { /* ignore */ }
   }
 
