@@ -46,6 +46,19 @@ def _minute_trading_day(dt) -> str:
     return d.isoformat()
 
 
+def _minute_session(dt) -> str:
+    """分钟线属于交易日的哪一节：夜盘（20:00 起到次日 03:00 之前，跨零点不换）记 N，日盘记 D。没有夜盘的品种全是 D。"""
+    s = str(dt or "")
+    hm = s[11:16]
+    return _minute_trading_day(s) + ("N" if hm >= "20:00" or hm < "03:00" else "D")
+
+
+def _rows_of_session(rows: list[dict]) -> list[dict]:
+    """最后一根分钟线所在的「这一节」的线：夜盘 21:00 起、日盘 09:00 起，跨零点不换。"""
+    key = _minute_session(rows[-1].get("datetime"))
+    return [r for r in rows if _minute_session(r.get("datetime")) == key]
+
+
 def _in_opening_hour(t: str) -> bool:
     """钟点在不在「刚开盘的第一个小时」里：日盘 9 点那一个小时、夜盘 21 点那一个小时。这一小时里的高低点是开盘区间，
     不算「打穿前低 / 前高」。以前只按 >= "10:00" 判：夜盘刚开盘那一小时算不进去，跨零点的品种零点以后的高地点又被整段漏掉。"""
@@ -502,12 +515,18 @@ def intraday_flow(minute: list[dict]) -> dict:
     rows = [r for r in minute if _f(r.get("close"))]
     if len(rows) < 20:
         return out
-    # 「今天」按交易日取（夜盘归次日、跨零点不换日），和分时图、行情里的当日高低同一个口径。
-    # 按日历日取的话：晚上把走完的日盘算进「今天」，跨零点的品种零点以后又把 21 点以后的那一段丢掉
+    # 两套窗口，各有各的用处：
+    #   交易日（夜盘归次日、跨零点不换日）——当日高低、区间分位、均价、量能比。和分时图、行情里的当日高低同一个口径；
+    #     按日历日取的话，晚上把走完的日盘算进「今天」，跨零点的品种零点以后又把 21 点以后那一段丢掉
+    #   当前这一节（夜盘 21:00 起 / 日盘 09:00 起）——时段节奏、日内模式、陷阱检测。这些规则看的是「这一节自己的走势结构」
+    #     （开盘区间、早盘、V 反）；日盘里要是把前一段夜盘也接进来，早盘假跌破、V 反这些就都认不出来了
     day = _minute_trading_day(rows[-1].get("datetime"))
     today = [r for r in rows if _minute_trading_day(r.get("datetime")) == day]
     if len(today) < 5:
         today = rows[-240:]
+    sess = _rows_of_session(rows)
+    if len(sess) < 5:
+        sess = rows[-240:]
     last = float(rows[-1]["close"])
     out["day_high"] = max(float(r["high"] or r["close"]) for r in today)
     out["day_low"] = min(float(r["low"] or r["close"]) for r in today)
@@ -566,14 +585,14 @@ def intraday_flow(minute: list[dict]) -> dict:
         else:
             out["state"] = "量价均衡"
 
-    # ---- 日内超短增强：时段节奏谱 + 模式识别 ----
-    out["rhythm"] = _session_rhythm(today, out)
-    out["pattern"] = _intraday_pattern(today, out, last)
+    # ---- 日内超短增强：时段节奏谱 + 模式识别（按当前这一节） ----
+    out["rhythm"] = _session_rhythm(sess, out)
+    out["pattern"] = _intraday_pattern(sess, out, last)
     return out
 
 
 def _session_rhythm(today: list[dict], intra: dict) -> Optional[dict]:
-    """时段节奏谱：把当日切成 30 分钟块，找最大波动/最大量能/方向翻转的时段"""
+    """时段节奏谱：把当前这一节切成 30 分钟块，找最大波动/最大量能/方向翻转的时段。「占总波幅」按交易日的总波幅算（和当日区间对得上）"""
     if len(today) < 30:
         return None
     blocks: dict[str, list] = {}
@@ -622,7 +641,9 @@ def _intraday_pattern(today: list[dict], intra: dict, last: float) -> Optional[d
     if not opens:
         return None
     open_price = float(opens[0]["open"])
-    day_hi, day_lo = intra.get("day_high"), intra.get("day_low")
+    # V 反看的是这一节自己的高低（intra 里的日内高低按交易日算，可能来自前一段夜盘）
+    day_hi = max(float(r.get("high") or r["close"]) for r in today)
+    day_lo = min(float(r.get("low") or r["close"]) for r in today)
     vwap = intra["vwap"]
     out = {"tag": None, "evidence": "", "action": ""}
     # V 反：盘中大跌后从低点反弹超半程
@@ -749,10 +770,11 @@ def detect_traps(minute: list, ts: dict, cap: dict, intra: dict, regime_key: str
 
     last = ts.get("last")
     if rows:
-        day = _minute_trading_day(rows[-1].get("datetime"))
-        today = [r for r in rows if _minute_trading_day(r.get("datetime")) == day]
+        # 陷阱看的是当前这一节自己的走势结构（开盘区间、日内前低前高），不把前一段夜盘接进来——
+        # 那样日盘里的「早盘假跌破」「V 反」就都认不出来了（2026-12-08 拿 16 个品种的日盘回放对过）
+        today = _rows_of_session(rows)
         # 陷阱判定统一用日内最新成交价（ts.last 是日线收盘，与分钟线口径不一致）。
-        # 放在「今天满 30 根」的外面：刚开盘那半小时今天还不到 30 根，整数关口那一项以前拿的是日线收盘价
+        # 放在「这一节满 30 根」的外面：刚开盘那半小时还不到 30 根，整数关口那一项以前拿的是日线收盘价
         if today and last:
             last = float(today[-1]["close"]) or last
         if len(today) >= 30 and last:
@@ -803,8 +825,9 @@ def detect_traps(minute: list, ts: dict, cap: dict, intra: dict, regime_key: str
                      f"（高低点相差 {abs(hi_i - lo_i)} 分钟）",
                      "双向打穿 = 双杀日：先扫一侧止损再反手扫另一侧，追单者两边挨打；此日不宜恋战，只做确认后的第二波")
 
-            # T5 尾盘反向（用户验证过的「下午两点半效应」：趋势日尾盘常反向跳水）
-            if now_t >= "14:15" and len(today) >= 40:
+            # T5 尾盘反向（用户验证过的「下午两点半效应」：趋势日尾盘常反向跳水）。只在日盘的最后 45 分钟里看：
+            # 夜盘里这条没验证过，不触发。以前按 now_t >= "14:15" 判，字符串比较下 21:40 以后也算
+            if "14:15" <= now_t < "16:00" and len(today) >= 40:
                 tail = today[-30:]
                 tail_chg = (tail[-1]["close"] / tail[0]["close"] - 1) * 100 if tail[0]["close"] else 0
                 day_dir = 1 if last > opens else -1

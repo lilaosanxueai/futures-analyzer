@@ -74,7 +74,7 @@ assert.deepStrictEqual(kinds(run("2026-12-07 09:01", 12, 103.5, 103.6, 103.3, 10
 const near = E.detectTraps(run("2026-12-07 09:01", 12, 100.2, 100.3, 100.1, 100.2), ts, cap, {}, "观察期").filter(t => t.type === "round_zone");
 assert.strictEqual(near.length, 1);
 assert.strictEqual(near[0].evidence, "现价 100.2 贴近整数关口 100");
-ok("陷阱检测按交易日取「今天」；不满 30 根时现价用分钟线的最新价，不用日线收盘");
+ok("陷阱检测看当前这一节（晚上不带走完的日盘，跨零点不换日）；不满 30 根时现价用分钟线的最新价，不用日线收盘");
 
 // ---- 夜盘当成一个交易时段（和 test_night_session_rules 对应）
 const rhy = E.intradayFlow(run("2026-12-04 21:01", 29, 100, 101, 99.5, 101).concat(
@@ -104,4 +104,29 @@ assert.ok(!hasSweep(run("2026-12-07 09:01", 10, 100, 100.2, 99.9, 100).concat([o
 assert.ok(hasSweep(run("2026-12-07 09:01", 69, 100, 100.2, 99.9, 100).concat([one("2026-12-07 10:10", 99, 100)], run("2026-12-07 10:11", 19, 100, 100.2, 99.9, 100))));       // 日盘 10 点以后
 ok("夜盘当成一个交易时段：节奏谱按先后排、零点以后的块不叫早盘、尾盘异动按每分钟均量比、扫损的「开盘第一个小时」对 21 点也成立");
 
-console.log("引擎「今天」的口径全部通过（4 组）");
+// ---- 日盘里两套窗口（和 test_two_windows 对应）
+assert.deepStrictEqual(["2026-12-04 09:01:00", "2026-12-04 15:00:00", "2026-12-04 19:59:00", "2026-12-04 03:00:00"].map(E.sessionOf),
+  ["2026-12-04D", "2026-12-04D", "2026-12-04D", "2026-12-04D"]);
+assert.deepStrictEqual(["2026-12-04 21:01:00", "2026-12-05 00:30:00", "2026-12-05 02:30:00"].map(E.sessionOf), ["2026-12-07N", "2026-12-07N", "2026-12-07N"]);
+assert.deepStrictEqual(["2026-12-07 21:01:00", "2026-12-08 00:30:00", "2026-12-08 09:01:00"].map(E.sessionOf), ["2026-12-08N", "2026-12-08N", "2026-12-08D"]);
+
+const nightWide = run("2026-12-04 21:01", 120, 95, 96, 94, 95);                   // 周五夜盘，低点 94
+const flatIR = run("2026-12-07 09:01", 30, 100, 100.2, 99.9, 100);                // 周一日盘开盘区间 99.9–100.2
+const dayDip = flatIR.concat(run("2026-12-07 09:31", 10, 100, 100.2, 99.5, 99.6), run("2026-12-07 09:41", 20, 99.6, 100.1, 99.5, 100));
+got = E.intradayFlow(nightWide.concat(dayDip));
+assert.deepStrictEqual([got.day_high, got.day_low, got.vwap, got.pos_pct], [100.2, 94, 96.64, 96.8]);   // 当日高低、均价、分位按交易日
+assert.deepStrictEqual(got.rhythm.blocks.map(b => b.t), ["09:00", "09:30", "10:00"]);                      // 时段节奏只看日盘这一节
+const fbd = E.detectTraps(nightWide.concat(dayDip), ts, cap, {}, "观察期").filter(t => t.type === "fake_break_down");
+assert.strictEqual(fbd.length, 1);
+assert.strictEqual(fbd[0].evidence, "日内低点 99.5 曾跌破开盘区间下沿 99.9，现价已收回区间内（100）");                      // 和周五夜盘的 94 无关
+pat = pattern(nightWide.concat(flatIR, run("2026-12-07 09:31", 10, 100, 100.2, 99, 99), run("2026-12-07 09:41", 20, 99, 99.8, 99, 99.7)));
+assert.strictEqual(pat && pat.tag, "V-reversal");
+assert.ok(pat.evidence.includes("开盘 100.0 → 低点 99.0"));
+
+// 先涨 30 分钟、最后 30 分钟掉头跌 0.6%：日盘 14:30 是尾盘反向，夜盘 22:00 不触发（这条只验证过日盘的最后 45 分钟）
+const hasTail = rows => E.detectTraps(rows, ts, cap, {}, "观察期").some(t => t.type === "tail_reversal");
+assert.ok(hasTail(run("2026-12-07 13:31", 30, 100, 101, 99.9, 101).concat(run("2026-12-07 14:01", 15, 101, 101.1, 100.8, 101), run("2026-12-07 14:16", 15, 101, 101.1, 100.3, 100.4))));
+assert.ok(!hasTail(run("2026-12-04 21:01", 30, 100, 101, 99.9, 101).concat(run("2026-12-04 21:31", 15, 101, 101.1, 100.8, 101), run("2026-12-04 21:46", 15, 101, 101.1, 100.3, 100.4))));
+ok("日盘里两套窗口：当日高低 / 均价 / 分位按交易日（连着前一段夜盘），时段节奏 / 陷阱 / V 反看当前这一节；尾盘反向只在日盘的最后 45 分钟");
+
+console.log("引擎「今天」的口径全部通过（5 组）");

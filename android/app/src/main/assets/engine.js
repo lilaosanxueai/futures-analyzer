@@ -52,6 +52,19 @@
     return "03:00" <= t && t < "10:00";
   }
 
+  /** 分钟线属于交易日的哪一节：夜盘（20:00 起到次日 03:00 之前，跨零点不换）记 N，日盘记 D。没有夜盘的品种全是 D */
+  function sessionOf(dt) {
+    const s = String(dt || "");
+    const hm = s.slice(11, 16);
+    return tradingDayOf(s) + (hm >= "20:00" || hm < "03:00" ? "N" : "D");
+  }
+
+  /** 最后一根分钟线所在的「这一节」的线：夜盘 21:00 起、日盘 09:00 起，跨零点不换 */
+  function rowsOfSession(rows) {
+    const key = sessionOf(rows[rows.length - 1].datetime);
+    return rows.filter(r => sessionOf(r.datetime) === key);
+  }
+
   function sum(arr) {
     // Python 3.12+ 的 sum() 对浮点用 Neumaier 补偿求和（不是逐项直接相加），这里照做，否则末位会差
     let s = 0, c = 0;
@@ -322,11 +335,16 @@
     const rows = minute.filter(r => f(r.close));
     const n = rows.length;
     if (n < 20) return out;
-    // 「今天」按交易日取（夜盘归次日、跨零点不换日），和分时图、行情里的当日高低同一个口径。
-    // 按日历日取的话：晚上把走完的日盘算进「今天」，跨零点的品种零点以后又把 21 点以后的那一段丢掉
+    // 两套窗口，各有各的用处：
+    //   交易日（夜盘归次日、跨零点不换日）——当日高低、区间分位、均价、量能比。和分时图、行情里的当日高低同一个口径；
+    //     按日历日取的话，晚上把走完的日盘算进「今天」，跨零点的品种零点以后又把 21 点以后那一段丢掉
+    //   当前这一节（夜盘 21:00 起 / 日盘 09:00 起）——时段节奏、日内模式、陷阱检测。这些规则看的是「这一节自己的走势结构」
+    //     （开盘区间、早盘、V 反）；日盘里要是把前一段夜盘也接进来，早盘假跌破、V 反这些就都认不出来了
     const day = tradingDayOf(rows[n - 1].datetime);
     let today = rows.filter(r => tradingDayOf(r.datetime) === day);
     if (today.length < 5) today = rows.slice(-240);
+    let sess = rowsOfSession(rows);
+    if (sess.length < 5) sess = rows.slice(-240);
     const last = f(rows[n - 1].close);
     out.day_high = Math.max.apply(null, today.map(hiOf));
     out.day_low = Math.min.apply(null, today.map(loOf));
@@ -379,8 +397,9 @@
       else out.state = "量价均衡";
     }
 
-    out.rhythm = sessionRhythm(today, out);
-    out.pattern = intradayPattern(today, out, last);
+    // 日内超短增强：时段节奏谱 + 模式识别（按当前这一节）
+    out.rhythm = sessionRhythm(sess, out);
+    out.pattern = intradayPattern(sess, out, last);
     return out;
   }
 
@@ -434,7 +453,8 @@
     // 日内超短模式识别：V 反 / 开盘驱动 / VWAP 衰减 / 尾盘异动
     if (today.length < 30 || !intra.vwap) return null;
     const openPrice = f(today[0].open);
-    const dayHi = intra.day_high, dayLo = intra.day_low, vwap = intra.vwap;
+    // V 反看的是这一节自己的高低（intra 里的日内高低按交易日算，可能来自前一段夜盘）
+    const dayHi = Math.max.apply(null, today.map(hiOf)), dayLo = Math.min.apply(null, today.map(loOf)), vwap = intra.vwap;
     const out = { tag: null, evidence: "", action: "" };
     // V 反：盘中大跌后从低点反弹超半程
     if (dayLo && dayHi && openPrice) {
@@ -530,11 +550,12 @@
     let last = ts.last;
     const rows = minute.filter(r => f(r.close));
     if (rows.length) {
-      const day = tradingDayOf(rows[rows.length - 1].datetime);
-      const today = rows.filter(r => tradingDayOf(r.datetime) === day);
+      // 陷阱看的是当前这一节自己的走势结构（开盘区间、日内前低前高），不把前一段夜盘接进来——
+      // 那样日盘里的「早盘假跌破」「V 反」就都认不出来了（2026-12-08 拿 16 个品种的日盘回放对过）
+      const today = rowsOfSession(rows);
       const m = today.length;
       // 陷阱判定统一用日内最新成交价（ts.last 是日线收盘，与分钟线口径不一致）。
-      // 放在「今天满 30 根」的外面：刚开盘那半小时今天还不到 30 根，整数关口那一项以前拿的是日线收盘价
+      // 放在「这一节满 30 根」的外面：刚开盘那半小时还不到 30 根，整数关口那一项以前拿的是日线收盘价
       if (m && last) last = f(today[m - 1].close) || last;
       if (m >= 30 && last) {
         const nowT = String(today[m - 1].datetime || "").slice(11, 16);
@@ -590,7 +611,9 @@
             "双向打穿 = 双杀日：先扫一侧止损再反手扫另一侧，追单者两边挨打；此日不宜恋战，只做确认后的第二波");
         }
         // T5 尾盘反向（趋势日尾盘常反向跳水）
-        if (nowT >= "14:15" && m >= 40) {
+        // 只在日盘的最后 45 分钟里看：夜盘里这条没验证过，不触发。
+        // 以前按 nowT >= "14:15" 判，字符串比较下 21:40 以后也算
+        if (nowT >= "14:15" && nowT < "16:00" && m >= 40) {
           const tail = today.slice(-30);
           const tailChg = f(tail[0].close) ? (f(tail[29].close) / f(tail[0].close) - 1) * 100 : 0;
           const dayDir = last > opens ? 1 : -1;
@@ -1009,5 +1032,6 @@
     fmt: { fx: fx, sgn: sgn, g6: g6, pyStr: pyStr, thousands: thousands }, // 供对拍测试用
     intradayFlow: intradayFlow, detectTraps: detectTraps,                 // 供 test_engine.js 用（和 test_sessions.py 里的同名用例对应）
     inOpeningHour: inOpeningHour,
+    sessionOf: sessionOf,
   };
 });
