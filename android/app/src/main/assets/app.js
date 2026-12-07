@@ -112,9 +112,19 @@
   /** App 刚回到前台的时刻：头 5 秒不判「行情停更」（第一个请求还没回来，别闪一下） */
   let wakeMs = Date.now();
 
-  /** 此刻有谁的价格要盯：自选、手里登记的单、到价提醒里，有一个品种正在交易就算 */
+  /**
+   * 这一节到点了却没开盘（节假日——时段表按星期算，不认节假日）现在该不该按休市算：返回那一节的开盘时刻，或者 null。
+   * 规矩（上一次的结论 + 这批行情怎么合成）在 sources.notOpenNow；这里只负责把结论存下来当上一次。
+   */
+  function marketNotOpen(now) {
+    if (!st.data) return null;
+    const t = now === undefined ? Date.now() : now;
+    return st.noOpen = S.notOpenNow(st.noOpen, coreList(), st.data.night_close, st.quotes, st.qTs, t);
+  }
+
+  /** 此刻有谁的价格要盯：自选、手里登记的单、到价提醒里，有一个品种正在交易就算。到点没开盘的那一节不算在交易 */
   function watchingActive() {
-    if (!st.data) return false;
+    if (!st.data || marketNotOpen() !== null) return false;
     const night = st.data.night_close;
     for (const s of st.watch) if (S.domesticSessionActive(pfxOf(s), night)) return true;
     for (const p of st.book.open) if (S.domesticSessionActive(pfxOf(p.sym), night)) return true;
@@ -233,9 +243,12 @@
    * 这个品种此刻的盘面状态（sources.sessionState，看它自己的交易时段）："live" 在交易，"closing" 刚收市 5 分钟内，null 休市。
    * 下面各处「缓存多久过期、快照多久重算、失败了多久再试」都按它来（规矩本身写在 sources.cacheStale / retryWait 里，能在 node 里测）。
    * 原来看的是「大盘有没有开盘」：螺纹 23:00 收市后到 02:30 之间，只因为原油还在交易，页面开着就一直按交易中的节奏白算。
+   * 到点却没开盘的那一节（节假日）也按休市算，见 marketNotOpen。
    */
   function sessionOf(sym, now) {
-    return st.data ? S.sessionState(pfxOf(sym), st.data.night_close, now === undefined ? Date.now() : now) : null;
+    const t = now === undefined ? Date.now() : now;
+    const s = st.data ? S.sessionState(pfxOf(sym), st.data.night_close, t) : null;
+    return s !== null && marketNotOpen(t) !== null ? null : s;     // 到点没开盘的那一节（节假日）按休市算
   }
 
   /** 行情里最后一笔成交的时刻。休市之后它就停在收盘那一刻——比它还早的缓存，就是收市之前做的 */
@@ -470,6 +483,14 @@
     const left = h ? h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0")
       : m + ":" + String(sec).padStart(2, "0");
     const el = $("#session");
+    // 按钟点该在交易、可这一节一直没新成交（节假日）：只说看到的事实——不说「今天是节假日」，万一真是交易日那就是行情没跟上
+    const noOpen = marketNotOpen();
+    if (noOpen !== null) {
+      const mins = Math.floor((Date.now() - noOpen) / 60000);
+      el.className = "pill closed";
+      el.textContent = "没见新成交 · 开盘后 " + (mins >= 60 ? Math.floor(mins / 60) + " 小时" + (mins % 60 ? " " + (mins % 60) + " 分" : "") : mins + " 分钟");
+      return;
+    }
     el.className = "pill " + s.state;
     // 「夜盘 21:00 还有 1 小时 18 分 05 秒」太长会被截断，压成「已收盘 · 1:18:05 后夜盘」
     el.textContent = s.label + (t ? " · " + left + " 后" + s.nextLabel.replace(/ [0-9:]+$/, "") : "");
@@ -512,7 +533,7 @@
     const G = window.SzdGuard, c = st.snaps[sym];
     return !!(G && st.data && c && G.staleAnalysis({
       snapTs: c.ts, kFailTs: st.kFail ? st.kFail.ts : 0,
-      active: S.domesticSessionActive(pfxOf(sym), st.data.night_close),
+      active: sessionOf(sym) === "live",
     }));
   }
 

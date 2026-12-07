@@ -246,6 +246,64 @@
     return RETRY[state || "closed"][hadSnap ? 0 : 1];
   }
 
+  /** 刚开盘这几分钟不下「没开盘」的结论：行情慢半拍很正常 */
+  const OPEN_GRACE_MS = 5 * 60000;
+  /** 行情是这么久之内拿到的，才拿它下结论 */
+  const QUOTE_FRESH_MS = 90000;
+
+  /** 某品种此刻所在那一节的开盘时刻（毫秒）；不在交易时段里返回 null。夜盘跨零点的品种，凌晨那一会儿的开盘时刻是前一天 21:00 */
+  function sessionStartMs(prefix, nightClose, nowMs) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    if (!api.domesticSessionActive(prefix, nightClose, now)) return null;
+    const d = bjDate(now);
+    const nm = d.getHours() * 60 + d.getMinutes();
+    const dayStart = now - ((d.getHours() * 60 + d.getMinutes()) * 60 + d.getSeconds()) * 1000 - d.getMilliseconds();
+    const ds = daySessions(prefix);
+    for (let i = 0; i < ds.length; i++) if (nm >= ds[i][0] && nm < ds[i][1]) return dayStart + ds[i][0] * 60000;
+    return nm >= 21 * 60 ? dayStart + 21 * 3600000 : dayStart - 3 * 3600000;
+  }
+
+  /**
+   * 这一节到点了却没开盘。App 的时段表按星期算，不认节假日——元旦、春节那几天它照旧以为在交易：8 秒一刷、屏幕常亮、
+   * 按交易中的节奏重算，顶栏写着「日盘交易中」；节前那天晚上没有夜盘，也会空刷一晚上。不塞一张每年要维护的节假日表，
+   * 看行情自己认：按钟点该在交易，开盘已经超过 OPEN_GRACE_MS，可核心品种里没有一个的行情时间晚于这一节的开盘时刻
+   * （交易日里行情时间每秒都在走；2026-12-07 13:32 实测六个核心品种都是 13:32:35）。
+   * anchors = 核心品种的主连代码（每批行情都带着它们）；quotes = 这一批行情；qOkMs = 这批行情是什么时候拿到的。
+   * 返回没开盘那一节的开盘时刻；null = 不下结论：没有品种在交易时段里 / 刚开盘不满 5 分钟 / 行情不是刚拿的（断网、刚回到前台，
+   * 这种由 app.js 沿用上一次的结论）/ 有一个品种的行情里已经有这一节的新成交 / 行情里缺了某个在交易的品种。
+   */
+  function sessionNotOpen(anchors, nightClose, quotes, qOkMs, nowMs) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    if (!anchors || !anchors.length || !(qOkMs > 0) || now - qOkMs > QUOTE_FRESH_MS) return null;
+    let miss = null;
+    for (let i = 0; i < anchors.length; i++) {
+      const sym = anchors[i];
+      const start = sessionStartMs(String(sym).replace(/\d+$/, ""), nightClose, now);
+      if (start === null) continue;
+      if (now - start < OPEN_GRACE_MS) return null;
+      const q = quotes[sym];
+      const last = q && q.date && q.time ? barLabelMs(q.date + " " + q.time) : null;
+      if (last === null) return null;
+      if (last >= start - 60000) return null;
+      if (miss === null || start < miss) miss = start;
+    }
+    return miss;
+  }
+
+  /**
+   * 把上一次的结论和这一批行情合成现在该用的结论（app.js 每次把返回值存下来当上一次）：
+   *   这批行情能下结论 → 就用它；行情是新拿的、却下不了结论（已经有新成交 / 刚开盘 / 没有品种在交易）→ 上一次的结论作废；
+   *   行情不是刚拿的（断网、刚回到前台）→ 只要还是同一节，沿用上一次的，换了另一节就不沿用。
+   */
+  function notOpenNow(prev, anchors, nightClose, quotes, qOkMs, nowMs) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    const r = sessionNotOpen(anchors, nightClose, quotes, qOkMs, now);
+    if (r !== null) return r;
+    if (qOkMs > 0 && now - qOkMs <= QUOTE_FRESH_MS) return null;
+    const same = prev && anchors.some(s => sessionStartMs(String(s).replace(/\d+$/, ""), nightClose, now) === prev);
+    return same ? prev : null;
+  }
+
   /** 没有夜盘的品种前缀。电脑版的 _NIGHT_CLOSE 表里它们是 null，随 data.json 导出；这里管的是表里没有的情况 */
   const NO_NIGHT = ["IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"];
 
@@ -365,6 +423,11 @@
     dayBarDue: dayBarDue,
     cacheStale: cacheStale,
     retryWait: retryWait,
+    OPEN_GRACE_MS: OPEN_GRACE_MS,
+    QUOTE_FRESH_MS: QUOTE_FRESH_MS,
+    sessionStartMs: sessionStartMs,
+    sessionNotOpen: sessionNotOpen,
+    notOpenNow: notOpenNow,
     dropOffSession: dropOffSession,
     marketSession: marketSession,
   };

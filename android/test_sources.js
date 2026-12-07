@@ -247,6 +247,56 @@ const [NEW, OLD] = S.KLINE_URLS;
     [60000, 10000, 60000, 10000, 300000, 30000]);
   ok("缓存节奏：保质期按品种的盘面状态分；休市的品种收市之前做的缓存要重做一次；今天的日线 bar 没出来时日线重拉、快照 10 分钟重算");
 
+  // ---- 到点没开盘（sessionStartMs / sessionNotOpen）：时段表按星期算、不认节假日，靠「核心品种有没有这一节的新成交」来认
+  const startOf = (p, day, hm) => S.sessionStartMs(p, NC, at(day, hm));
+  assert.deepStrictEqual([startOf("RB", 4, "09:00"), startOf("RB", 4, "10:00"), startOf("RB", 5, "10:00"), startOf("RB", 4, "10:20"), startOf("RB", 4, "13:45"),
+                          startOf("RB", 4, "22:00"), startOf("SC", 5, "00:30"), startOf("SC", 5, "02:29"), startOf("SC", 5, "02:30"),
+                          startOf("T", 4, "14:00"), startOf("IF", 4, "10:00"), startOf("LC", 4, "21:30")],
+                         [at(4, "09:00"), at(4, "09:00"), null, null, at(4, "13:30"), at(4, "21:00"), at(4, "21:00"), at(4, "21:00"), null, at(4, "13:00"), at(4, "09:30"), null]);
+  const ANCH = ["RB0", "MA0", "SC0"], hq = (date, time) => ({ date: date, time: time });
+  const frozen = { RB0: hq("2026-12-04", "15:00:00"), MA0: hq("2026-12-04", "15:00:00"), SC0: hq("2026-12-05", "02:30:00") };   // 周五收盘之后行情就停在这儿
+  const notOpen = (quotes, day, hm, age) => S.sessionNotOpen(ANCH, NC, quotes, age === undefined ? at(day, hm) : at(day, hm) - age, at(day, hm));
+  // 周一 10:00 该在交易：行情时间还在走就没事；都停在上周五 → 没开盘，返回这一节的开盘时刻 09:00
+  const moving = { RB0: hq("2026-12-07", "09:59:00"), MA0: hq("2026-12-07", "09:59:30"), SC0: hq("2026-12-07", "09:59:00") };
+  assert.strictEqual(notOpen(moving, 7, "10:00"), null);
+  assert.strictEqual(notOpen(frozen, 7, "10:00"), at(7, "09:00"));
+  // 刚开盘 5 分钟内不下结论（行情慢半拍）；有一个品种已经有新成交就不算
+  assert.strictEqual(notOpen(frozen, 7, "09:04"), null);
+  assert.strictEqual(notOpen(frozen, 7, "09:05"), at(7, "09:00"));
+  assert.strictEqual(notOpen(Object.assign({}, frozen, { MA0: hq("2026-12-07", "09:30:00") }), 7, "10:00"), null);
+  // 行情不是 90 秒内拿到的（断网、刚回到前台）不下结论；行情里缺了一个在交易的品种也不下
+  assert.strictEqual(notOpen(frozen, 7, "10:00", 91000), null);
+  assert.strictEqual(notOpen(frozen, 7, "10:00", 90000), at(7, "09:00"));
+  const noMA = Object.assign({}, frozen);
+  delete noMA.MA0;
+  assert.strictEqual(notOpen(noMA, 7, "10:00"), null);
+  // 不在交易时段里（午间休市、周六）没有结论；节前那天晚上没有夜盘：21:05 之后认出来，开盘时刻是当天 21:00
+  assert.strictEqual(notOpen(frozen, 7, "12:00"), null);
+  assert.strictEqual(notOpen(frozen, 5, "10:00"), null);
+  const eveFrozen = { RB0: hq("2026-12-07", "15:00:00"), MA0: hq("2026-12-07", "15:00:00"), SC0: hq("2026-12-07", "15:00:00") };
+  assert.strictEqual(notOpen(eveFrozen, 7, "21:04"), null);
+  assert.strictEqual(notOpen(eveFrozen, 7, "21:06"), at(7, "21:00"));
+  // 跨零点：周六 01:10 螺纹、甲醇收了，原油还在交易——原油的行情在走就没事；原油也停着，就是这一晚没开盘，开盘时刻是周五 21:00
+  const nightLive = { RB0: hq("2026-12-04", "23:00:00"), MA0: hq("2026-12-04", "23:00:00"), SC0: hq("2026-12-05", "01:09:00") };
+  assert.strictEqual(notOpen(nightLive, 5, "01:10"), null);
+  const nightFrozen = { RB0: hq("2026-12-04", "15:00:00"), MA0: hq("2026-12-04", "15:00:00"), SC0: hq("2026-12-04", "15:00:00") };
+  assert.strictEqual(notOpen(nightFrozen, 5, "01:10"), at(4, "21:00"));
+  // 开盘前半分钟的那一笔也算开盘后的（行情时间只精确到分钟）
+  assert.strictEqual(notOpen({ RB0: hq("2026-12-04", "20:59:30"), MA0: hq("2026-12-04", "20:59:30"), SC0: hq("2026-12-04", "20:59:30") }, 4, "21:06"), null);
+  assert.strictEqual(S.sessionNotOpen([], NC, frozen, 1, 1), null);                        // 没有核心品种：不下结论
+  assert.strictEqual(S.sessionNotOpen(ANCH, NC, frozen, undefined, at(7, "10:00")), null); // 从没拿到过行情：不下结论
+  // 上一次的结论和这一批行情怎么合成（notOpenNow）：断网时沿用同一节的结论；行情恢复、里面有新成交了就作废
+  // （2026-12-07 内置浏览器里抓到过一次没作废：拨钟两分钟不拉行情，顶栏又变回「没见新成交」）
+  const now2 = (prev, quotes, day, hm, age) => S.notOpenNow(prev, ANCH, NC, quotes, age === undefined ? at(day, hm) : at(day, hm) - age, at(day, hm));
+  const s9 = at(7, "09:00");
+  assert.strictEqual(now2(null, frozen, 7, "10:00"), s9);                     // 下了结论
+  assert.strictEqual(now2(s9, frozen, 7, "10:05", 300000), s9);              // 5 分钟没拿到行情：同一节，沿用
+  assert.strictEqual(now2(s9, moving, 7, "10:06"), null);                    // 行情回来了、有新成交：作废
+  assert.strictEqual(now2(null, moving, 7, "10:08", 120000), null);          // 作废之后再断网，也不会冒出来
+  assert.strictEqual(now2(s9, frozen, 7, "13:36", 300000), null);            // 换了另一节（13:30 那一节）就不沿用：等下一批行情再下结论
+  assert.strictEqual(now2(s9, frozen, 7, "09:03"), null);                    // 刚开盘那 5 分钟：行情是新拿的，不下结论
+  ok("到点没开盘：开盘 5 分钟后核心品种还没有这一节的新成交就按休市算；刚开盘、行情不新、缺行情、不在交易时段里都不下结论；断网沿用、行情回来就作废");
+
   // ---- 剔掉不在交易时段里的 bar。铜连续 2026-12-05 周六凌晨真实的最后几根 + 新浪错标成「下周一 00:00:00」的那一根
   //      （其实是周四 23:59–24:00 的线：开 93630 收 93660 持仓 195620，正好接在 23:59 收 93620 和 00:01 开 93650 之间）
   const bar = (dt, o, h, l, c, v, p) => ({ datetime: dt, open: o, high: h, low: l, close: c, volume: v, position: p });
