@@ -410,7 +410,12 @@
     for (const r of today) {
       const dt = String(r.datetime || "");
       if (dt.length < 16) continue;
-      const key = dt.slice(11, 13) + ":" + (Number(dt.slice(14, 16)) < 30 ? "00" : "30");
+      // 分钟线标的是结束时刻：11:30 那一根走的是 11:29–11:30，算 11:00 起的那一块
+      //（按标签切的话，11:30、15:00、23:00、02:30 各剩最后一根单独成块，方向只看那一分钟，白多出最多 2 次翻转）。
+      // 取余是给跨零点那一根（标 00:00，走的是 23:59–24:00）用的，不然算成 −1 点
+      const t = (Number(dt.slice(11, 13)) * 60 + Number(dt.slice(14, 16)) - 1 + 1440) % 1440;
+      const h = Math.floor(t / 60);
+      const key = (h < 10 ? "0" : "") + h + ":" + (t % 60 < 30 ? "00" : "30");
       if (!blocks.has(key)) blocks.set(key, []);
       blocks.get(key).push(r);
     }
@@ -436,6 +441,16 @@
     let flips = 0;
     for (let i = 1; i < stats.length; i++) if (stats[i].dir !== stats[i - 1].dir) flips++;
     const totalRange = (intra.day_high || 0) - (intra.day_low || 0);
+    // 换向次数 = 块数 − 1。满 4 块才下判断：翻转占到七成以上叫频繁，三成以下叫趋势（每半小时的方向延续得久，不管走了几段），其余适中。
+    // 以前写死「≥ 4 次就是震荡市」——2026-12-08 拿 16 个品种 3 个交易日的真实分钟线回放，日盘走完 45 节里 41 节
+    // 都成了「震荡市」；2 小时夜盘最多 3 次翻转，一节都叫不到。用整数比不用小数，和电脑版算出来一位不差
+    const n = stats.length;
+    let judge = "";
+    if (n >= 4) judge = flips * 10 >= (n - 1) * 7 ? "频繁=震荡市" : flips * 10 <= (n - 1) * 3 ? "少=趋势" : "适中";
+    const parts = [];
+    if (totalRange) parts.push(`${maxR.t} 时段波动最大（${pyStr(maxR.range)}点，占总波幅${fx(maxR.range / totalRange * 100, 0)}%）`);
+    if (judge) parts.push(`方向翻转 ${flips} 次（${judge}）`);
+    else if (flips) parts.push(`方向翻转 ${flips} 次`);
     return {
       blocks: stats,
       best_block: maxR.t,
@@ -443,9 +458,7 @@
       range_pct: totalRange ? pyRound(maxR.range / totalRange * 100, 0) : null,
       heaviest: maxV.t,
       flips: flips,
-      label: (totalRange
-        ? `${maxR.t} 时段波动最大（${pyStr(maxR.range)}点，占总波幅${fx(maxR.range / totalRange * 100, 0)}%）`
-        : "") + (flips ? `；方向翻转 ${flips} 次（${flips >= 4 ? "频繁=震荡市" : "适中"}）` : ""),
+      label: parts.join("；"),
     };
   }
 

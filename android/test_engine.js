@@ -115,7 +115,7 @@ const flatIR = run("2026-12-07 09:01", 30, 100, 100.2, 99.9, 100);              
 const dayDip = flatIR.concat(run("2026-12-07 09:31", 10, 100, 100.2, 99.5, 99.6), run("2026-12-07 09:41", 20, 99.6, 100.1, 99.5, 100));
 got = E.intradayFlow(nightWide.concat(dayDip));
 assert.deepStrictEqual([got.day_high, got.day_low, got.vwap, got.pos_pct], [100.2, 94, 96.64, 96.8]);   // 当日高低、均价、分位按交易日
-assert.deepStrictEqual(got.rhythm.blocks.map(b => b.t), ["09:00", "09:30", "10:00"]);                      // 时段节奏只看日盘这一节
+assert.deepStrictEqual(got.rhythm.blocks.map(b => b.t), ["09:00", "09:30"]);                           // 时段节奏只看日盘这一节（10:00 那一根归 09:30 那一块）
 const fbd = E.detectTraps(nightWide.concat(dayDip), ts, cap, {}, "观察期").filter(t => t.type === "fake_break_down");
 assert.strictEqual(fbd.length, 1);
 assert.strictEqual(fbd[0].evidence, "日内低点 99.5 曾跌破开盘区间下沿 99.9，现价已收回区间内（100）");                      // 和周五夜盘的 94 无关
@@ -129,4 +129,43 @@ assert.ok(hasTail(run("2026-12-07 13:31", 30, 100, 101, 99.9, 101).concat(run("2
 assert.ok(!hasTail(run("2026-12-04 21:01", 30, 100, 101, 99.9, 101).concat(run("2026-12-04 21:31", 15, 101, 101.1, 100.8, 101), run("2026-12-04 21:46", 15, 101, 101.1, 100.3, 100.4))));
 ok("日盘里两套窗口：当日高低 / 均价 / 分位按交易日（连着前一段夜盘），时段节奏 / 陷阱 / V 反看当前这一节；尾盘反向只在日盘的最后 45 分钟");
 
-console.log("引擎「今天」的口径全部通过（5 组）");
+// ---- 时段节奏的切块和判断（和 test_rhythm_judgement 对应）
+// 分钟线标的是结束时刻，按起点切：每块开盘 100，按 dirs 给的方向收在 101 / 99
+const DAY_BLOCKS = [["09:01", 30], ["09:31", 30], ["10:01", 15], ["10:31", 30], ["11:01", 30], ["13:31", 30], ["14:01", 30], ["14:31", 30]];
+const NIGHT_BLOCKS = [["21:01", 30], ["21:31", 30], ["22:01", 30], ["22:31", 30]];
+const swings = (day, blocks, dirs) => [].concat(...blocks.map(([start, n], i) => {
+  const close = 100 + dirs[i];
+  return run(`${day} ${start}`, n, 100, Math.max(100, close) + 0.5, Math.min(100, close) - 0.5, close, 10);
+}));
+const rhythmOf = rows => E.intradayFlow(rows).rhythm;
+const rhythmLabel = rows => (rhythmOf(rows) || {}).label || "";
+
+let rh = rhythmOf(swings("2026-12-07", DAY_BLOCKS, [1, -1, 1, -1, 1, -1, 1, -1]));
+assert.deepStrictEqual(rh.blocks.map(b => b.t), ["09:00", "09:30", "10:00", "10:30", "11:00", "13:30", "14:00", "14:30"]);   // 11:30、15:00 那一根不单独成块
+assert.strictEqual(rh.flips, 7);
+assert.ok(rh.label.endsWith("方向翻转 7 次（频繁=震荡市）"));
+[[[1, 1, 1, 1, 1, 1, 1, 1], "方向翻转 0 次（少=趋势）"],
+ [[1, 1, -1, -1, -1, 1, 1, 1], "方向翻转 2 次（少=趋势）"],       // 2/7
+ [[1, 1, -1, -1, -1, 1, 1, -1], "方向翻转 3 次（适中）"],
+ [[1, -1, 1, -1, 1, 1, 1, 1], "方向翻转 4 次（适中）"],           // 4/7：老规矩到这儿就叫震荡市了
+ [[1, -1, 1, -1, 1, 1, 1, -1], "方向翻转 5 次（频繁=震荡市）"],   // 5/7
+].forEach(([dirs, want]) => assert.ok(rhythmLabel(swings("2026-12-07", DAY_BLOCKS, dirs)).endsWith("；" + want), dirs.join("") + " → " + rhythmLabel(swings("2026-12-07", DAY_BLOCKS, dirs))));
+
+rh = rhythmOf(swings("2026-12-04", NIGHT_BLOCKS, [1, -1, 1, -1]));
+assert.deepStrictEqual(rh.blocks.map(b => b.t), ["21:00", "21:30", "22:00", "22:30"]);                    // 23:00 那一根不单独成块
+assert.strictEqual(rh.flips, 3);                                                                          // 老规矩最多 3 次，叫不到震荡市
+assert.ok(rh.label.endsWith("方向翻转 3 次（频繁=震荡市）"));
+assert.ok(rhythmLabel(swings("2026-12-04", NIGHT_BLOCKS, [1, 1, 1, 1])).endsWith("方向翻转 0 次（少=趋势）"));
+assert.ok(rhythmLabel(swings("2026-12-04", NIGHT_BLOCKS, [1, -1, 1, 1])).endsWith("方向翻转 2 次（适中）"));
+assert.ok(rhythmLabel(swings("2026-12-04", NIGHT_BLOCKS.slice(0, 3), [1, -1, 1])).endsWith("方向翻转 2 次"));   // 不满 4 块：只记次数，不下判断
+assert.ok(!rhythmLabel(swings("2026-12-04", NIGHT_BLOCKS.slice(0, 3), [1, 1, 1])).includes("方向翻转"));
+
+// 跨零点的夜盘 11 块：标 00:00 那一根（走的是 23:59–24:00）归 23:30 那一块
+const CROSS_A = [["21:01", 30], ["21:31", 30], ["22:01", 30], ["22:31", 30], ["23:01", 30], ["23:31", 30]];
+const CROSS_B = [["00:01", 30], ["00:31", 30], ["01:01", 30], ["01:31", 30], ["02:01", 30]];
+rh = rhythmOf(swings("2026-12-07", CROSS_A, [1, -1, 1, -1, 1, 1]).concat(swings("2026-12-08", CROSS_B, [1, 1, 1, 1, 1])));
+assert.deepStrictEqual([rh.blocks.length, rh.blocks[10].t, rh.flips], [11, "02:00", 4]);
+assert.ok(rh.label.endsWith("方向翻转 4 次（适中）"));
+ok("时段节奏：按块的起点切（每个半点的最后一根、跨零点那一根都归前一块）；满 4 块才下判断——翻转过七成是震荡市、不到三成是趋势，不再写死 4 次");
+
+console.log("引擎「今天」的口径全部通过（6 组）");

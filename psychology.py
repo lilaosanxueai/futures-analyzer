@@ -599,7 +599,11 @@ def _session_rhythm(today: list[dict], intra: dict) -> Optional[dict]:
     for r in today:
         dt = str(r.get("datetime", ""))
         if len(dt) >= 16:
-            key = dt[11:13] + ":" + ("00" if int(dt[14:16]) < 30 else "30")
+            # 分钟线标的是结束时刻：11:30 那一根走的是 11:29–11:30，算 11:00 起的那一块
+            #（按标签切的话，11:30、15:00、23:00、02:30 各剩最后一根单独成块，方向只看那一分钟，白多出最多 2 次翻转）。
+            # 取余是给跨零点那一根（标 00:00，走的是 23:59–24:00）用的，不然算成 −1 点
+            t = (int(dt[11:13]) * 60 + int(dt[14:16]) - 1) % 1440
+            key = f"{t // 60:02d}:" + ("00" if t % 60 < 30 else "30")
             blocks.setdefault(key, []).append(r)
     if not blocks:
         return None
@@ -619,6 +623,20 @@ def _session_rhythm(today: list[dict], intra: dict) -> Optional[dict]:
     max_vol = max(block_stats, key=lambda b: b["vol"])
     flips = sum(1 for i in range(1, len(block_stats)) if block_stats[i]["dir"] != block_stats[i - 1]["dir"])
     total_range = intra.get("day_high", 0) - intra.get("day_low", 0)
+    # 换向次数 = 块数 − 1。满 4 块才下判断：翻转占到七成以上叫频繁，三成以下叫趋势（每半小时的方向延续得久，不管走了几段），其余适中。
+    # 以前写死「≥ 4 次就是震荡市」——2026-12-08 拿 16 个品种 3 个交易日的真实分钟线回放，日盘走完 45 节里 41 节
+    # 都成了「震荡市」；2 小时夜盘最多 3 次翻转，一节都叫不到。用整数比不用小数，安卓那边算出来一位不差
+    n = len(block_stats)
+    judge = None
+    if n >= 4:
+        judge = "频繁=震荡市" if flips * 10 >= (n - 1) * 7 else "少=趋势" if flips * 10 <= (n - 1) * 3 else "适中"
+    parts = []
+    if total_range:
+        parts.append(f"{max_rng['t']} 时段波动最大（{max_rng['range']}点，占总波幅{max_rng['range'] / total_range * 100:.0f}%）")
+    if judge:
+        parts.append(f"方向翻转 {flips} 次（{judge}）")
+    elif flips:
+        parts.append(f"方向翻转 {flips} 次")
     return {
         "blocks": block_stats,
         "best_block": max_rng["t"],
@@ -626,10 +644,7 @@ def _session_rhythm(today: list[dict], intra: dict) -> Optional[dict]:
         "range_pct": round(max_rng["range"] / total_range * 100, 0) if total_range else None,
         "heaviest": max_vol["t"],
         "flips": flips,
-        "label": (
-            f"{max_rng['t']} 时段波动最大（{max_rng['range']}点，占总波幅{max_rng['range'] / total_range * 100:.0f}%）"
-            if total_range else ""
-        ) + (f"；方向翻转 {flips} 次（{'频繁=震荡市' if flips >= 4 else '适中'}）" if flips else ""),
+        "label": "；".join(parts),
     }
 
 

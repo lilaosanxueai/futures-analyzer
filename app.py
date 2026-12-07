@@ -2713,19 +2713,26 @@ def _market_session(now: Optional[datetime] = None) -> dict:
                 "next_ts": int(next_dt.timestamp() * 1000),
                 "countdown_s": max(0, int((next_dt - now).total_seconds()))}
 
-    if wd == 5 or wd == 6:                       # 周末 → 周一 09:00
+    # 夜盘零点前后的尾巴：23 点以后金属到 01:00、黄金白银原油到 02:30 还在走；周五夜盘归下周一的交易日，周六凌晨照走。
+    # 以前一到 23 点、过了 01 点就写「休市」，那几个小时里黄金、原油明明还在走
+    #（2026-12-08 周二 01:31 看原油实盘，安卓顶栏写着「凌晨休市」，电脑版同一套逻辑）
+    after_trading_night = 1 <= wd <= 5              # 周二到周六的凌晨，接着前一个交易日的夜盘
+    if h >= 23 or h < 3:
+        if (h < 1 and after_trading_night) or (h >= 23 and wd <= 4):
+            return _pack("night", "夜盘跨零点", _next(1 if h >= 23 else 0, 1, 0), "夜盘收盘 01:00")
+        if after_trading_night and (h < 2 or (h == 2 and m < 30)):
+            return _pack("night", "夜盘后半段", _next(0, 2, 30), "夜盘收盘 02:30")
+        if wd == 5 or wd == 6:                      # 周六 02:30 以后、周日
+            return _pack("closed", "周末休市", _next(2 if wd == 5 else 1, 9, 0), "周一日盘 09:00")
+        if after_trading_night:
+            return _pack("closed", "凌晨休市", _next(0, 9, 0), "日盘 09:00")
+        return _pack("closed", "隔夜休市", _next(0, 9, 0), "日盘 09:00")     # 周一凌晨
+    if wd == 5 or wd == 6:                          # 周末 → 周一 09:00
         days = 7 - wd if wd == 5 else 1
         return _pack("closed", "周末休市", _next(days, 9, 0), "周一日盘 09:00")
-    if wd == 4 and h >= 23:                      # 周五深夜（夜盘已收）→ 周一
-        return _pack("closed", "周末休市", _next(3, 9, 0), "周一日盘 09:00")
-    if h >= 23 or h < 3:                         # 夜盘尾段（23点后）与跨零点段（0-3点）
-        if h < 1 and 1 <= wd <= 5:
-            # 跨零点夜盘：周二~周六凌晨 = 前一交易日晚盘延续（原油/贵金属至 01:00/02:30）
-            return _pack("night", "夜盘跨零点", _next(0, 1, 0), "夜盘收盘 01:00")
-        if h < 3 and 1 <= wd <= 5:
-            return _pack("closed", "凌晨休市", _next(0, 9, 0), "日盘 09:00")
-        return _pack("closed", "隔夜休市", _next(1, 9, 0) if h >= 23 else _next(0, 9, 0), "日盘 09:00")
-    if h >= 21:                                  # 夜盘
+    if h >= 21:                                     # 夜盘
+        if wd == 4:                                 # 周五夜里：下一节是下周一的日盘
+            return _pack("night", "夜盘交易中", _next(3, 9, 0), "周一日盘 09:00")
         return _pack("night", "夜盘交易中", _next(1, 9, 0), "日盘 09:00")
     if h < 9:                                    # 盘前
         return _pack("closed", "盘前", _next(0, 9, 0), "日盘 09:00")

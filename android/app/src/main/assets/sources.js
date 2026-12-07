@@ -384,14 +384,19 @@
       return x.getTime() - d.getTime();
     };
     const pack = (state, label, ms, nextLabel) => ({ state: state, label: label, nextLabel: nextLabel, countdown_s: Math.max(0, Math.floor(ms / 1000)) });
-    if (wd === 5 || wd === 6) return pack("closed", "周末休市", until(wd === 5 ? 2 : 1, 9, 0), "周一日盘 09:00");
-    if (wd === 4 && h >= 23) return pack("closed", "周末休市", until(3, 9, 0), "周一日盘 09:00");
+    // 夜盘零点前后的尾巴：23 点以后金属到 01:00、黄金白银原油到 02:30 还在走；周五夜盘归下周一的交易日，周六凌晨照走。
+    // 以前一到 23 点、过了 01 点就写「休市」，那几个小时里黄金、原油明明还在走
+    //（2026-12-08 周二 01:31 在内置浏览器里看原油实盘，顶栏写着「凌晨休市」）
+    const afterTradingNight = wd >= 1 && wd <= 5;                   // 周二到周六的凌晨，接着前一个交易日的夜盘
     if (h >= 23 || h < 3) {
-      if (h < 1 && wd >= 1 && wd <= 5) return pack("night", "夜盘跨零点", until(0, 1, 0), "夜盘收盘 01:00");
-      if (h < 3 && wd >= 1 && wd <= 5) return pack("closed", "凌晨休市", until(0, 9, 0), "日盘 09:00");
-      return pack("closed", "隔夜休市", until(h >= 23 ? 1 : 0, 9, 0), "日盘 09:00");
+      if ((h < 1 && afterTradingNight) || (h >= 23 && wd <= 4)) return pack("night", "夜盘跨零点", until(h >= 23 ? 1 : 0, 1, 0), "夜盘收盘 01:00");
+      if (afterTradingNight && (h < 2 || (h === 2 && m < 30))) return pack("night", "夜盘后半段", until(0, 2, 30), "夜盘收盘 02:30");
+      if (wd === 5 || wd === 6) return pack("closed", "周末休市", until(wd === 5 ? 2 : 1, 9, 0), "周一日盘 09:00");   // 周六 02:30 以后、周日
+      if (afterTradingNight) return pack("closed", "凌晨休市", until(0, 9, 0), "日盘 09:00");
+      return pack("closed", "隔夜休市", until(0, 9, 0), "日盘 09:00");                                              // 周一凌晨
     }
-    if (h >= 21) return pack("night", "夜盘交易中", until(1, 9, 0), "日盘 09:00");
+    if (wd === 5 || wd === 6) return pack("closed", "周末休市", until(wd === 5 ? 2 : 1, 9, 0), "周一日盘 09:00");
+    if (h >= 21) return wd === 4 ? pack("night", "夜盘交易中", until(3, 9, 0), "周一日盘 09:00") : pack("night", "夜盘交易中", until(1, 9, 0), "日盘 09:00");
     if (h < 9) return pack("closed", "盘前", until(0, 9, 0), "日盘 09:00");
     if (h === 9 || (h === 10 && m < 15)) return pack("day", "日盘交易中", until(0, 10, 15), "小节休息 10:15");
     if (h === 10 && m < 30) return pack("break", "小节休息", until(0, 10, 30), "日盘 10:30");

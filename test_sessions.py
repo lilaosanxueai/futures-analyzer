@@ -351,7 +351,7 @@ def test_two_windows() -> None:
     got = psy.intraday_flow(night + day)
     check(got["day_high"] == 100.2 and got["day_low"] == 94, f"当日高低按交易日算，连着周五夜盘：{got['day_high']} / {got['day_low']}")
     check(got["vwap"] == 96.64 and got["pos_pct"] == 96.8, f"均价、分位也按交易日：{got['vwap']} / {got['pos_pct']}")
-    check([b["t"] for b in got["rhythm"]["blocks"]] == ["09:00", "09:30", "10:00"], f"时段节奏只看日盘这一节（10:00 那一根自己算一块）：{[b['t'] for b in got['rhythm']['blocks']]}")
+    check([b["t"] for b in got["rhythm"]["blocks"]] == ["09:00", "09:30"], f"时段节奏只看日盘这一节（10:00 那一根走的是 09:59–10:00，归 09:30 那一块）：{[b['t'] for b in got['rhythm']['blocks']]}")
 
     fbd = [t["evidence"] for t in psy.detect_traps(night + day, {"last": 100.0}, {"oi_pct": None}, {}, "观察期") if t["type"] == "fake_break_down"]
     check(len(fbd) == 1 and "日内低点 99.5 曾跌破开盘区间下沿 99.9" in fbd[0], f"陷阱看的是日盘这一节：早盘跌破 99.5 后收回，和周五夜盘的 94 无关：{fbd}")
@@ -367,6 +367,99 @@ def test_two_windows() -> None:
     check("tail_reversal" not in _trap_kinds(_run("2026-12-04 21:01", 30, 100, 101, 99.9, 101)
                                              + _run("2026-12-04 21:31", 15, 101, 101.1, 100.8, 101) + _run("2026-12-04 21:46", 15, 101, 101.1, 100.3, 100.4)),
           "同样的形态放在夜盘 22:00 不触发：这条只验证过日盘的最后 45 分钟（以前按字符串比较，21:40 以后都算）")
+
+
+# 各节 30 分钟块的（起点，块长）。分钟线标的是结束时刻，所以第一根标 09:01 / 21:01
+_DAY_BLOCKS = (("09:01", 30), ("09:31", 30), ("10:01", 15), ("10:31", 30), ("11:01", 30), ("13:31", 30), ("14:01", 30), ("14:31", 30))
+_NIGHT_BLOCKS = (("21:01", 30), ("21:31", 30), ("22:01", 30), ("22:31", 30))
+
+
+def _swings(day: str, blocks: tuple, dirs: list[int]) -> list[dict]:
+    """按块造一段行情：每块开盘 100，按 dirs 给的方向收在 101（1）或 99（-1），高低包住开收"""
+    rows: list[dict] = []
+    for (start, n), d in zip(blocks, dirs):
+        close = 100 + d
+        rows += _run(f"{day} {start}", n, 100, max(100, close) + 0.5, min(100, close) - 0.5, close, 10)
+    return rows
+
+
+def _rhythm_label(rows: list[dict]) -> str:
+    return (psy.intraday_flow(rows)["rhythm"] or {}).get("label", "")
+
+
+def test_rhythm_judgement() -> None:
+    """时段节奏按块的起点切；「频繁 = 震荡市」不再写死「翻转 ≥ 4 次」。
+    2026-12-08 拿 16 个品种 3 个交易日的真实分钟线回放：按老规矩，日盘走完 45 节里 41 节成了「震荡市」，
+    2 小时夜盘最多 3 次翻转、一节都叫不到；改完日盘是震荡 13 / 趋势 7 / 适中 25，2 小时夜盘震荡 2 / 趋势 5 / 适中 32"""
+    day = "2026-12-07"
+    got = psy.intraday_flow(_swings(day, _DAY_BLOCKS, [1, -1, 1, -1, 1, -1, 1, -1]))["rhythm"]
+    check([b["t"] for b in got["blocks"]] == ["09:00", "09:30", "10:00", "10:30", "11:00", "13:30", "14:00", "14:30"],
+          f"日盘是 8 块：11:30、15:00 那最后一根并进前一块，不单独成块：{[b['t'] for b in got['blocks']]}")
+    check(got["flips"] == 7 and got["label"].endswith("方向翻转 7 次（频繁=震荡市）"), f"8 块换向 7 次全翻：{got['label']}")
+
+    head = "09:00 时段波动最大"
+    for dirs, flips, want in (
+        ([1, 1, 1, 1, 1, 1, 1, 1], 0, "方向翻转 0 次（少=趋势）"),
+        ([1, 1, -1, -1, -1, 1, 1, 1], 2, "方向翻转 2 次（少=趋势）"),      # 2/7，不到三成
+        ([1, 1, -1, -1, -1, 1, 1, -1], 3, "方向翻转 3 次（适中）"),
+        ([1, -1, 1, -1, 1, 1, 1, 1], 4, "方向翻转 4 次（适中）"),          # 4/7：老规矩到这儿就叫震荡市了
+        ([1, -1, 1, -1, 1, 1, 1, -1], 5, "方向翻转 5 次（频繁=震荡市）"),  # 5/7，过七成
+    ):
+        label = _rhythm_label(_swings(day, _DAY_BLOCKS, dirs))
+        check(label.startswith(head) and label.endswith(f"；{want}"), f"日盘 {dirs}：{label}")
+
+    night = "2026-12-04"
+    head = "21:00 时段波动最大"
+    got = psy.intraday_flow(_swings(night, _NIGHT_BLOCKS, [1, -1, 1, -1]))["rhythm"]
+    check([b["t"] for b in got["blocks"]] == ["21:00", "21:30", "22:00", "22:30"], f"2 小时夜盘是 4 块，23:00 那一根不单独成块：{[b['t'] for b in got['blocks']]}")
+    check(got["flips"] == 3 and got["label"] == f"{head}（2.0点，占总波幅67%）；方向翻转 3 次（频繁=震荡市）", f"夜盘 4 块全翻也叫震荡市了（老规矩最多 3 次，叫不到）：{got['label']}")
+    check(_rhythm_label(_swings(night, _NIGHT_BLOCKS, [1, 1, 1, 1])).endswith("；方向翻转 0 次（少=趋势）"), "夜盘 4 块同向：趋势（老规矩一句不提）")
+    check(_rhythm_label(_swings(night, _NIGHT_BLOCKS, [1, -1, 1, 1])) == f"{head}（2.0点，占总波幅67%）；方向翻转 2 次（适中）", "夜盘 4 块翻 2 次：适中")
+
+    # 不满 4 块：3 次换向里翻 2 次就是一大半，说不上频繁还是少，只记次数
+    check(_rhythm_label(_swings(night, _NIGHT_BLOCKS[:3], [1, -1, 1])) == f"{head}（2.0点，占总波幅67%）；方向翻转 2 次", "3 块只记次数，不下判断")
+    check(_rhythm_label(_swings(night, _NIGHT_BLOCKS[:3], [1, 1, 1])) == f"{head}（2.0点，占总波幅100%）", "3 块没翻过：照旧不提")
+
+    # 跨零点的夜盘：11 块，换向 10 次。翻 4 次是常态（真实数据里三个跨零点夜盘翻 4–5 次，老规矩都叫成了震荡市）
+    crossing = (("21:01", 30), ("21:31", 30), ("22:01", 30), ("22:31", 30), ("23:01", 30), ("23:31", 30)), \
+        (("00:01", 30), ("00:31", 30), ("01:01", 30), ("01:31", 30), ("02:01", 30))
+    rows = _swings("2026-12-07", crossing[0], [1, -1, 1, -1, 1, 1]) + _swings("2026-12-08", crossing[1], [1, 1, 1, 1, 1])
+    got = psy.intraday_flow(rows)["rhythm"]
+    check(got["blocks"][-1]["t"] == "02:00" and len(got["blocks"]) == 11 and got["flips"] == 4, f"跨零点 11 块、翻 4 次：{[b['t'] for b in got['blocks']]} {got['flips']}")
+    check(got["label"].endswith("方向翻转 4 次（适中）"), f"11 块翻 4 次是适中：{got['label']}")
+
+
+def test_market_session_banner() -> None:
+    """顶栏的时段提示（和安卓 sources.js 的 marketSession 同一套钟点，和 test_sources.js 里的 BANNER 对应）。
+    以前一到 23 点就写「隔夜休市」、过了 01 点写「凌晨休市」、周五 23 点以后写「周末休市」——那几个小时里金属、黄金、白银、原油还在走
+    （2026-12-08 周二 01:31 原油实盘走得好好的，安卓顶栏写着「凌晨休市」，电脑版是同一套逻辑）"""
+    import app
+    from datetime import datetime
+
+    banner = (
+        ("2026-12-07 21:30:00", "night", "夜盘交易中", "日盘 09:00", 41400),
+        ("2026-12-07 23:30:00", "night", "夜盘跨零点", "夜盘收盘 01:00", 5400),     # 周一 23 点半：金属、黄金白银原油还在走
+        ("2026-12-08 00:30:00", "night", "夜盘跨零点", "夜盘收盘 01:00", 1800),
+        ("2026-12-08 01:31:00", "night", "夜盘后半段", "夜盘收盘 02:30", 3540),     # 黄金、白银、原油到 02:30
+        ("2026-12-08 02:29:00", "night", "夜盘后半段", "夜盘收盘 02:30", 60),
+        ("2026-12-08 02:30:00", "closed", "凌晨休市", "日盘 09:00", 23400),
+        ("2026-12-07 02:30:00", "closed", "隔夜休市", "日盘 09:00", 23400),         # 周一凌晨没有夜盘
+        ("2026-12-11 22:00:00", "night", "夜盘交易中", "周一日盘 09:00", 212400),   # 周五夜里：下一节是下周一的日盘
+        ("2026-12-11 23:30:00", "night", "夜盘跨零点", "夜盘收盘 01:00", 5400),
+        ("2026-12-12 00:30:00", "night", "夜盘跨零点", "夜盘收盘 01:00", 1800),     # 周六凌晨：周五夜盘归下周一的交易日，照走
+        ("2026-12-12 01:31:00", "night", "夜盘后半段", "夜盘收盘 02:30", 3540),
+        ("2026-12-12 02:30:00", "closed", "周末休市", "周一日盘 09:00", 196200),
+        ("2026-12-12 10:00:00", "closed", "周末休市", "周一日盘 09:00", 169200),
+        ("2026-12-13 10:00:00", "closed", "周末休市", "周一日盘 09:00", 82800),
+        ("2026-12-08 09:30:00", "day", "日盘交易中", "小节休息 10:15", 2700),
+        ("2026-12-08 10:20:00", "break", "小节休息", "日盘 10:30", 600),
+        ("2026-12-08 12:00:00", "break", "午间休市", "日盘 13:30", 5400),
+        ("2026-12-08 16:00:00", "closed", "已收盘", "夜盘 21:00", 18000),
+    )
+    for t, state, label, next_label, left in banner:
+        got = app._market_session(datetime.strptime(t, "%Y-%m-%d %H:%M:%S"))
+        check((got["state"], got["label"], got["next_label"], got["countdown_s"]) == (state, label, next_label, left),
+              f"{t}：{got['label']} · {got['countdown_s']} 秒后 {got['next_label']}")
 
 
 def test_get_minute_filters() -> None:
