@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import re
+from datetime import date, timedelta
 from typing import Optional
 
 
@@ -22,6 +24,34 @@ def _f(v) -> Optional[float]:
         return f if f == f else None  # NaN -> None
     except (TypeError, ValueError):
         return None
+
+
+def _minute_trading_day(dt) -> str:
+    """分钟线标签（"2026-12-04 21:01:00"，北京时间、这一分钟的结束时刻）→ 它属于哪个交易日（"2026-12-07"）。
+    和 app._trading_day 同口径：晚上 20:00 起归下一个自然日，周五夜盘、周六凌晨归下周一。
+    新浪的标签是日历时间：周五 21:00 以后的线标周五、零点以后的线标周六，其实是同一个交易日。
+    认不出日期的照旧拿标签的前 10 位当键。"""
+    s = str(dt or "")
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", s[:10])
+    if not m:
+        return s[:10]
+    try:
+        d = date(int(m[1]), int(m[2]), int(m[3]))
+    except ValueError:
+        return s[:10]
+    if s[11:16] >= "20:00":
+        d += timedelta(days=1)
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    return d.isoformat()
+
+
+def _in_opening_hour(t: str) -> bool:
+    """钟点在不在「刚开盘的第一个小时」里：日盘 9 点那一个小时、夜盘 21 点那一个小时。这一小时里的高低点是开盘区间，
+    不算「打穿前低 / 前高」。以前只按 >= "10:00" 判：夜盘刚开盘那一小时算不进去，跨零点的品种零点以后的高地点又被整段漏掉。"""
+    if t >= "21:00":
+        return t < "22:00"
+    return "03:00" <= t < "10:00"
 
 
 # ---------------------------------------------------------------- 行情阶段剧本库
@@ -472,8 +502,10 @@ def intraday_flow(minute: list[dict]) -> dict:
     rows = [r for r in minute if _f(r.get("close"))]
     if len(rows) < 20:
         return out
-    day = rows[-1].get("datetime", "")[:10]
-    today = [r for r in rows if str(r.get("datetime", "")).startswith(day)]
+    # 「今天」按交易日取（夜盘归次日、跨零点不换日），和分时图、行情里的当日高低同一个口径。
+    # 按日历日取的话：晚上把走完的日盘算进「今天」，跨零点的品种零点以后又把 21 点以后的那一段丢掉
+    day = _minute_trading_day(rows[-1].get("datetime"))
+    today = [r for r in rows if _minute_trading_day(r.get("datetime")) == day]
     if len(today) < 5:
         today = rows[-240:]
     last = float(rows[-1]["close"])
@@ -553,7 +585,9 @@ def _session_rhythm(today: list[dict], intra: dict) -> Optional[dict]:
     if not blocks:
         return None
     block_stats = []
-    for key, rs in sorted(blocks.items()):
+    # 按交易日里的先后排：跨零点的夜盘，21 点那几块在最前、零点以后的接着、日盘在后
+    #（按钟点字符串排会把 21 点的块甩到最后，「方向翻转」的次数会数错）
+    for key, rs in sorted(blocks.items(), key=lambda kv: int(kv[0][:2]) - 24 if int(kv[0][:2]) >= 20 else int(kv[0][:2])):
         if not rs:
             continue
         rng = max(float(r.get("high") or r["close"]) for r in rs) - min(float(r.get("low") or r["close"]) for r in rs)
@@ -599,10 +633,11 @@ def _intraday_pattern(today: list[dict], intra: dict, last: float) -> Optional[d
             out.update({"tag": "V-reversal",
                         "evidence": f"开盘 {open_price} → 低点 {day_lo}（跌 {drop:.0f} 点）→ 现价 {last}（反弹 {(bounce / drop * 100):.0f}%）",
                         "action": "V 反确认需站上 VWAP；未上 VWAP 的反弹=空头回补陷阱"})
-    # 开盘驱动：前 30 分钟贡献了 >60% 波幅
+    # 开盘驱动：早盘 9 点 / 10 点那半小时贡献了大部分波幅。「早盘」只认 8–10 点的块——
+    # 跨零点的夜盘零点以后也有「00:00 / 01:00 / 02:00」这样的块名，那不是早盘
     rhythm = intra.get("rhythm") or {}
     if not out["tag"] and rhythm.get("best_block") and str(rhythm.get("best_block", "")).endswith("00") \
-            and int(str(rhythm.get("best_block", "00:00"))[:2]) <= 10:
+            and 8 <= int(str(rhythm.get("best_block", "00:00"))[:2]) <= 10:
         out.update({"tag": "Open-Drive",
                     "evidence": f"早盘 {rhythm.get('best_block')} 贡献 {rhythm.get('range_pct', 0):.0f}% 波幅",
                     "action": "开盘驱动日：全天方向大概率早盘已定，午后多为回抽确认"})
@@ -612,12 +647,13 @@ def _intraday_pattern(today: list[dict], intra: dict, last: float) -> Optional[d
         out.update({"tag": "VWAP-Fade",
                     "evidence": f"现价 {last} 贴 VWAP {vwap}（偏离 {intra['vwap_dev']:+.2f}%）但 15 分钟动能 {intra['chg15m']:+.2f}% 反向",
                     "action": "VWAP 衰减模式：反复触碰不破=中枢吸/抛，突破方向即日内主方向"})
-    # 尾盘异动：最后 30 分钟有异常量能或方向
+    # 尾盘异动：最后 30 分钟的每分钟均量到了之前每分钟均量的 2.5 倍以上。
+    # 以前拿最后 30 根的总量去比每分钟均量——正常也有 30 倍，2026-12-08 拿黄金真实的分钟线回放，7 个时刻里 6 个都挂着这一条
     if not out["tag"] and len(today) >= 30:
         tail = today[-30:]
         tail_vol = sum(float(r.get("volume") or 0) for r in tail)
         body_vol = sum(float(r.get("volume") or 0) for r in today[:-30])
-        if body_vol > 0 and tail_vol / (body_vol / max(1, len(today) - 30)) > 2.5:
+        if body_vol > 0 and tail_vol / len(tail) / (body_vol / max(1, len(today) - 30)) > 2.5:
             direction = "拉升" if float(tail[-1]["close"]) > float(tail[0]["open"]) else "下杀"
             out.update({"tag": "Late-Spike",
                         "evidence": f"尾盘 30 分钟量能达日均 2.5× 以上，方向{direction}",
@@ -713,13 +749,15 @@ def detect_traps(minute: list, ts: dict, cap: dict, intra: dict, regime_key: str
 
     last = ts.get("last")
     if rows:
-        day = str(rows[-1].get("datetime", ""))[:10]
-        today = [r for r in rows if str(r.get("datetime", "")).startswith(day)]
+        day = _minute_trading_day(rows[-1].get("datetime"))
+        today = [r for r in rows if _minute_trading_day(r.get("datetime")) == day]
+        # 陷阱判定统一用日内最新成交价（ts.last 是日线收盘，与分钟线口径不一致）。
+        # 放在「今天满 30 根」的外面：刚开盘那半小时今天还不到 30 根，整数关口那一项以前拿的是日线收盘价
+        if today and last:
+            last = float(today[-1]["close"]) or last
         if len(today) >= 30 and last:
             now_t = str(today[-1].get("datetime", ""))[11:16]
             closes = [float(r["close"]) for r in today]
-            # 陷阱判定统一用日内最新成交价（ts.last 是日线收盘，与分钟线口径不一致）
-            last = float(today[-1]["close"]) or last
             day_high = max(float(r["high"] or r["close"]) for r in today)
             day_low = min(float(r["low"] or r["close"]) for r in today)
             hi_i = max(range(len(today)), key=lambda i: float(today[i]["high"] or today[i]["close"]))
@@ -736,12 +774,12 @@ def detect_traps(minute: list, ts: dict, cap: dict, intra: dict, regime_key: str
                 v_now = float(today[idx].get("volume") or 0)
                 return vols and v_now > (sum(vols) / len(vols)) * ratio
 
-            # T1 扫损：日内前低/前高被放量打穿后快速收回（止损被一笔收割）
-            if lo_t >= "10:00" and (last / day_low - 1) * 100 >= 0.35 and _vol_spike(lo_i):
+            # T1 扫损：日内前低/前高被放量打穿后快速收回（止损被一笔收割）。刚开盘第一个小时里的高低点是开盘区间，不算
+            if not _in_opening_hour(lo_t) and (last / day_low - 1) * 100 >= 0.35 and _vol_spike(lo_i):
                 _add("sweep_low",
                      f"{lo_t} 放量打穿 {day_low:g} 后收回，现价 {last:g}（低点距开盘 -{(1 - day_low / opens) * 100:.2f}%）",
                      "打穿关键低点又快速收回 = 大概率一笔大单扫掉了下方扎堆的止损，随后收回——追空的和割肉的同时被收割")
-            if hi_t >= "10:00" and (1 - last / day_high) * 100 >= 0.35 and _vol_spike(hi_i):
+            if not _in_opening_hour(hi_t) and (1 - last / day_high) * 100 >= 0.35 and _vol_spike(hi_i):
                 _add("sweep_high",
                      f"{hi_t} 放量冲高 {day_high:g} 后回落，现价 {last:g}（高点距开盘 +{(day_high / opens - 1) * 100:.2f}%）",
                      "冲高打穿上方止损/触发追涨后快速回落 = 典型上影扫损：追多盘被留在山顶")

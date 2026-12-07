@@ -63,7 +63,11 @@ async function main() {
     js[sym] = { snap: snap, signal: E.signalFromSnapshot(sym, snap, rpSymbols) };
     console.log(`${sym.padEnd(4)} ${name}  日线 ${daily.length} 根 / 分钟 ${minute.length} 根 → ${snap.regime.label}｜${snap.capital.state5 || "持仓数据不足"}｜信号 ${js[sym].signal.direction}`);
   }
-  fs.writeFileSync(path.join(OUT, "inputs.json"), JSON.stringify(inputs));
+  // JSON 把负零写成 0，符号就丢了：外盘涨跌四舍五入成 -0 的话，JS 这头格式化是 "-0.00%"，Python 读到的是 0、成了 "+0.00%"
+  //（2026-12-08 凌晨 COMEX 黄金就是这样）。先换成记号，再把它写回 -0.0，Python 的 json 读出来还是负零
+  const NEG_ZERO = "\u0000-0\u0000";
+  const inputsText = JSON.stringify(inputs, (k, v) => (Object.is(v, -0) ? NEG_ZERO : v)).split(JSON.stringify(NEG_ZERO)).join("-0.0");
+  fs.writeFileSync(path.join(OUT, "inputs.json"), inputsText);
   fs.writeFileSync(path.join(OUT, "js.json"), JSON.stringify(js));
   console.log(`已写入 ${path.relative(process.cwd(), OUT)}（${Object.keys(js).length} 个品种）`);
 }

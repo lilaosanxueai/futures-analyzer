@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 
@@ -222,6 +222,112 @@ def test_engine_sees_no_fake_drop() -> None:
     check(bad["chg5m"] is not None and bad["chg5m"] < -0.5, f"不剔的话 5 分钟「跌」{bad['chg5m']}%（94210 → 93660）")
     check(app._drop_off_session("CU0", rows + [CU_TAIL[2]]) == rows
           and psy.intraday_flow(app._drop_off_session("CU0", rows + [CU_TAIL[2]]))["chg5m"] == good["chg5m"], "过滤之后算出来的和干净数据一样")
+
+
+def _run(start: str, n: int, o: float, h: float, l: float, c: float, v: float = 10) -> list[dict]:
+    """从 start（"2026-12-04 21:01"）起连续 n 分钟的线，开高低收都一样（造一段平着走的行情）"""
+    t0 = datetime.strptime(start, "%Y-%m-%d %H:%M")
+    return [bar((t0 + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"), o, h, l, c, v, 194000) for i in range(n)]
+
+
+def test_minute_trading_day() -> None:
+    """分钟线标签 → 交易日。数字是 2026-12-08 凌晨拿黄金真实的分钟线和行情对的：零点以后标签是「2026-12-08 00:12:00」，
+    行情日期也是日历日，开盘价却是前一晚 21:00 的——同一个交易日"""
+    key = psy._minute_trading_day
+    check(key("2026-12-04 09:01:00") == "2026-12-04" and key("2026-12-04 19:59:00") == "2026-12-04", "20 点以前算当天")
+    check(key("2026-12-04 20:00:00") == "2026-12-07", "20:00 起算下一个交易日：周五晚上归下周一")
+    check(key("2026-12-07 21:01:00") == "2026-12-08", "周一夜盘归周二")
+    check(key("2026-12-05 00:01:00") == "2026-12-07" and key("2026-12-05 02:30:00") == "2026-12-07", "周六凌晨（周五夜盘的后半段）归下周一")
+    check(key("2026-12-08 00:30:00") == "2026-12-08" and key("2026-12-08 02:30:00") == "2026-12-08", "周二凌晨不换日")
+    check(key("") == "" and key(None) == "" and key("坏数据") == "坏数据" and key("2026-12-04") == "2026-12-04", "认不出钟点的照旧拿前 10 位当键")
+    check(key("2026-13-01 21:00:00") == "2026-13-01" and key("2026-02-30 10:00:00") == "2026-02-30", "日期本身不对的也不归次日")
+
+
+def test_engine_today_is_trading_day() -> None:
+    """日内读数的「今天」按交易日取。按日历日取的两处错（2026-12-08 凌晨拿黄金真实分钟线回放过）：周五 22:30 的日内高点是日盘的
+    806.92 而不是夜盘的 802.3；零点以后 21 点以后那一段全丢掉，日内区间只剩零点以后那几分钟"""
+    day = _run("2026-12-04 09:01", 40, 100, 110, 99, 100)        # 周五日盘：冲过 110
+    night = _run("2026-12-04 21:01", 40, 95, 96, 94, 95)         # 周五夜盘：在 95 一带
+    small = _run("2026-12-05 00:01", 10, 95, 95.5, 94.5, 95.2)   # 周六凌晨：接着走
+    mon = _run("2026-12-07 09:01", 40, 97, 98, 96, 97)           # 周一日盘
+
+    got = psy.intraday_flow(day + night)
+    check(got["day_high"] == 96 and got["day_low"] == 94, f"周五 22:40 的日内高低是夜盘以来的，不是日盘的：{got['day_high']} / {got['day_low']}")
+    check(got["vwap"] == 95 and got["pos_pct"] == 50.0, f"均价按夜盘算：{got['vwap']} / {got['pos_pct']}")
+    got = psy.intraday_flow(day + night + small)
+    check(got["day_low"] == 94 and got["day_high"] == 96 and got["vwap"] == 95.04, f"过了零点还是同一段：{got['day_high']} / {got['day_low']} / {got['vwap']}")
+    got = psy.intraday_flow(day + night + small + mon)
+    check(got["day_low"] == 94 and got["day_high"] == 98, f"周一日盘连着周五夜盘算同一个交易日：{got['day_high']} / {got['day_low']}")
+    got = psy.intraday_flow(mon + _run("2026-12-07 10:31", 40, 97.5, 98, 96.5, 97.5))
+    check(got["day_high"] == 98 and got["day_low"] == 96, "没有夜盘的品种照旧：日盘两节是同一天")
+    got = psy.intraday_flow(_run("2026-12-03 21:01", 40, 95, 96, 94, 95) + _run("2026-12-04 00:01", 10, 95, 95.5, 94.5, 95.2) + day)
+    check(got["day_high"] == 110 and got["day_low"] == 94, f"周五日盘连着的是周四夜盘：{got['day_high']} / {got['day_low']}")
+
+
+def test_traps_use_trading_day_and_minute_price() -> None:
+    """陷阱检测同样按交易日取「今天」；「今天」不满 30 根时现价用分钟线的最新价（以前整数关口那一项拿的是日线收盘价——
+    2026-12-08 00:22 黄金现价 808.04，提示里写的却是日线收盘 809.12「贴近 810」）"""
+    ts, cap = {"last": 100.0}, {"oi_pct": None}
+
+    def kinds(rows: list[dict]) -> list[str]:
+        return sorted(t["type"] for t in psy.detect_traps(rows, ts, cap, {}, "观察期"))
+
+    # 日盘：开盘区间 99–101，之后冲到 103 又回到 100.1 —— 只看日盘是「假突破」
+    day = _run("2026-12-04 09:01", 30, 100, 101, 99, 100) + _run("2026-12-04 09:31", 30, 102, 103, 101.5, 102.5) \
+        + _run("2026-12-04 10:01", 30, 100.2, 100.4, 100, 100.1)
+    check("fake_break_up" in kinds(day), "只看日盘：冲高跌回是假突破")
+    night = _run("2026-12-04 21:01", 40, 100.1, 100.3, 100, 100.1)
+    check("fake_break_up" not in kinds(day + night), "到了夜盘，日盘那次假突破不再当成现在的")
+    check("fake_break_up" not in kinds(day + night + _run("2026-12-05 00:01", 5, 100.1, 100.3, 100, 100.1)), "过了零点也是夜盘以来的")
+
+    check(kinds(_run("2026-12-07 09:01", 12, 103.5, 103.6, 103.3, 103.4)) == [], "刚开盘 12 分钟：现价 103.4 离关口 100 有 3.4%，不该提示贴近（日线收盘是 100）")
+    near = [t["evidence"] for t in psy.detect_traps(_run("2026-12-07 09:01", 12, 100.2, 100.3, 100.1, 100.2), ts, cap, {}, "观察期") if t["type"] == "round_zone"]
+    check(len(near) == 1 and "现价 100.2 贴近整数关口 100" in near[0], f"贴近关口时写的是分钟线的最新价 100.2，不是日线收盘 100：{near}")
+
+
+def _trap_kinds(rows: list[dict]) -> list[str]:
+    return sorted(t["type"] for t in psy.detect_traps(rows, {"last": 100.0}, {"oi_pct": None}, {}, "观察期"))
+
+
+def test_night_session_rules() -> None:
+    """「今天」改成交易日以后，夜盘当成一个交易时段来读；顺手修掉「尾盘异动」几乎每次都触发"""
+    # 节奏谱按交易日里的先后排：21 点的块排在零点以后的块前面，方向翻转才数得对
+    rhy = psy.intraday_flow(_run("2026-12-04 21:01", 29, 100, 101, 99.5, 101) + _run("2026-12-04 23:31", 29, 101, 101.5, 99, 99)
+                            + _run("2026-12-05 00:31", 29, 101, 101.5, 99, 99))["rhythm"]
+    check([b["t"] for b in rhy["blocks"]] == ["21:00", "23:30", "00:30"], f"节奏谱按先后排：{[b['t'] for b in rhy['blocks']]}")
+    check(rhy["flips"] == 1, f"涨、跌、跌是翻转 1 次（按钟点字符串排会数成 2 次）：{rhy['flips']}")
+
+    # 「早盘」只认 8–10 点的块：零点以后那一块波动最大，不叫「早盘 00:00」
+    flat = _run("2026-12-04 21:01", 179, 100, 100.1, 99.9, 100)
+    pat = psy.intraday_flow(flat + _run("2026-12-05 00:01", 30, 100, 105, 95, 100) + _run("2026-12-05 00:31", 30, 100, 100.1, 99.9, 100))["pattern"]
+    check(pat is None, f"零点以后那一块波动最大，不算「早盘 00:00」：{pat}")
+    pat = psy.intraday_flow(_run("2026-12-07 09:01", 29, 100, 105, 95, 100) + _run("2026-12-07 09:30", 121, 100, 100.2, 99.8, 100))["pattern"]
+    check(pat is not None and pat["tag"] == "Open-Drive" and "早盘 09:00" in pat["evidence"], f"日盘 9 点那一块波动最大，照旧是开盘驱动：{pat}")
+
+    # 「尾盘异动」：最后 30 分钟的每分钟均量到了之前每分钟均量的 2.5 倍以上才算
+    #（以前拿 30 根的总量去比每分钟均量，正常也有 30 倍——2026-12-08 拿黄金真实的分钟线回放，7 个时刻里 6 个挂着这一条）
+    body = _run("2026-12-07 09:01", 150, 100, 100.1, 99.9, 100) + _run("2026-12-07 13:31", 30, 100, 100.3, 99.7, 100)
+    check(psy.intraday_flow(body + _run("2026-12-07 14:01", 30, 100, 100.1, 99.9, 100, 10))["pattern"] is None, "量能一直平平的，不挂「尾盘异动」")
+    check(psy.intraday_flow(body + _run("2026-12-07 14:01", 30, 100, 100.1, 99.9, 100, 20))["pattern"] is None, "最后 30 分钟 2 倍，不到 2.5 倍，不触发")
+    pat = psy.intraday_flow(body + _run("2026-12-07 14:01", 30, 100, 100.1, 99.9, 100, 40))["pattern"]
+    check(pat is not None and pat["tag"] == "Late-Spike", f"最后 30 分钟每分钟均量到了 4 倍：{pat}")
+
+    # 扫损：「刚开盘第一个小时里的高低点不算」对夜盘 21 点也成立；零点以后的钟点不再整段漏掉
+    oh = psy._in_opening_hour
+    check(oh("09:59") and oh("21:59") and not oh("10:00") and not oh("22:00") and not oh("00:40") and not oh("02:29"),
+          "开盘第一个小时：日盘 9 点、夜盘 21 点；零点以后和 10 点以后都不算")
+    night_open = _run("2026-12-04 21:01", 10, 100, 100.2, 99.9, 100) + [bar("2026-12-04 21:11:00", 100, 100.2, 99, 100, 100)] \
+        + _run("2026-12-04 21:12", 139, 100, 100.2, 99.9, 100)
+    check("sweep_low" not in _trap_kinds(night_open), "夜盘刚开盘第一个小时里的低点是开盘区间，不算扫损")
+    after_mid = _run("2026-12-04 21:01", 219, 100, 100.2, 99.9, 100) + [bar("2026-12-05 00:40:00", 100, 100.2, 99, 100, 100)] \
+        + _run("2026-12-05 00:41", 19, 100, 100.2, 99.9, 100)
+    check("sweep_low" in _trap_kinds(after_mid), "零点以后放量打穿后收回，照样是扫损（以前 00:40 < 10:00，整段漏掉）")
+    day_open = _run("2026-12-07 09:01", 10, 100, 100.2, 99.9, 100) + [bar("2026-12-07 09:11:00", 100, 100.2, 99, 100, 100)] \
+        + _run("2026-12-07 09:12", 139, 100, 100.2, 99.9, 100)
+    check("sweep_low" not in _trap_kinds(day_open), "日盘 9 点刚开盘的扫损照旧不算")
+    day_late = _run("2026-12-07 09:01", 69, 100, 100.2, 99.9, 100) + [bar("2026-12-07 10:10:00", 100, 100.2, 99, 100, 100)] \
+        + _run("2026-12-07 10:11", 19, 100, 100.2, 99.9, 100)
+    check("sweep_low" in _trap_kinds(day_late), "日盘 10 点以后的扫损照旧算")
 
 
 def test_get_minute_filters() -> None:

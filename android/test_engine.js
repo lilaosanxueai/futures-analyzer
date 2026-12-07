@@ -1,0 +1,107 @@
+/*
+ * 引擎里「今天」的口径（Node，不需要网络）：engine.js 的 tradingDayOf / intradayFlow / detectTraps。
+ * 和 test_sessions.py 里的同名用例一一对应（数字一样）。改了 engine.js 的日内窗口、陷阱检测之后跑一次。
+ *   node android/test_engine.js
+ */
+"use strict";
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const E = require("./app/src/main/assets/engine.js");
+const S = require("./app/src/main/assets/sources.js");
+
+E.setData(JSON.parse(fs.readFileSync(path.join(__dirname, "app", "src", "main", "assets", "data.json"), "utf8")));
+
+let n = 0;
+const ok = name => { n++; console.log("\u2713 " + name); };
+const label = ms => new Date(ms + 8 * 3600000).toISOString().slice(0, 19).replace("T", " ");
+
+/** 从 start（"2026-12-04 21:01"）起连续 n 分钟的线，开高低收都一样（造一段平着走的行情） */
+function run(start, n, o, h, l, c, v = 10) {
+  const t0 = S.barLabelMs(start + ":00");
+  return Array.from({ length: n }, (_, i) => ({ datetime: label(t0 + i * 60000), open: o, high: h, low: l, close: c, volume: v, position: 194000 }));
+}
+
+// ---- 分钟线标签 → 交易日
+const key = E.tradingDayOf;
+assert.strictEqual(key("2026-12-04 09:01:00"), "2026-12-04");
+assert.strictEqual(key("2026-12-04 19:59:00"), "2026-12-04");
+assert.strictEqual(key("2026-12-04 20:00:00"), "2026-12-07");     // 周五晚上归下周一
+assert.strictEqual(key("2026-12-07 21:01:00"), "2026-12-08");     // 周一夜盘归周二
+assert.strictEqual(key("2026-12-05 00:01:00"), "2026-12-07");     // 周六凌晨归下周一
+assert.strictEqual(key("2026-12-05 02:30:00"), "2026-12-07");
+assert.strictEqual(key("2026-12-08 00:30:00"), "2026-12-08");     // 周二凌晨不换日
+assert.strictEqual(key("2026-12-08 02:30:00"), "2026-12-08");
+assert.strictEqual(key(""), "");
+assert.strictEqual(key(null), "");
+assert.strictEqual(key("坏数据"), "坏数据");
+assert.strictEqual(key("2026-12-04"), "2026-12-04");
+assert.strictEqual(key("2026-13-01 21:00:00"), "2026-13-01");     // 日期本身不对的也不归次日
+assert.strictEqual(key("2026-02-30 10:00:00"), "2026-02-30");
+ok("分钟线标签 → 交易日：20:00 起归下一个交易日，周五夜盘和周六凌晨归下周一；认不出的照旧拿前 10 位");
+
+// ---- 日内读数的「今天」
+const day = run("2026-12-04 09:01", 40, 100, 110, 99, 100);        // 周五日盘：冲过 110
+const night = run("2026-12-04 21:01", 40, 95, 96, 94, 95);         // 周五夜盘：在 95 一带
+const small = run("2026-12-05 00:01", 10, 95, 95.5, 94.5, 95.2);   // 周六凌晨：接着走
+const mon = run("2026-12-07 09:01", 40, 97, 98, 96, 97);           // 周一日盘
+
+let got = E.intradayFlow(day.concat(night));
+assert.strictEqual(got.day_high, 96);
+assert.strictEqual(got.day_low, 94);
+assert.strictEqual(got.vwap, 95);
+assert.strictEqual(got.pos_pct, 50);
+got = E.intradayFlow(day.concat(night, small));
+assert.deepStrictEqual([got.day_high, got.day_low, got.vwap], [96, 94, 95.04]);
+got = E.intradayFlow(day.concat(night, small, mon));
+assert.deepStrictEqual([got.day_high, got.day_low], [98, 94]);
+got = E.intradayFlow(mon.concat(run("2026-12-07 10:31", 40, 97.5, 98, 96.5, 97.5)));
+assert.deepStrictEqual([got.day_high, got.day_low], [98, 96]);
+got = E.intradayFlow(run("2026-12-03 21:01", 40, 95, 96, 94, 95).concat(run("2026-12-04 00:01", 10, 95, 95.5, 94.5, 95.2), day));
+assert.deepStrictEqual([got.day_high, got.day_low], [110, 94]);
+ok("日内读数的「今天」按交易日取：晚上不带走完的日盘，跨零点不换日，周一日盘连着周五夜盘；没有夜盘的照旧");
+
+// ---- 陷阱检测
+const ts = { last: 100.0 }, cap = { oi_pct: null };
+const kinds = rows => E.detectTraps(rows, ts, cap, {}, "观察期").map(t => t.type).sort();
+const dayTrap = run("2026-12-04 09:01", 30, 100, 101, 99, 100).concat(            // 开盘区间 99–101
+  run("2026-12-04 09:31", 30, 102, 103, 101.5, 102.5), run("2026-12-04 10:01", 30, 100.2, 100.4, 100, 100.1));
+const nightFlat = run("2026-12-04 21:01", 40, 100.1, 100.3, 100, 100.1);
+assert.ok(kinds(dayTrap).includes("fake_break_up"));
+assert.ok(!kinds(dayTrap.concat(nightFlat)).includes("fake_break_up"));
+assert.ok(!kinds(dayTrap.concat(nightFlat, run("2026-12-05 00:01", 5, 100.1, 100.3, 100, 100.1))).includes("fake_break_up"));
+assert.deepStrictEqual(kinds(run("2026-12-07 09:01", 12, 103.5, 103.6, 103.3, 103.4)), []);
+const near = E.detectTraps(run("2026-12-07 09:01", 12, 100.2, 100.3, 100.1, 100.2), ts, cap, {}, "观察期").filter(t => t.type === "round_zone");
+assert.strictEqual(near.length, 1);
+assert.strictEqual(near[0].evidence, "现价 100.2 贴近整数关口 100");
+ok("陷阱检测按交易日取「今天」；不满 30 根时现价用分钟线的最新价，不用日线收盘");
+
+// ---- 夜盘当成一个交易时段（和 test_night_session_rules 对应）
+const rhy = E.intradayFlow(run("2026-12-04 21:01", 29, 100, 101, 99.5, 101).concat(
+  run("2026-12-04 23:31", 29, 101, 101.5, 99, 99), run("2026-12-05 00:31", 29, 101, 101.5, 99, 99))).rhythm;
+assert.deepStrictEqual(rhy.blocks.map(b => b.t), ["21:00", "23:30", "00:30"]);   // 按交易日里的先后排
+assert.strictEqual(rhy.flips, 1);                                              // 涨、跌、跌（按钟点字符串排会数成 2 次）
+
+const pattern = rows => E.intradayFlow(rows).pattern;
+const flat = run("2026-12-04 21:01", 179, 100, 100.1, 99.9, 100);
+assert.strictEqual(pattern(flat.concat(run("2026-12-05 00:01", 30, 100, 105, 95, 100), run("2026-12-05 00:31", 30, 100, 100.1, 99.9, 100))), null);   // 零点以后的块不叫「早盘」
+let pat = pattern(run("2026-12-07 09:01", 29, 100, 105, 95, 100).concat(run("2026-12-07 09:30", 121, 100, 100.2, 99.8, 100)));
+assert.strictEqual(pat && pat.tag, "Open-Drive");
+assert.ok(pat.evidence.includes("早盘 09:00"));
+
+const body = run("2026-12-07 09:01", 150, 100, 100.1, 99.9, 100).concat(run("2026-12-07 13:31", 30, 100, 100.3, 99.7, 100));
+assert.strictEqual(pattern(body.concat(run("2026-12-07 14:01", 30, 100, 100.1, 99.9, 100, 10))), null);   // 平量：不是尾盘异动
+assert.strictEqual(pattern(body.concat(run("2026-12-07 14:01", 30, 100, 100.1, 99.9, 100, 20))), null);   // 2 倍不到 2.5 倍
+pat = pattern(body.concat(run("2026-12-07 14:01", 30, 100, 100.1, 99.9, 100, 40)));
+assert.strictEqual(pat && pat.tag, "Late-Spike");                                                       // 每分钟均量 4 倍
+
+assert.deepStrictEqual(["09:59", "21:59", "10:00", "22:00", "00:40", "02:29"].map(E.inOpeningHour), [true, true, false, false, false, false]);
+const one = (dt, low, v) => ({ datetime: dt + ":00", open: 100, high: 100.2, low: low, close: 100, volume: v, position: 194000 });
+const hasSweep = rows => E.detectTraps(rows, ts, cap, {}, "观察期").some(t => t.type === "sweep_low");
+assert.ok(!hasSweep(run("2026-12-04 21:01", 10, 100, 100.2, 99.9, 100).concat([one("2026-12-04 21:11", 99, 100)], run("2026-12-04 21:12", 139, 100, 100.2, 99.9, 100))));   // 夜盘刚开盘
+assert.ok(hasSweep(run("2026-12-04 21:01", 219, 100, 100.2, 99.9, 100).concat([one("2026-12-05 00:40", 99, 100)], run("2026-12-05 00:41", 19, 100, 100.2, 99.9, 100))));      // 零点以后
+assert.ok(!hasSweep(run("2026-12-07 09:01", 10, 100, 100.2, 99.9, 100).concat([one("2026-12-07 09:11", 99, 100)], run("2026-12-07 09:12", 139, 100, 100.2, 99.9, 100))));    // 日盘刚开盘
+assert.ok(hasSweep(run("2026-12-07 09:01", 69, 100, 100.2, 99.9, 100).concat([one("2026-12-07 10:10", 99, 100)], run("2026-12-07 10:11", 19, 100, 100.2, 99.9, 100))));       // 日盘 10 点以后
+ok("夜盘当成一个交易时段：节奏谱按先后排、零点以后的块不叫早盘、尾盘异动按每分钟均量比、扫损的「开盘第一个小时」对 21 点也成立");
+
+console.log("引擎「今天」的口径全部通过（4 组）");

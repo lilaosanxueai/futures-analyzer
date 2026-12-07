@@ -28,6 +28,30 @@
     return Number.isFinite(x) ? x : null;
   }
 
+  /** 分钟线标签（"2026-12-04 21:01:00"，北京时间、这一分钟的结束时刻）→ 它属于哪个交易日（"2026-12-07"）。
+   *  和 psychology._minute_trading_day 逐字对应：晚上 20:00 起归下一个工作日，周五夜盘、周六凌晨归下周一。
+   *  新浪的标签是日历时间：周五 21:00 以后的线标周五、零点以后的线标周六，其实是同一个交易日。
+   *  认不出日期的照旧拿标签的前 10 位当键。 */
+  const DAY_MS = 86400000;
+  function tradingDayOf(dt) {
+    const s = String(dt || "");
+    const m = s.slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return s.slice(0, 10);
+    const first = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+    if (first.getUTCFullYear() !== +m[1] || first.getUTCMonth() !== +m[2] - 1 || first.getUTCDate() !== +m[3]) return s.slice(0, 10);
+    let day = first.getTime();
+    if (s.slice(11, 16) >= "20:00") day += DAY_MS;
+    while ((new Date(day).getUTCDay() + 6) % 7 >= 5) day += DAY_MS;
+    return new Date(day).toISOString().slice(0, 10);
+  }
+
+  /** 钟点在不在「刚开盘的第一个小时」里：日盘 9 点那一个小时、夜盘 21 点那一个小时。这一小时里的高低点是开盘区间，
+   *  不算「打穿前低 / 前高」。以前只按 >= "10:00" 判：夜盘刚开盘那一小时算不进去，跨零点的品种零点以后的高地点又被整段漏掉。 */
+  function inOpeningHour(t) {
+    if (t >= "21:00") return t < "22:00";
+    return "03:00" <= t && t < "10:00";
+  }
+
   function sum(arr) {
     // Python 3.12+ 的 sum() 对浮点用 Neumaier 补偿求和（不是逐项直接相加），这里照做，否则末位会差
     let s = 0, c = 0;
@@ -298,8 +322,10 @@
     const rows = minute.filter(r => f(r.close));
     const n = rows.length;
     if (n < 20) return out;
-    const day = String(rows[n - 1].datetime || "").slice(0, 10);
-    let today = rows.filter(r => String(r.datetime || "").startsWith(day));
+    // 「今天」按交易日取（夜盘归次日、跨零点不换日），和分时图、行情里的当日高低同一个口径。
+    // 按日历日取的话：晚上把走完的日盘算进「今天」，跨零点的品种零点以后又把 21 点以后的那一段丢掉
+    const day = tradingDayOf(rows[n - 1].datetime);
+    let today = rows.filter(r => tradingDayOf(r.datetime) === day);
     if (today.length < 5) today = rows.slice(-240);
     const last = f(rows[n - 1].close);
     out.day_high = Math.max.apply(null, today.map(hiOf));
@@ -371,7 +397,10 @@
     }
     if (!blocks.size) return null;
     const stats = [];
-    for (const key of Array.from(blocks.keys()).sort()) {
+    // 按交易日里的先后排：跨零点的夜盘，21 点那几块在最前、零点以后的接着、日盘在后
+    //（按钟点字符串排会把 21 点的块甩到最后，「方向翻转」的次数会数错）
+    const hourOf = k => Number(k.slice(0, 2));
+    for (const key of Array.from(blocks.keys()).sort((a, b) => (hourOf(a) >= 20 ? hourOf(a) - 24 : hourOf(a)) - (hourOf(b) >= 20 ? hourOf(b) - 24 : hourOf(b)))) {
       const rs = blocks.get(key);
       if (!rs.length) continue;
       const rng = Math.max.apply(null, rs.map(hiOf)) - Math.min.apply(null, rs.map(loOf));
@@ -416,10 +445,11 @@
         out.action = "V 反确认需站上 VWAP；未上 VWAP 的反弹=空头回补陷阱";
       }
     }
-    // 开盘驱动：早盘时段贡献了 >60% 波幅
+    // 开盘驱动：早盘 9 点 / 10 点那半小时贡献了大部分波幅。「早盘」只认 8–10 点的块——
+    // 跨零点的夜盘零点以后也有「00:00 / 01:00 / 02:00」这样的块名，那不是早盘
     const rhythm = intra.rhythm || {};
-    if (!out.tag && rhythm.best_block && String(rhythm.best_block).endsWith("00")
-        && Number(String(rhythm.best_block).slice(0, 2)) <= 10) {
+    const bestHour = Number(String(rhythm.best_block || "00:00").slice(0, 2));
+    if (!out.tag && rhythm.best_block && String(rhythm.best_block).endsWith("00") && bestHour >= 8 && bestHour <= 10) {
       out.tag = "Open-Drive";
       out.evidence = `早盘 ${rhythm.best_block} 贡献 ${fx(rhythm.range_pct == null ? 0 : rhythm.range_pct, 0)}% 波幅`;
       out.action = "开盘驱动日：全天方向大概率早盘已定，午后多为回抽确认";
@@ -431,12 +461,13 @@
       out.evidence = `现价 ${pyStr(last)} 贴 VWAP ${pyStr(vwap)}（偏离 ${sgn(intra.vwap_dev, 2)}%）但 15 分钟动能 ${sgn(intra.chg15m, 2)}% 反向`;
       out.action = "VWAP 衰减模式：反复触碰不破=中枢吸/抛，突破方向即日内主方向";
     }
-    // 尾盘异动：最后 30 分钟有异常量能
+    // 尾盘异动：最后 30 分钟的每分钟均量到了之前每分钟均量的 2.5 倍以上。
+    // 以前拿最后 30 根的总量去比每分钟均量——正常也有 30 倍，2026-12-08 拿黄金真实的分钟线回放，7 个时刻里 6 个都挂着这一条
     if (!out.tag && today.length >= 30) {
       const tail = today.slice(-30);
       const tailVol = sum(tail.map(volOf));
       const bodyVol = sum(today.slice(0, -30).map(volOf));
-      if (bodyVol > 0 && tailVol / (bodyVol / Math.max(1, today.length - 30)) > 2.5) {
+      if (bodyVol > 0 && tailVol / tail.length / (bodyVol / Math.max(1, today.length - 30)) > 2.5) {
         const direction = f(tail[tail.length - 1].close) > f(tail[0].open) ? "拉升" : "下杀";
         out.tag = "Late-Spike";
         out.evidence = `尾盘 30 分钟量能达日均 2.5× 以上，方向${direction}`;
@@ -499,13 +530,14 @@
     let last = ts.last;
     const rows = minute.filter(r => f(r.close));
     if (rows.length) {
-      const day = String(rows[rows.length - 1].datetime || "").slice(0, 10);
-      const today = rows.filter(r => String(r.datetime || "").startsWith(day));
+      const day = tradingDayOf(rows[rows.length - 1].datetime);
+      const today = rows.filter(r => tradingDayOf(r.datetime) === day);
       const m = today.length;
+      // 陷阱判定统一用日内最新成交价（ts.last 是日线收盘，与分钟线口径不一致）。
+      // 放在「今天满 30 根」的外面：刚开盘那半小时今天还不到 30 根，整数关口那一项以前拿的是日线收盘价
+      if (m && last) last = f(today[m - 1].close) || last;
       if (m >= 30 && last) {
         const nowT = String(today[m - 1].datetime || "").slice(11, 16);
-        // 陷阱判定统一用日内最新成交价（ts.last 是日线收盘，与分钟线口径不一致）
-        last = f(today[m - 1].close) || last;
         const dayHigh = Math.max.apply(null, today.map(hiOf));
         const dayLow = Math.min.apply(null, today.map(loOf));
         let hiI = 0, loI = 0;
@@ -526,13 +558,13 @@
           return vols.length > 0 && volOf(today[idx]) > (sum(vols) / vols.length) * ratio;
         };
 
-        // T1 扫损：日内前低/前高被放量打穿后快速收回
-        if (loT >= "10:00" && (last / dayLow - 1) * 100 >= 0.35 && volSpike(loI)) {
+        // T1 扫损：日内前低/前高被放量打穿后快速收回（止损被一笔收割）。刚开盘第一个小时里的高低点是开盘区间，不算
+        if (!inOpeningHour(loT) && (last / dayLow - 1) * 100 >= 0.35 && volSpike(loI)) {
           add("sweep_low",
             `${loT} 放量打穿 ${g6(dayLow)} 后收回，现价 ${g6(last)}（低点距开盘 -${fx((1 - dayLow / opens) * 100, 2)}%）`,
             "打穿关键低点又快速收回 = 大概率一笔大单扫掉了下方扎堆的止损，随后收回——追空的和割肉的同时被收割");
         }
-        if (hiT >= "10:00" && (1 - last / dayHigh) * 100 >= 0.35 && volSpike(hiI)) {
+        if (!inOpeningHour(hiT) && (1 - last / dayHigh) * 100 >= 0.35 && volSpike(hiI)) {
           add("sweep_high",
             `${hiT} 放量冲高 ${g6(dayHigh)} 后回落，现价 ${g6(last)}（高点距开盘 +${fx((dayHigh / opens - 1) * 100, 2)}%）`,
             "冲高打穿上方止损/触发追涨后快速回落 = 典型上影扫损：追多盘被留在山顶");
@@ -973,6 +1005,9 @@
     signalFromSnapshot: signalFromSnapshot,
     fmtYuan: fmtYuan,
     pyRound: pyRound,
+    tradingDayOf: tradingDayOf,
     fmt: { fx: fx, sgn: sgn, g6: g6, pyStr: pyStr, thousands: thousands }, // 供对拍测试用
+    intradayFlow: intradayFlow, detectTraps: detectTraps,                 // 供 test_engine.js 用（和 test_sessions.py 里的同名用例对应）
+    inOpeningHour: inOpeningHour,
   };
 });
