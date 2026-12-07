@@ -462,6 +462,39 @@ def test_market_session_banner() -> None:
               f"{t}：{got['label']} · {got['countdown_s']} 秒后 {got['next_label']}")
 
 
+def test_open_drive_and_round_zone() -> None:
+    """「开盘驱动」要早盘那块贡献六成以上的波幅（文档里一直写的是「>60%」，代码里这个条件丢了）；「整数关口」不再动不动就贴近。
+    2026-12-08 拿 16 个品种 3 个交易日的真实分钟线回放：开盘驱动在日盘 53% 的时刻挂着（加上六成是 27%），
+    整数关口日盘 31%、夜盘 45% 的时刻挂着（改完 6% / 9%）"""
+    day = "2026-12-07"
+    early = _run(f"{day} 09:01", 30, 100, 106.2, 99, 106)                       # 09:00 那一块：100 → 106，波幅 7.2
+    mid = _run(f"{day} 09:31", 30, 106, 106.1, 105.9, 106) + _run(f"{day} 10:01", 15, 106, 106.1, 105.9, 106)
+
+    def tail(close: float) -> list[dict]:
+        return sum((_run(f"{day} {t}", 30, close, close + 0.1, close - 0.1, close) for t in ("11:01", "13:31", "14:01", "14:31")), [])
+
+    got = psy.intraday_flow(early + mid + _run(f"{day} 10:31", 30, 106, 111.2, 105.8, 111) + tail(111))
+    check(got["rhythm"]["best_block"] == "09:00" and got["rhythm"]["range_pct"] == 59.0, f"早盘那块最大，但只占全天波幅的 59%：{got['rhythm']['best_block']} {got['rhythm']['range_pct']}")
+    check(got["pattern"] is None, f"不到六成，不挂「开盘驱动」（以前挂着）：{got['pattern']}")
+    got = psy.intraday_flow(early + mid + _run(f"{day} 10:31", 30, 106, 109.7, 105.8, 109.5) + tail(109.5))
+    check(got["rhythm"]["range_pct"] == 67.0 and got["pattern"] is not None and got["pattern"]["tag"] == "Open-Drive"
+          and got["pattern"]["evidence"] == "早盘 09:00 贡献 67% 波幅（方向：涨）", f"占了六成多才是开盘驱动，写上这一段的方向：{got['pattern']}")
+
+    def zone(last: float) -> list[str]:
+        # 现价取的是分钟线的最新价（这一节有线的时候不看 ts 里的 last），所以把价格造在最后一根线上
+        return [t["evidence"] for t in psy.detect_traps(_run(f"{day} 09:01", 12, last, last + 0.2, last - 0.9, last), {"last": last}, {"oi_pct": None}, {}, "观察期")
+                if t["type"] == "round_zone"]
+
+    for last, want in (
+        (802.5, ["现价 802.5 贴近整数关口 800"]), (598.0, ["现价 598 贴近整数关口 600"]),      # 三位数的价格看整百
+        (808.3, []), (810.0, []),                                                       # 黄金 808.3 不再贴近「810」
+        (3396.0, ["现价 3396 贴近整数关口 3400"]), (3387.0, []),                          # 四位数看整百，离关口不到 6 点才算贴近
+        (93960.0, ["现价 93960 贴近整数关口 94000"]), (93630.0, []),                      # 五位数看整千
+        (103.4, []), (49.9, ["现价 49.9 贴近整数关口 50"]),                                # 贴近最宽 0.4%
+    ):
+        check(zone(last) == want, f"现价 {last}：{zone(last)}")
+
+
 def test_get_minute_filters() -> None:
     import app
 

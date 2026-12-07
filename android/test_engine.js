@@ -168,4 +168,31 @@ assert.deepStrictEqual([rh.blocks.length, rh.blocks[10].t, rh.flips], [11, "02:0
 assert.ok(rh.label.endsWith("方向翻转 4 次（适中）"));
 ok("时段节奏：按块的起点切（每个半点的最后一根、跨零点那一根都归前一块）；满 4 块才下判断——翻转过七成是震荡市、不到三成是趋势，不再写死 4 次");
 
-console.log("引擎「今天」的口径全部通过（6 组）");
+// ---- 开盘驱动要六成以上、整数关口不再动不动就贴近（和 test_open_drive_and_round_zone 对应）
+const flatAt = (day, start, n, close) => run(`${day} ${start}`, n, close, close + 0.1, close - 0.1, close);
+const earlyOD = run("2026-12-07 09:01", 30, 100, 106.2, 99, 106);                    // 09:00 那一块：100 → 106，波幅 7.2
+const midOD = flatAt("2026-12-07", "09:31", 30, 106).concat(flatAt("2026-12-07", "10:01", 15, 106));
+const tailOD = close => ["11:01", "13:31", "14:01", "14:31"].map(t => flatAt("2026-12-07", t, 30, close)).reduce((a, b) => a.concat(b), []);
+let flow = E.intradayFlow(earlyOD.concat(midOD, run("2026-12-07 10:31", 30, 106, 111.2, 105.8, 111), tailOD(111)));
+assert.strictEqual(flow.rhythm.best_block, "09:00");
+assert.strictEqual(flow.rhythm.range_pct, 59);                                        // 早盘那块最大，但只占 59%
+assert.strictEqual(flow.pattern, null);                                               // 不到六成，不挂「开盘驱动」
+flow = E.intradayFlow(earlyOD.concat(midOD, run("2026-12-07 10:31", 30, 106, 109.7, 105.8, 109.5), tailOD(109.5)));
+assert.strictEqual(flow.rhythm.range_pct, 67);
+assert.strictEqual(flow.pattern && flow.pattern.tag, "Open-Drive");
+assert.strictEqual(flow.pattern.evidence, "早盘 09:00 贡献 67% 波幅（方向：涨）");
+// 现价取的是分钟线的最新价（这一节有线的时候不看 ts 里的 last），所以把价格造在最后一根线上
+const zone = last => E.detectTraps(run("2026-12-07 09:01", 12, last, last + 0.2, last - 0.9, last), { last }, cap, {}, "观察期").filter(t => t.type === "round_zone").map(t => t.evidence);
+assert.deepStrictEqual(zone(802.5), ["现价 802.5 贴近整数关口 800"]);
+assert.deepStrictEqual(zone(598), ["现价 598 贴近整数关口 600"]);                     // 三位数看整百
+assert.deepStrictEqual(zone(808.3), []);                                              // 不再贴近「810」
+assert.deepStrictEqual(zone(810), []);
+assert.deepStrictEqual(zone(3396), ["现价 3396 贴近整数关口 3400"]);                   // 四位数看整百，不到 6 点才算
+assert.deepStrictEqual(zone(3387), []);
+assert.deepStrictEqual(zone(93960), ["现价 93960 贴近整数关口 94000"]);                // 五位数看整千
+assert.deepStrictEqual(zone(93630), []);
+assert.deepStrictEqual(zone(103.4), []);                                              // 贴近最宽 0.4%
+assert.deepStrictEqual(zone(49.9), ["现价 49.9 贴近整数关口 50"]);
+ok("开盘驱动要早盘那块贡献六成以上的波幅，并写上这一段的方向；整数关口按两位有效数字取（三位数看整百），离关口不到步长的 6%、最宽 0.4% 才算贴近");
+
+console.log("引擎「今天」的口径全部通过（7 组）");

@@ -669,14 +669,19 @@ def _intraday_pattern(today: list[dict], intra: dict, last: float) -> Optional[d
             out.update({"tag": "V-reversal",
                         "evidence": f"开盘 {open_price} → 低点 {day_lo}（跌 {drop:.0f} 点）→ 现价 {last}（反弹 {(bounce / drop * 100):.0f}%）",
                         "action": "V 反确认需站上 VWAP；未上 VWAP 的反弹=空头回补陷阱"})
-    # 开盘驱动：早盘 9 点 / 10 点那半小时贡献了大部分波幅。「早盘」只认 8–10 点的块——
-    # 跨零点的夜盘零点以后也有「00:00 / 01:00 / 02:00」这样的块名，那不是早盘
+    # 开盘驱动：早盘 9 点 / 10 点那半小时贡献了全天六成以上的波幅。文档里一直写的是「>60%」，代码里这个条件丢了——
+    # 2026-12-08 拿 16 个品种 3 个交易日的真实分钟线回放，只看「最大的一块在早盘」的话，日盘 53% 的时刻都挂着这一条，加上六成是 27%。
+    # 「早盘」只认 8–10 点的块——跨零点的夜盘零点以后也有「00:00 / 01:00 / 02:00」这样的块名，那不是早盘
     rhythm = intra.get("rhythm") or {}
-    if not out["tag"] and rhythm.get("best_block") and str(rhythm.get("best_block", "")).endswith("00") \
-            and 8 <= int(str(rhythm.get("best_block", "00:00"))[:2]) <= 10:
+    best_block = str(rhythm.get("best_block") or "")
+    if not out["tag"] and best_block.endswith("00") and 8 <= int(best_block[:2]) <= 10 and (rhythm.get("range_pct") or 0) >= 60:
+        best = next((b for b in rhythm.get("blocks") or [] if b.get("t") == best_block), {})
+        pct = rhythm.get("range_pct") or 0
+        # 「全天方向早盘已定、午后多为回抽」是经验说法。回放 3 个交易日 42 节，这样的 10 节里 6 节早盘和全天同向——样本小，只说观察
         out.update({"tag": "Open-Drive",
-                    "evidence": f"早盘 {rhythm.get('best_block')} 贡献 {rhythm.get('range_pct', 0):.0f}% 波幅",
-                    "action": "开盘驱动日：全天方向大概率早盘已定，午后多为回抽确认"})
+                    "evidence": f"早盘 {best_block} 贡献 {pct:.0f}% 波幅"
+                                + (f"（方向：{'涨' if best['dir'] > 0 else '跌'}）" if best.get("dir") else ""),
+                    "action": "开盘驱动日：早盘一段走完了大半波幅，全天方向多和它同向（回放过 3 个交易日，这样的 10 节里 6 节同向；样本小，不当定论）"})
     # VWAP 衰减：多次触碰 VWAP 无法穿越
     if not out["tag"] and intra.get("vwap_dev") is not None and abs(intra["vwap_dev"]) < 0.15 \
             and intra.get("chg15m") is not None and intra["chg15m"] * (1 if last > vwap else -1) < 0:
@@ -858,11 +863,14 @@ def detect_traps(minute: list, ts: dict, cap: dict, intra: dict, regime_key: str
              f"持仓量处近 60 日 {oi_pct:.0f}% 分位（拥挤）+「{PLAYBOOKS[regime_key]['label']}」",
              "持仓拥挤 = 一致预期太满：方向延续时很爽，但反转时止损盘找不到对手盘，波动会被放大数倍——此时仓位纪律高于一切")
 
-    # T6 整数关口：现价贴近散户止损扎堆区
+    # T6 整数关口：现价贴近散户止损扎堆区。关口取两位有效数字那一档（800 / 3400 / 94000；三位数的价格取整百——黄金 808 看的是 800，不是 810），
+    # 贴近 = 离关口不到步长的 6%、最宽 0.4%。以前三位数取整十、贴近 0.4%：黄金在 800 上下每 10 个点就有一个「关口」，关口两边各 3 点多都算贴近，
+    # 六成的价格都「贴近」。2026-12-08 回放 16 个品种，日盘 31%、夜盘 45% 的时刻挂着这一条；改完是 6% / 9%
     if last:
-        step = 10 ** max(1, len(str(int(last))) - 2)
+        digits = len(str(int(last)))
+        step = 10 ** (digits - 1 if digits <= 3 else digits - 2)
         nearest = round(last / step) * step
-        if nearest and abs(last - nearest) / nearest < 0.004:
+        if nearest and abs(last - nearest) < min(0.06 * step, 0.004 * last):
             side = "下方" if nearest < last else "上方"
             _add("round_zone",
                  f"现价 {last:g} 贴近整数关口 {nearest:g}",

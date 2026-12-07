@@ -351,7 +351,7 @@ trader_profile.json  交易者画像（风格/教训/规则，注入 AI）
 2. **⚡ 一键模拟开仓**（交易诊断页）：选品种后一键自动填入——现价入场 + ATR 建议止损（日内波幅 30%，兜底现价 0.4%）+ 2:1 目标 + 风险预算建议手数 + 理由模板。省去手查手算，模拟练习零门槛。
 3. **日内超短分析引擎**（psychology.py）：
    - **时段节奏谱** `_session_rhythm`：当日切 30 分钟块，标注最大波动时段（含占总波幅 %）、最大量能时段、方向翻转次数（≥4=震荡市）——"09:00 时段波动最大（16.1 点，占 71%）"式输出
-   - **模式识别** `_intraday_pattern`：四种超短模式实时检测——**V-reversal**（盘中大跌后反弹超 60%，未上 VWAP 的反弹=空头回补陷阱）/ **Open-Drive**（早盘贡献 >60% 波幅，全天方向早盘已定）/ **VWAP-Fade**（反复触碰 VWAP 不破=中枢吸抛，突破方向即主方向）/ **Late-Spike**（尾盘 30 分钟量能达日均 2.5× 以上，次日惯性延续概率高）
+   - **模式识别** `_intraday_pattern`：四种超短模式实时检测——**V-reversal**（盘中大跌后反弹超 60%，未上 VWAP 的反弹=空头回补陷阱）/ **Open-Drive**（早盘贡献 >60% 波幅，全天方向早盘已定——代码里这个「>60%」到 2026-12-08 才补上，提示语也改成只说观察，见「两条动不动就挂的提示收紧」）/ **VWAP-Fade**（反复触碰 VWAP 不破=中枢吸抛，突破方向即主方向）/ **Late-Spike**（尾盘 30 分钟量能达日均 2.5× 以上，次日惯性延续概率高）
    - 单测：构造 240 根分钟线（早盘冲高→回落→V 反→尾盘），节奏谱正确识别 09:00 占 71% 波幅，模式命中 Open-Drive
 
 ## 复盘强化弱点（2026-10-22 二十九）
@@ -518,7 +518,7 @@ trader_profile.json  交易者画像（风格/教训/规则，注入 AI）
 - **引擎**：`assets/engine.js` 是 `psychology.py` + `app._signal_from_snapshot` 的逐函数移植。对拍 `android/test_parity.py`（Node 抓真实行情 → 两边各算一遍 → 逐字段比）：16 个品种全部一致。移植时踩到两个 Python 细节，JS 侧都照做了：① `round()` / `.{n}f` / `g` 是在 double 的**精确值**上四舍六入五成双（用 BigInt 精确舍入，`roundUnits`）；② Python 3.12+ 的 `sum()` 对浮点用 Neumaier 补偿求和。**改了 `psychology.py` / 信号函数必须同步 engine.js 并重跑对拍**。
 - **缺的两票**：手机版没有席位、库存/基差数据，信号只有资金、阶段、外盘、陷阱四项投票——和电脑版同一时刻的信号可能不同。
 - **红线导出**：`android/export_assets.py` 在电脑上把代码常量（剧本/品种档案/人设）导成 `assets/data.json`（进 git），把用户成交的统计结论（判停、失血时段、行为画像、规则、教练画像）导成 `assets/redline.json`（个人数据，不进 git，只打进自己的安装包）。有新成交后要重新导出 + 重打包。
-- **构建**：`android\build.bat`（先自动跑 export_assets.py → aapt2 → javac → jar → d8 → 塞 dex → zipalign → apksigner），SDK 在 `%USERPROFILE%\android-sdk`（build-tools 34.0.0 + platform-34，约 130MB，无 Gradle）。签名钥匙 `android/keystore/szd.jks` 首次生成，丢了就不能覆盖安装。产物 `android/dist/szd.apk` 约 240KB，当前 v1.21（versionCode 22）。构建后跑 `android\check_apk.py` 自检（包内文件与工作区一致、没有密钥特征）。
+- **构建**：`android\build.bat`（先自动跑 export_assets.py → aapt2 → javac → jar → d8 → 塞 dex → zipalign → apksigner），SDK 在 `%USERPROFILE%\android-sdk`（build-tools 34.0.0 + platform-34，约 130MB，无 Gradle）。签名钥匙 `android/keystore/szd.jks` 首次生成，丢了就不能覆盖安装。产物 `android/dist/szd.apk` 约 250KB，当前 v1.22（versionCode 23）。构建后跑 `android\check_apk.py` 自检（包内文件与工作区一致、没有密钥特征）。
 - **电脑上调试网页层**：`android/devserver.py`（127.0.0.1:8391，`/proxy` 是 Python 写的另一份转发，`/devkey` 借用电脑版配置的 DeepSeek Key；`/__fail?kline=404` / `?hq=502` / `?hq=0` / `?off` 在服务器这头模拟接口故障，刷新页面也还在）。要验安装包里那份转发（`Fetcher.java`）和原生桥那条路：`android\test_java.bat sim`（127.0.0.1:8392，页面照常、`/proxy` 走真 Fetcher，桥要在页面里补一行，见 `android/README.md`）。ZCode 内置浏览器设 390×844 视口即可；高level click 会超时，用 `evaluate(() => el.click())`。两个都是手动启动、用完停掉。
 - **开仓前自检（v1.1，2026-12-02）**：`assets/guard.js`（纯函数，`node android/test_guard.js` 测）。电脑版闸门读得到真实持仓/冷静期/当日盈亏，手机读不到，所以改成用户填三项（方向、手里已有几笔同品种同向仓、止损价）+ `redline.json` 的统计 + 当前快照，出红/黄/绿灯：品种判停、方向禁令、失血钟点、叠到 4 笔、抄底（低位阴跌/恐慌做多）、追多（高位加速做多）是红灯；减半、已有 1–2 笔同向、没写止损/放错侧、逆资金方向、引擎反向≥60 是黄灯；止损按 `data.multiplier` 折成「每手最多亏多少元」。规矩同电脑版：每条判定后面要有他自己的数字，没记录的品种不下结论。自检记录存本机 `localStorage szd.checks`，显示在红线页。同版还加了：`boot-check.js`（纯 ES5 环境自检，内核缺 BigInt/fetch 等时显示提示而不是白屏——**它必须保持 ES5，CSP 禁 eval 所以只能查对象**）、收盘后轮询 60 秒/快照 30 分钟（交易中 8 秒/60 秒）、失血钟点前 15 分钟预警、顶栏手动刷新、教练等待计时、表单聚焦时不重绘、键盘弹出时隐藏底栏、金融期货按无夜盘处理。
 - **手里的单 / v1.2（2026-12-02）**：电脑版的盾读得到期货通持仓，手机读不到，所以做成手动登记——品种页自检卡「登记这笔开仓」（方向、止损、手数，价格取最新价），存本机 `localStorage szd.pos = {open[], closed[]}`。`guard.js` 里 `tradingDay`（与 `_trading_day` 一致：北京 20:00 起算次日）、`posSummary`（同向已有几笔 / 今天已开几笔 / 上一笔亏损平仓几分钟前）、`closeCalc`（点数 × 乘数 × 手数 = 元、持时）、`positionAlerts`（拿过 `hold_cut_min`、同向叠到 `stack_limit`、今天开到 `discipline.daily_max_trades`）。顶部横幅优先级：手里的单（持时/叠加）> 失血钟点（整点 + 前 15 分钟）> 今日开到上限 > 行情错误——**正在冒的风险排在「别开新仓」前面**。自检卡自动带入「已有几笔同向」；新增两条判定：今天开到上限（红）、冷静期内（黄，文案说明亏后再开并不更差、只按规则提醒）。`redline.json` 多导出 `discipline: {daily_max_trades, cooling_min}`（电脑版 config 里 `weekly_max_trades`、`max_adds` 没被任何代码引用，不导出）。界面接线漏传 `book` 曾让两条新判定不生效——**加判定时要同时改 `test_guard.js` 和 `runCheckNow` 的 ctx**。
@@ -735,6 +735,16 @@ trader_profile.json  交易者画像（风格/教训/规则，注入 AI）
 - **教训**：写死的次数门槛，先拿真实数据数一数它平时多常触发——91% 的东西不叫判断；冒烟时看到不对劲的文字要当场查到底，这句「凌晨休市」放过去了，黄金、原油夜里就一直是错的。
 - **没验证**：真机；01:00–02:30 那一档的顶栏在真实页面上没看到（改完已过点，只有单元测试）；日盘实况。Mimosa 完整扫描没跑——不宣称项目安全。
 - **构建**：v1.21（versionCode 22，251,946 字节），aapt2 / apksigner v2+v3 / zipalign / `check_apk.py` 都过，包里的 `engine.js`、`sources.js` 带着新叫法；桌面 `安卓\散户之盾-v1.21.apk`（v1.20 已删）。
+
+## 两条动不动就挂的提示收紧（2026-12-08 周二夜里）
+
+接着上一轮的教训（写死的门槛先拿真实数据数触发率），把引擎里的规则在 16 个核心品种 3 个交易日的真实分钟线上过了一遍（日盘 441 / 夜盘 267 个时刻）。假突破、假跌破、扫损、双杀、尾盘反向都在 10% 以下；只有两条不对劲，v1.22 一起改了。**电脑版和安卓同步，电脑版重启服务后生效。**细则在 `android/README.md`「两条动不动就挂的提示收紧」。
+
+- **「开盘驱动」**：文档里一直写「早盘贡献 >60% 波幅」，代码里这个条件丢了——日盘 53% 的时刻都挂着，提示语还说「全天方向大概率早盘已定，午后多为回抽确认」（没做过统计）。现在要早盘那块占全天波幅六成以上才挂，证据里写上这一段的方向；提示语只说回放看到的（这样的 10 节里 6 节早盘和全天同向，样本小，不当定论）。日盘 53% → 25%。
+- **「整数关口」**：三位数的价格拿整十当关口、贴近开到 0.4%，日盘 32%、夜盘 45% 的时刻都挂着。现在按两位有效数字取（黄金 808 看的是 800），离关口不到步长的 6%（最宽 0.4%）才算贴近：日盘 8%、夜盘 9%。
+- **验证**：`test_sessions.py` 211 项、`android\test_engine.js` 7 组、对拍 16 个品种一致；两个真引擎在真实数据上新旧对照，日内模式除了开盘驱动以外一处没变。
+- **没验证**：真机；新提示语在日盘实盘页面上没见到；样本只有 3 个交易日。Mimosa 完整扫描没跑——不宣称项目安全。
+- **构建**：v1.22（versionCode 23，256,042 字节），aapt2 / apksigner v2+v3 / zipalign / `check_apk.py` 都过；桌面 `安卓\散户之盾-v1.22.apk`（v1.21 已删）。
 
 ## 当前架构快照（2026-11-10 凌晨，散户之盾 v3 形态）
 
