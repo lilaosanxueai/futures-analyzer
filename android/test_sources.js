@@ -150,10 +150,102 @@ const [NEW, OLD] = S.KLINE_URLS;
   for (const p of ["IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"]) assert.strictEqual(act(p, 4, "21:30"), false, p + " 没有夜盘");
   assert.strictEqual(act("XX", 4, "21:30"), true);
   assert.strictEqual(act("XX", 5, "00:30"), false);
-  // 大盘：商品三节 ∪ 金融期货 = 09:00–11:30、13:00–15:15
-  for (const [day, hm, want] of [[4, "08:50", false], [4, "09:00", true], [4, "10:20", true], [4, "13:10", true], [4, "15:10", true], [4, "15:20", false], [4, "21:00", true], [5, "02:29", true], [5, "02:30", false], [6, "21:30", false], [7, "00:30", false], [8, "00:30", true]])
-    assert.strictEqual(S.isTradingTime(at(day, hm)), want, "大盘 12-" + day + " " + hm);
-  ok("交易时段：日盘按品种分节、夜盘按品种分档，和 71 个品种的真实分钟线对得上");
+  // 盘面状态（缓存多久过期、快照多久重算看它）：live = 在交易；closing = 某一节刚收市不满 5 分钟；null = 休市。
+  // 「大盘有没有开盘」那个标志（isTradingTime）没有了：螺纹 23:00 收市之后，不该因为原油还在交易就跟着白算
+  assert.strictEqual(S.isTradingTime, undefined);
+  const state = (p, day, hm) => S.sessionState(p, NC, at(day, hm));
+  for (const [hm, want] of [["08:56", null], ["10:14", "live"], ["10:15", "closing"], ["10:19", "closing"], ["10:20", null], ["10:30", "live"],
+                            ["11:29", "live"], ["11:30", "closing"], ["11:35", null], ["13:30", "live"], ["14:59", "live"], ["15:00", "closing"], ["15:05", null],
+                            ["20:55", null], ["21:00", "live"], ["22:59", "live"], ["23:00", "closing"], ["23:04", "closing"], ["23:05", null], ["23:30", null]])
+    assert.strictEqual(state("RB", 4, hm), want, "螺纹周五 " + hm);
+  assert.strictEqual(state("RB", 4, "23:04:59"), "closing");                      // 按分钟算：到 23:04:59 都算刚收市
+  // 原油周五夜盘到周六 02:30：螺纹早就休市了它还在交易
+  assert.strictEqual(state("RB", 5, "00:30"), null);
+  for (const [hm, want] of [["00:30", "live"], ["02:29", "live"], ["02:30", "closing"], ["02:34", "closing"], ["02:35", null]])
+    assert.strictEqual(state("SC", 5, hm), want, "原油周六 " + hm);
+  // 没有夜盘的品种：15:05 之后到第二天开盘前一直是休市；周末也是
+  assert.strictEqual(state("LC", 4, "15:00"), "closing");
+  assert.strictEqual(state("LC", 4, "15:05"), null);
+  assert.strictEqual(state("LC", 4, "21:30"), null);
+  assert.strictEqual(state("RB", 6, "10:00"), null);
+  // 金融期货：股指小节不休息；国债 15:15 收
+  assert.strictEqual(state("IF", 4, "10:20"), "live");
+  assert.strictEqual(state("IF", 4, "13:10"), "live");
+  assert.strictEqual(state("T", 4, "15:14"), "live");
+  assert.strictEqual(state("T", 4, "15:15"), "closing");
+  assert.ok(["live", "closing", null].includes(S.sessionState("RB", NC)));       // 不传时间 = 现在
+  // 测试桩：把导出表上的 domesticSessionActive 换成恒真 / 恒假，sessionState 跟着变（内置浏览器里休市日模拟「交易中」靠的就是这个）
+  const savedActive = S.domesticSessionActive;
+  try {
+    S.domesticSessionActive = () => true;
+    assert.strictEqual(S.sessionState("RB", NC, at(6, "10:00")), "live");
+    S.domesticSessionActive = () => false;
+    assert.strictEqual(S.sessionState("RB", NC, at(4, "22:59")), null);
+  } finally { S.domesticSessionActive = savedActive; }
+  assert.strictEqual(state("RB", 4, "22:59"), "live");
+  ok("盘面状态按品种：交易中 / 刚收市 5 分钟 / 休市；换掉 domesticSessionActive 它也跟着变");
+
+  // ---- 缓存节奏（cacheStale / retryWait）：保质期按盘面状态分，休市的品种另有「收市之前做的要重做」这一条
+  const MIN = 60000, stale = (kind, st, age, last, nowMs) => S.cacheStale(kind, st, nowMs - age, last, nowMs);
+  // 在交易：日线 10 分钟、分钟线 45 秒、正在看的快照 60 秒、后台补算 2 分钟
+  assert.deepStrictEqual([["daily", 9 * MIN, false], ["daily", 10 * MIN, true], ["minute", 44000, false], ["minute", 45000, true], ["snap", 59000, false], ["snap", 60000, true],
+                          ["snapBg", 119000, false], ["snapBg", 120000, true]].map(([k, age]) => stale(k, "live", age, null, 1e12)),
+                         [false, true, false, true, false, true, false, true]);
+  // 刚收市：日线勤一点（2 分钟，最后一根的收盘价、结算价这时候才齐），其余和交易中一样
+  assert.deepStrictEqual([["daily", 119000, false], ["daily", 120000, true], ["minute", 44000, false], ["minute", 45000, true], ["snap", 59000, false], ["snap", 60000, true],
+                          ["snapBg", 119000, false], ["snapBg", 120000, true]].map(([k, age]) => stale(k, "closing", age, null, 1e12)),
+                         [false, true, false, true, false, true, false, true]);
+  // 休市：日线 6 小时、分钟线 10 分钟、快照和后台补算都是半小时
+  assert.deepStrictEqual([["daily", 6 * 3600000 - 1000, false], ["daily", 6 * 3600000, true], ["minute", 599000, false], ["minute", 600000, true], ["snap", 1799000, false], ["snap", 1800000, true],
+                          ["snapBg", 1799000, false], ["snapBg", 1800000, true]].map(([k, age]) => stale(k, null, age, null, 1e12)),
+                         [false, true, false, true, false, true, false, true]);
+  for (const k of ["daily", "minute", "snap", "snapBg"]) for (const st of ["live", "closing", null]) {
+    assert.strictEqual(S.cacheStale(k, st, undefined, null, 1e12), true);       // 还没有缓存：该做
+    assert.strictEqual(S.cacheStale(k, st, null, null, 1e12), true);
+  }
+  // 螺纹周五 23:00 收市，23:05（刚收市那 5 分钟过完）：收市之前（22:59:30）做的缓存就算保质期还长，也要重做一次；收市之后做的不用。
+  // 这里故意挑一个各样保质期都没到的时间（离收市 5 分钟：分钟线 10 分钟、快照半小时、日线 6 小时），过的只能是被这第二条规矩判出来的
+  const closed = at(4, "23:05"), lastTrade = at(4, "23:00");
+  for (const k of ["daily", "minute", "snap", "snapBg"]) {
+    assert.strictEqual(S.cacheStale(k, null, at(4, "22:59:30"), lastTrade, closed), true, k + "：收市之前做的要重做");
+    assert.strictEqual(S.cacheStale(k, null, at(4, "23:01"), lastTrade, closed), false, k + "：收市之后做的不用");
+    assert.strictEqual(S.cacheStale(k, null, at(4, "22:59:30"), null, closed), false, k + "：不知道最后一笔成交的时刻，就只看保质期");
+    assert.strictEqual(S.cacheStale(k, null, at(4, "22:59:30"), undefined, closed), false);
+    assert.strictEqual(S.cacheStale(k, null, at(4, "22:59:30"), at(4, "23:50"), closed), false, k + "：「最后一笔成交」比现在还晚（怪数据），不按它判");
+  }
+  // 盘面在动时不按「最后一笔成交」判：行情时间一直在往前走，按它判就成了每次都重拉
+  const live = at(4, "22:30");
+  assert.strictEqual(S.cacheStale("daily", "live", live - 60000, live - 2000, live), false);
+  assert.strictEqual(S.cacheStale("minute", "live", live - 60000, live - 2000, live), true);     // 这一个是过了 45 秒的保质期
+  assert.strictEqual(S.cacheStale("daily", "closing", at(4, "23:00:20"), at(4, "23:00:30"), at(4, "23:01")), false);   // 刚收市那 5 分钟里同理
+  // 今天的日线 bar 还没出来（dayBarDue）：螺纹周五 15:10 休市，行情说最后一笔 15:00:00，日线最后一根还是昨天（新浪当天这一根收盘之后才放）。
+  // 这时候日线一分钟前刚拉过也要重拉；快照 10 分钟重算一次；分钟线不受影响
+  const hqAt = (time, date) => ({ date: date || "2026-12-04", time: time }), dOld = [{ date: "2026-12-03" }], dNew = [{ date: "2026-12-04" }];
+  assert.deepStrictEqual([S.dayBarDue("RB", null, hqAt("15:00:00"), dOld), S.dayBarDue("RB", "closing", hqAt("15:00:00"), dOld),
+                          S.dayBarDue("RB", null, hqAt("14:59:59"), dOld), S.dayBarDue("RB", null, hqAt("13:30:00"), dOld),
+                          S.dayBarDue("T", null, hqAt("15:15:00"), dOld), S.dayBarDue("RB", null, hqAt("23:00:00"), dOld)],
+                         [true, true, true, true, true, true]);                                      // 最后一笔 23:00、今天的 bar 还没出，同理
+  assert.deepStrictEqual([S.dayBarDue("RB", null, hqAt("15:00:00"), dNew), S.dayBarDue("RB", "live", hqAt("15:00:00"), dOld),
+                          S.dayBarDue("RB", null, hqAt("11:30:00"), dOld), S.dayBarDue("RB", null, hqAt("10:15:00"), dOld),
+                          S.dayBarDue("T", null, hqAt("12:59:00"), dOld), S.dayBarDue("SC", null, hqAt("02:30:00", "2026-12-05"), dNew),
+                          S.dayBarDue("RB", null, hqAt("10:20:00"), dOld), S.dayBarDue("RB", null, hqAt("23:00:00"), dNew),
+                          S.dayBarDue("RB", null, null, dOld), S.dayBarDue("RB", null, hqAt("15:00:00"), [])],
+                         [false, false, false, false, false, false, false, false, false, false]);
+  // 上面依次是：今天的 bar 出来了；在交易时不按它判（盘中日线最后一根永远是昨天）；午间休市（日盘没完）；小节休息；国债 13:00 才开最后一节；
+  // 周六凌晨收盘的原油（行情日期是周六，日线里有周五就该满足）；上午成交的冷门品种；周末（行情日期是周五，日线里有周五）；没有行情；没有日线
+  const t15 = at(4, "15:10"), lastDay = at(4, "15:00");
+  assert.strictEqual(S.cacheStale("daily", null, t15 - MIN, lastDay, t15, true), true);                          // 日线：一分钟前刚拉过也重拉
+  assert.deepStrictEqual([9 * MIN, 10 * MIN].map(age => S.cacheStale("snapBg", null, t15 - age, lastDay, t15, true)), [false, true]);
+  assert.strictEqual(S.cacheStale("snap", null, t15 - 9 * MIN, lastDay, t15, true), false);
+  assert.strictEqual(S.cacheStale("minute", null, t15 - 9 * MIN, lastDay, t15, true), false);                   // 分钟线不受影响
+  assert.strictEqual(S.cacheStale("daily", "live", t15 - MIN, null, t15, true), false);                        // 在交易时不受影响
+  assert.strictEqual(S.cacheStale("daily", null, at(4, "15:05"), lastDay, t15, false), false);                    // bar 已经有了、又是收盘之后做的：只看保质期
+  assert.strictEqual(S.cacheStale("snapBg", "closing", at(4, "15:03") - 100000, lastDay, at(4, "15:03"), true), false);   // 刚收市那 5 分钟里照旧 2 分钟一次
+  assert.strictEqual(S.cacheStale("snapBg", "closing", at(4, "15:03") - 121000, lastDay, at(4, "15:03"), true), true);
+  // 算失败之后多久再试
+  assert.deepStrictEqual([S.retryWait("live", true), S.retryWait("live", false), S.retryWait("closing", true), S.retryWait("closing", false), S.retryWait(null, true), S.retryWait(null, false)],
+    [60000, 10000, 60000, 10000, 300000, 30000]);
+  ok("缓存节奏：保质期按品种的盘面状态分；休市的品种收市之前做的缓存要重做一次；今天的日线 bar 没出来时日线重拉、快照 10 分钟重算");
 
   // ---- 剔掉不在交易时段里的 bar。铜连续 2026-12-05 周六凌晨真实的最后几根 + 新浪错标成「下周一 00:00:00」的那一根
   //      （其实是周四 23:59–24:00 的线：开 93630 收 93660 持仓 195620，正好接在 23:59 收 93620 和 00:01 开 93650 之间）

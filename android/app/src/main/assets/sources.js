@@ -1,8 +1,9 @@
 /*
  * 散户之盾 · 手机独立版 —— 行情源解析与交易时段（纯函数，无 IO）
  *
- * 对应电脑版 app.py 的 _hq_quote / _parse_hf / _parse_diniw / is_trading_time / _market_session，
- * 以及 akshare 的 futures_zh_daily_sina / futures_zh_minute_sina 字段映射。
+ * 对应电脑版 app.py 的 _hq_quote / _parse_hf / _parse_diniw / day_sessions + domestic_session_active / _drop_off_session / _market_session，
+ * 以及 akshare 的 futures_zh_daily_sina / futures_zh_minute_sina 字段映射。sessionState 是手机版独有的：
+ * 电脑版是常开的服务，不需要按品种省着拉数据。
  * 实际网络请求由原生外壳的 Fetcher（/proxy）或电脑上的 devserver.py 代发。
  */
 (function (root, factory) {
@@ -177,16 +178,72 @@
     return new Date(now + (480 + new Date(now).getTimezoneOffset()) * 60000);
   }
 
-  /** 国内期货总体交易时段（任一品种在交易）：日盘 = 商品三节 ∪ 金融期货 → 09:00–11:30、13:00–15:15；夜盘最晚至 02:30 */
-  function isTradingTime(nowMs) {
-    const d = bjDate(nowMs);
-    const wd = (d.getDay() + 6) % 7; // 周一=0 … 周日=6
-    const nm = d.getHours() * 60 + d.getMinutes();
-    if (wd <= 4) {
-      if ((nm >= 540 && nm < 690) || (nm >= 780 && nm < 915)) return true;
-      if (nm >= 21 * 60) return true;
-    }
-    return nm < 150 && (wd === 5 || (wd >= 1 && wd <= 4));
+  /** 某一节收市之后还按「盘面在动」处理的时长：最后一根分钟线、日线要趁这时候拿全 */
+  const CLOSE_GRACE_MS = 5 * 60000;
+
+  /**
+   * 这个品种此刻的盘面状态。App 里「缓存多久过期、快照多久重算、失败了多久再试」都看它：
+   *   "live"     交易时段里；
+   *   "closing"  某一节刚收市不满 5 分钟——刚收那一刻新浪的最后一根线未必已经出来，趁这时候多拉几次；
+   *   null       休市。
+   * 原来看的是「大盘有没有开盘」：螺纹 23:00 收市后到 02:30 之间，只因为原油还在交易，页面开着就按交易中的节奏一直白算；
+   * 反过来 15:00 收盘那一刻大盘标志已经落了，最后一根线要等半小时后才补上。
+   * 判时段走的是导出表上的 domesticSessionActive——测试时把它换成恒真，这里也跟着变。
+   */
+  function sessionState(prefix, nightClose, nowMs) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    if (api.domesticSessionActive(prefix, nightClose, now)) return "live";
+    if (api.domesticSessionActive(prefix, nightClose, now - CLOSE_GRACE_MS)) return "closing";
+    return null;
+  }
+
+  /** 各处缓存的保质期（毫秒），按盘面状态分：live 在交易 / closing 刚收市 5 分钟内 / closed 休市 */
+  const TTL = {
+    daily: { live: 10 * 60000, closing: 120000, closed: 6 * 3600000 },     // 刚收市那两分钟勤一点：日线最后一根（收盘价、结算价）这时候才齐
+    minute: { live: 45000, closing: 45000, closed: 600000 },               // 休市后分钟线不再变，10 分钟换一次就够
+    snap: { live: 60000, closing: 60000, closed: 30 * 60000 },             // 正在看的那个品种的快照
+    snapBg: { live: 120000, closing: 120000, closed: 30 * 60000 },         // 后台补算（自选里别的品种）
+  };
+  /** 算失败之后隔多久再试：[算出来过（页面上还留着上一次的）, 从没算出来过（刚启动、网络慢，别让页面一直停在「分析中」）] */
+  const RETRY = { live: [60000, 10000], closing: [60000, 10000], closed: [300000, 30000] };
+
+  /** 今天的日线 bar 还没出来的期间，快照隔多久重算一次（重算就会去拉日线） */
+  const DUE_MS = 10 * 60000;
+
+  /**
+   * 日线里该有的最后一根还没有。新浪的日线盘中最后一根一直是昨天，当天这一根要收盘之后才放出来（2026-12-07 周一 12:23 实测：
+   * 上午成交 47 万手，日线最后一根还是 12-04）。条件：这个品种不在交易，行情里最后一笔成交落在它日盘最后一节里（螺纹 13:30 之后），
+   * 日线最后一根的日期却比行情日期早。
+   * 不会误判的几种：午间休市（最后一笔 11:30，日盘没完，本来就不该有今天这一根）；凌晨收盘的品种（最后一笔 02:30）；周末（行情日期是周五，
+   * 日线里有周五）；节假日（行情日期是上一个交易日，日线里有那一天）。最后一笔成交在上午的冷门品种认不出来，那种只按保质期。
+   */
+  function dayBarDue(prefix, state, quote, daily) {
+    if (state === "live" || !quote || !quote.date || !quote.time || !daily || !daily.length) return false;
+    const hm = String(quote.time).split(":").map(Number);
+    if (hm.length < 2 || !isFinite(hm[0]) || !isFinite(hm[1])) return false;
+    const last = daySessions(prefix).slice(-1)[0];
+    if (hm[0] * 60 + hm[1] < last[0]) return false;
+    return String(daily[daily.length - 1].date).slice(0, 10) < String(quote.date).slice(0, 10);
+  }
+
+  /**
+   * 一份缓存 / 快照是不是该重做了。kind = daily / minute / snap / snapBg；state = sessionState(...)；
+   * ts = 它是什么时候做的（没有就传 undefined）；lastMs = 这个品种行情里最后一笔成交的时刻（不知道传 null）；due = dayBarDue(...)。
+   * 三条规矩：①过了保质期；②品种休市了，可这份缓存比它行情里的「最后一笔成交」还早——那是收市之前做的，
+   * 收盘那几根线没拿全，要做一次（哪怕是 App 刚回到前台、已经收市很久了）；③今天的日线 bar 还没出来：日线每次重算都重拉，
+   * 快照 10 分钟重算一次（保质期 6 小时、半小时都是按「盘面不变了」定的，这时候盘面没变、数据源变了）。
+   * 盘面在动时不按②③判（行情时间一直往前走，按它判就成了每次都重拉；盘中日线最后一根永远是昨天）；「最后一笔成交」比现在还晚的（数据源给了怪时间）也不按②判。
+   */
+  function cacheStale(kind, state, ts, lastMs, now, due) {
+    if (ts === undefined || ts === null) return true;
+    if (now - ts >= TTL[kind][state || "closed"]) return true;
+    if (due && state !== "live" && kind !== "minute") return kind === "daily" || now - ts >= DUE_MS;
+    return state === null && lastMs !== null && lastMs !== undefined && lastMs < now && ts < lastMs;
+  }
+
+  /** 算失败之后隔多久再试（hadSnap = 以前算出来过） */
+  function retryWait(state, hadSnap) {
+    return RETRY[state || "closed"][hadSnap ? 0 : 1];
   }
 
   /** 没有夜盘的品种前缀。电脑版的 _NIGHT_CLOSE 表里它们是 null，随 data.json 导出；这里管的是表里没有的情况 */
@@ -286,7 +343,7 @@
     return pack("closed", "已收盘", until(h < 21 ? 0 : 1, 21, 0), "夜盘 21:00");
   }
 
-  return {
+  const api = {
     HQ_URL: HQ_URL,
     INTL_LIST: INTL_LIST,
     KLINE_URLS: KLINE_URLS,
@@ -301,11 +358,15 @@
     tryKline: tryKline,
     barLabelMs: barLabelMs,
     bjDate: bjDate,
-    isTradingTime: isTradingTime,
     daySessions: daySessions,
     nightCloseMin: nightCloseMin,
     domesticSessionActive: domesticSessionActive,
+    sessionState: sessionState,
+    dayBarDue: dayBarDue,
+    cacheStale: cacheStale,
+    retryWait: retryWait,
     dropOffSession: dropOffSession,
     marketSession: marketSession,
   };
+  return api;
 });

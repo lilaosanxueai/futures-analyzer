@@ -229,11 +229,30 @@
     return quoteReq;
   }
 
+  /**
+   * 这个品种此刻的盘面状态（sources.sessionState，看它自己的交易时段）："live" 在交易，"closing" 刚收市 5 分钟内，null 休市。
+   * 下面各处「缓存多久过期、快照多久重算、失败了多久再试」都按它来（规矩本身写在 sources.cacheStale / retryWait 里，能在 node 里测）。
+   * 原来看的是「大盘有没有开盘」：螺纹 23:00 收市后到 02:30 之间，只因为原油还在交易，页面开着就一直按交易中的节奏白算。
+   */
+  function sessionOf(sym, now) {
+    return st.data ? S.sessionState(pfxOf(sym), st.data.night_close, now === undefined ? Date.now() : now) : null;
+  }
+
+  /** 行情里最后一笔成交的时刻。休市之后它就停在收盘那一刻——比它还早的缓存，就是收市之前做的 */
+  function lastTradeMs(sym) {
+    const q = st.quotes[sym];
+    return q && q.date && q.time ? S.barLabelMs(q.date + " " + q.time) : null;
+  }
+
+  /** 今天的日盘收了、日线里却还没有今天这一根——这时候日线不算新鲜（怎么判、为什么不会误判，写在 sources.dayBarDue） */
+  function dayBarDue(sym, state) {
+    return S.dayBarDue(pfxOf(sym), state, st.quotes[sym], st.daily[sym] && st.daily[sym].rows);
+  }
+
   async function getDaily(sym, force) {
-    const now = Date.now();
+    const now = Date.now(), state = sessionOf(sym, now);
     const mem = st.daily[sym];
-    const ttl = S.isTradingTime(now) ? 10 * 60000 : 6 * 3600000;
-    if (mem && mem.rows && mem.rows.length && !force && now - mem.ts < ttl) return mem.rows;
+    if (mem && mem.rows && mem.rows.length && !force && !S.cacheStale("daily", state, mem.ts, lastTradeMs(sym), now, dayBarDue(sym, state))) return mem.rows;
     try {
       const rows = S.parseDaily(await klineText(S.DAY_PATH + sym + "&type=2021_04_12"));
       if (!rows || rows.length < 30) throw new Error("日线为空");
@@ -251,34 +270,35 @@
   }
 
   async function getMinute(sym, force) {
+    const now = Date.now();
     const m = st.min[sym];
-    const ttl = S.isTradingTime() ? 45000 : 600000;   // 收盘后分钟线不再变，10 分钟换一次就够
-    if (!force && m && Date.now() - m.ts < ttl) return m.rows;
+    if (!force && m && !S.cacheStale("minute", sessionOf(sym, now), m.ts, lastTradeMs(sym), now)) return m.rows;
     // 不在交易时段里的 bar 剔掉再缓存（sources.dropOffSession 里有来龙去脉）：不剔的话周末的日内读数会被那根错标的线带偏
     const rows = S.dropOffSession(S.parseMinute(await klineText(S.MIN_PATH + sym + "&type=1")), pfxOf(sym), st.data.night_close);
     if (!rows) throw new Error("分钟线解析失败");
-    st.min[sym] = { ts: Date.now(), rows: rows };
+    st.min[sym] = { ts: now, rows: rows };
     return rows;
   }
 
-  async function getIntl() {
-    if (st.intl.length && Date.now() - st.intlTs < 30000) return st.intl;
-    try {
-      st.intl = S.parseIntl(await sinaText(S.HQ_URL + S.INTL_LIST), st.data.intl_defs);
-      st.intlTs = Date.now();
-    } catch (e) { /* 外盘拿不到不影响主流程 */ }
-    return st.intl;
-  }
-
-  /** 快照多久算过期：盘面在动时 60 秒；收盘后盘面不变，半小时 */
-  function snapTtl() {
-    return S.isTradingTime() ? 60000 : 30 * 60000;
+  let intlReq = null;   // 正在路上的外盘请求。启动、后台补算都是几个品种同时算，主循环也要——并发的共用这一个，别各拉一遍（2026-12-07 实测启动时同一个请求发了 3 次）
+  function getIntl() {
+    if (st.intl.length && Date.now() - st.intlTs < 30000) return Promise.resolve(st.intl);
+    if (intlReq) return intlReq;
+    intlReq = (async () => {
+      try {
+        st.intl = S.parseIntl(await sinaText(S.HQ_URL + S.INTL_LIST), st.data.intl_defs);
+        st.intlTs = Date.now();
+      } catch (e) { /* 外盘拿不到不影响主流程 */ }
+      finally { intlReq = null; }
+      return st.intl;
+    })();
+    return intlReq;
   }
 
   /** 某品种的完整快照 + 信号（过期才重算；并发请求合并） */
   function ensureSnap(sym, force) {
-    const c = st.snaps[sym];
-    if (c && !force && Date.now() - c.ts < snapTtl()) return Promise.resolve(c);
+    const c = st.snaps[sym], now = Date.now(), state = sessionOf(sym, now);
+    if (c && !force && !S.cacheStale("snap", state, c.ts, lastTradeMs(sym), now, dayBarDue(sym, state))) return Promise.resolve(c);
     if (st.busy[sym]) return st.busy[sym];
     st.busy[sym] = (async () => {
       await refreshQuotes();
@@ -309,8 +329,7 @@
    * 以前算出来过的等长一点——页面上还留着上一次的结果。
    */
   function failWait(sym) {
-    if (S.isTradingTime()) return st.snaps[sym] ? 60000 : 10000;
-    return st.snaps[sym] ? 300000 : 30000;
+    return S.retryWait(sessionOf(sym), !!st.snaps[sym]);
   }
 
   /** 把一次失败记下来：页面显示原因，并且隔一会儿再去试。不记的话 ensureStale 会立刻重试 → 失败 → 重绘 → 再重试，整条链不让出主线程，页面直接卡死 */
@@ -321,11 +340,14 @@
 
   const queued = {};   // 已经排进某一批后台补算的品种（renderTab 每次都会调 ensureStale，别让同一个品种被起跑两次）
 
-  /** 自选里快照过期的，后台补算一遍再刷新当前页（盘面在动时 2 分钟，收盘后半小时）。刚失败的先放着，到点再试 */
+  /** 自选里快照过期的，后台补算一遍再刷新当前页（盘面在动、刚收市时 2 分钟，休市后半小时；收市之前算的、今天的日线 bar 还没出来的也算过期）。刚失败的先放着，到点再试 */
   function ensureStale() {
-    const now = Date.now(), limit = S.isTradingTime() ? 120000 : 30 * 60000;
-    const stale = st.watch.filter(s => !st.busy[s] && !queued[s] && !(st.snapFail[s] && now - st.snapFail[s] < failWait(s)) &&
-      (!st.snaps[s] || now - st.snaps[s].ts > limit));
+    const now = Date.now();
+    const stale = st.watch.filter(s => {
+      const state = sessionOf(s, now);
+      return !st.busy[s] && !queued[s] && !(st.snapFail[s] && now - st.snapFail[s] < failWait(s)) &&
+        S.cacheStale("snapBg", state, st.snaps[s] && st.snaps[s].ts, lastTradeMs(s), now, dayBarDue(s, state));
+    });
     if (!stale.length) return;
     for (const s of stale) queued[s] = true;
     inBatches(stale, 3, s => ensureSnap(s).catch(e => { noteFail(s, e); return null; }))
@@ -1876,8 +1898,9 @@
     if (st.current) {
       const c = st.snaps[st.current];
       // 正在看的这个品种：过期就重算；刚失败过的隔 15 秒再试（人还盯着这页，比后台的勤一点）
-      const failedRecently = st.snapFail[st.current] && Date.now() - st.snapFail[st.current] < 15000;
-      if (!failedRecently && (!c || Date.now() - c.ts > snapTtl())) ensureSnap(st.current).then(renderSheet).catch(e => { noteFail(st.current, e); renderSheet(); });
+      const now = Date.now(), state = sessionOf(st.current, now);
+      const failedRecently = st.snapFail[st.current] && now - st.snapFail[st.current] < 15000;
+      if (!failedRecently && S.cacheStale("snap", state, c && c.ts, lastTradeMs(st.current), now, dayBarDue(st.current, state))) ensureSnap(st.current).then(renderSheet).catch(e => { noteFail(st.current, e); renderSheet(); });
       else renderSheet();
     }
   }
