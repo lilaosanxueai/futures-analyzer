@@ -230,29 +230,63 @@
     return d;
   }
 
+  /** 把周末跳过去：周五夜盘、周六凌晨的时刻和行情都属于下周一。id 是交易日的 UTC 零点 */
+  const skipWeekend = id => {
+    const wd = (new Date(id).getUTCDay() + 6) % 7;         // 0 = 周一 … 6 = 周日
+    return id + (wd === 5 ? 2 : wd === 6 ? 1 : 0) * DAY;
+  };
+
   /**
-   * 把实时价并进最后一根 K 线。分钟线的最新价可以并进收盘（并更新持仓）；
-   * 日 / 周 / 月线还能并进当天的最高 / 最低——分钟 K 线不能，因为行情里的高低是「当日」的，不是这一根的。
-   * span：大于 0 是分钟数，0 是日线，"week" / "month" 是周线 / 月线。
+   * 行情属于哪个交易日（UTC 零点，能和日线的日期直接比）。行情里的开高低收、量、持仓是按交易日算的
+   * （2026-12-07 拿 1 分钟线对过：螺纹当天的开盘价 3043 就是前一晚 21:00 的第一笔，最高最低也对得上），日期却是日历日：
+   * 晚上 20:00 之后算下一个工作日，周六凌晨也算下周一。认不出时间返回 null。
+   */
+  function quoteDay(q) {
+    const ms = parseBarTime(q.date + " " + q.time);
+    return ms === null ? null : skipWeekend(tradingDayId(ms));
+  }
+
+  /**
+   * 把实时价并进最后一根 K 线。分钟线的最新价可以并进收盘（并更新持仓）——分钟 K 线不能并高低，行情里的高低是「当日」的，不是这一根的。
+   * 日 / 周 / 月线看行情的交易日（quoteDay）：新浪的日线**盘中最后一根一直是昨天**，当天这一根收盘之后才放，所以
+   *   行情的交易日比手里最后一根还新 → 那是数据源还没有的一根：日线照行情另起一根（标 live），周 / 月线并进正在走的这一根
+   *     （新的一周 / 一个月就另起一根），这一根里还没有今天的成交量，要加上；
+   *   行情的交易日就是最后一根的 → 日线里已经有今天这一根了（收盘后放出来的），并进去也只是原样。
+   * 以前拿行情的日历日期判断：晚上 21:00 之后，夜盘的价会被并进「今天这根已经走完的日线」——收盘价变成夜盘价、成交量被换成夜盘以来的量。
    */
   function applyLive(bars, q, qMs, span) {
     if (!bars.length || q.last === null || q.last === undefined) return bars;
     const last = bars[bars.length - 1];
-    const minute = typeof span === "number" && span > 0;
-    // 实时价按真实时刻落在哪一根里：分钟线看它所在的 N 分钟桶；日 / 周 / 月线看它这一天在不在这一根的时间范围内
-    const day = parseDay(q.date);
-    const inside = minute ? Math.floor(qMs / (span * 60000)) * span * 60000 === last.ms
-      : day !== null && day >= last.pstart && day < last.pend;
-    if (!inside) return bars;
-    last.close = q.last;
-    if (q.position !== null && q.position !== undefined) last.position = q.position;
-    if (!minute) {
-      if (q.high !== null && q.high !== undefined && q.high > last.high) last.high = q.high;
-      if (q.low !== null && q.low !== undefined && q.low < last.low) last.low = q.low;
-      // 成交量只有日线能直接替换：周 / 月线的量是好几天的合计，用当天的量替换会漏掉前几天
-      if (span === 0 && q.volume !== null && q.volume !== undefined) last.volume = q.volume;
-      if (day > last.end) last.end = day;   // 这一根还在走，标签跟着最新的交易日
+    if (typeof span === "number" && span > 0) {
+      // 实时价按真实时刻落在哪一根里：分钟线看它所在的 N 分钟桶
+      if (Math.floor(qMs / (span * 60000)) * span * 60000 !== last.ms) return bars;
+      last.close = q.last;
+      if (q.position !== null && q.position !== undefined) last.position = q.position;
+      return bars;
     }
+    const day = quoteDay(q);
+    if (day === null || day < last.end) return bars;        // 行情比手里的日线还旧
+    const pos = q.position === null || q.position === undefined ? last.position : q.position;
+    if (day >= last.pend) {                                 // 新的一个交易日 / 一周 / 一个月：数据源还没有这一根，照行情另起一根
+      const d = new Date(day);
+      const pstart = span === "week" ? day - ((d.getUTCDay() + 6) % 7) * DAY : span === "month" ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) : day;
+      const num = v => (typeof v === "number" && v > 0 ? v : q.last);
+      const b = { ms: day, span: span === "week" ? "w" : span === "month" ? "m" : span, open: num(q.open), high: Math.max(num(q.high), q.last), low: Math.min(num(q.low), q.last), close: q.last,
+        volume: q.volume || 0, position: pos };
+      b.pstart = pstart;
+      b.pend = span === "week" ? pstart + 7 * DAY : span === "month" ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) : day + DAY;
+      b.end = day;
+      b.live = true;
+      bars.push(b);
+      return bars;
+    }
+    if (span === 0 || last.live) last.volume = q.volume || 0;  // 日线、自己起的那一根：成交量就是行情里的
+    else if (day > last.end) last.volume += q.volume || 0;     // 周 / 月线：这一根还没有今天的成交量，加上
+    last.close = q.last;
+    last.position = pos;
+    if (q.high !== null && q.high !== undefined && q.high > last.high) last.high = q.high;
+    if (q.low !== null && q.low !== undefined && q.low < last.low) last.low = q.low;
+    last.end = day;                                         // 这一根还在走，标签跟着最新的交易日
     return bars;
   }
 
@@ -294,10 +328,10 @@
 
   /**
    * 某一时刻落在哪一根 K 线上（下标；不在任何一根里返回 -1）。分钟线按它所在的 N 分钟桶算；
-   * 日 / 周 / 月线按「交易日」算——夜盘属于下一个交易日，和日线的日期是同一个口径。
+   * 日 / 周 / 月线按「交易日」算——夜盘属于下一个交易日，和日线的日期是同一个口径；周五夜盘、周六凌晨算下周一。
    */
   function barIndexAt(bars, ts) {
-    const day = tradingDayId(ts);
+    const day = skipWeekend(tradingDayId(ts));    // 周五夜盘、周六凌晨算下周一——日 K 上那一根是照行情起的（或收盘后新浪放出来的）
     for (let i = 0; i < (bars || []).length; i++) {
       const b = bars[i];
       if (typeof b.span === "number" && b.span > 0) {
@@ -840,6 +874,7 @@
     timelineData: timelineData,
     appendLive: appendLive,
     applyLive: applyLive,
+    quoteDay: quoteDay,
     aggregate: aggregate,
     dailyBars: dailyBars,
     periodic: periodic,

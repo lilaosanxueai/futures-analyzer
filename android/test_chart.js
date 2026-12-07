@@ -163,8 +163,67 @@ C.applyLive(wb, { date: "2026-12-08", time: "10:00:00", last: 17, position: 1600
 assert.deepStrictEqual([wb[1].close, wb[1].end, C.barTime(wb[1]), C.fullTime(wb[1])], [17, id("2026-12-08"), "12-08", "12-07~12-08"]);
 let mb = C.periodic(days, "month");
 C.applyLive(mb, { date: "2027-01-06", time: "10:00:00", last: 28, high: 28, low: 20, volume: 1, position: 2600 }, bj("2027-01-06", "10:00"), "month");
-assert.deepStrictEqual([mb[2].close, mb[2].high, mb[2].low, mb[2].volume, mb[2].position, mb[2].end], [28, 28, 20, 490, 2600, id("2027-01-06")]);
-ok("周线 / 月线的最后一根跟着实时价走（不替换成交量）");
+assert.deepStrictEqual([mb[2].close, mb[2].high, mb[2].low, mb[2].volume, mb[2].position, mb[2].end], [28, 28, 20, 491, 2600, id("2027-01-06")]);   // 490 + 今天 1：数据源还没有 01-06 这一根
+ok("周线 / 月线的最后一根跟着实时价走；数据源还没有今天这一根时，成交量加上今天的");
+// 日线里已经有这一根（收盘后放出来的）→ 只并收盘、高低、持仓，成交量不动
+wb = C.periodic(days.slice(0, 7), "week");
+C.applyLive(wb, { date: "2026-12-08", time: "15:00:00", last: 19, volume: 999 }, bj("2026-12-08", "15:00"), "week");
+assert.strictEqual(wb[1].volume, 310);
+ok("日线里已经有今天这一根时，周线 / 月线的成交量不被替换");
+
+// ---- 日 K 上「今天」这一根：新浪的日线盘中最后一根一直是昨天，当天这一根收盘之后才放（2026-12-07 实测）。
+//      行情里的开高低收、量、持仓是按交易日算的，拿它另起一根
+const q1 = { date: "2026-12-07", time: "10:00:00", open: 3043, high: 3047, low: 3025, last: 3029, volume: 566496, position: 1529409 };
+let db1 = C.dailyBars(days.slice(0, 5));                    // 日线到 12-04（周五）
+assert.strictEqual(db1.length, 5);
+C.applyLive(db1, q1, bj("2026-12-07", "10:00"), 0);
+assert.strictEqual(db1.length, 6);
+assert.deepStrictEqual(db1[5], { ms: id("2026-12-07"), span: 0, open: 3043, high: 3047, low: 3025, close: 3029, volume: 566496, position: 1529409,
+                                 end: id("2026-12-07"), pstart: id("2026-12-07"), pend: id("2026-12-08"), live: true });
+assert.deepStrictEqual([C.barTime(db1[5]), C.fullTime(db1[5]), C.barIndexAt(db1, bj("2026-12-07", "10:30"))], ["12-07", "12-07", 5]);   // 今天下的单落在这一根上
+C.applyLive(db1, Object.assign({}, q1, { time: "10:05:00", high: 3049, last: 3031, volume: 570000 }), bj("2026-12-07", "10:05"), 0);   // 行情跳了一下：还是这一根
+assert.deepStrictEqual([db1.length, db1[5].close, db1[5].high, db1[5].low, db1[5].volume], [6, 3031, 3049, 3025, 570000]);
+// 均线跟着这一根走：MA5 的最后一个值是最近 5 根（含今天）的平均
+assert.strictEqual(C.maSeries(db1.map(b => b.close), 5).pop(), (12 + 13 + 14 + 15 + 3031) / 5);
+// 收盘后新浪把今天这一根放出来了：日线里已经有 12-07，行情还是 15:00 的 → 不另起、原样并进去
+let db2 = C.dailyBars(days.slice(0, 6));
+C.applyLive(db2, { date: "2026-12-07", time: "15:00:00", open: 15, high: 17, low: 14, last: 16, volume: 150, position: 1500 }, bj("2026-12-07", "15:00"), 0);
+assert.deepStrictEqual([db2.length, db2[5].close, db2[5].volume, db2[5].live], [6, 16, 150, undefined]);
+// 晚上 21:30：夜盘属于下一个交易日（周二）。以前按日历日期判，会并进「周一这根已经走完的日线」——收盘价被改成夜盘价、成交量被换成夜盘的量
+C.applyLive(db2, { date: "2026-12-07", time: "21:30:00", open: 40, high: 44, low: 39, last: 43, volume: 77, position: 1600 }, bj("2026-12-07", "21:30"), 0);
+assert.deepStrictEqual([db2.length, db2[5].close, db2[5].high, db2[5].volume, db2[6].ms, db2[6].open, db2[6].close, db2[6].volume, db2[6].pend],
+                       [7, 16, 17, 150, id("2026-12-08"), 40, 43, 77, id("2026-12-09")]);
+// 周五夜盘、周六凌晨 → 都算下周一
+const fri = days.slice(0, 5);
+let db3 = C.dailyBars(fri);
+C.applyLive(db3, { date: "2026-12-04", time: "21:30:00", open: 40, high: 44, low: 39, last: 43, volume: 77 }, bj("2026-12-04", "21:30"), 0);
+let db4 = C.dailyBars(fri);
+C.applyLive(db4, { date: "2026-12-05", time: "01:00:00", open: 40, high: 44, low: 39, last: 43, volume: 90 }, bj("2026-12-05", "01:00"), 0);
+assert.deepStrictEqual([db3.length, db3[5].ms, C.barTime(db3[5]), db4.length, db4[5].ms], [6, id("2026-12-07"), "12-07", 6, id("2026-12-07")]);
+// 周五 15:00 的行情（周末看的）：就是最后一根的交易日，不另起
+let db5 = C.dailyBars(fri);
+C.applyLive(db5, { date: "2026-12-04", time: "15:00:00", last: 15, position: 1400 }, bj("2026-12-04", "15:00"), 0);
+assert.strictEqual(db5.length, 5);
+// 行情里缺开高低（刚开盘、冷门合约）：都按最新价；持仓缺了沿用原来的
+let db6 = C.dailyBars(fri);
+C.applyLive(db6, { date: "2026-12-07", time: "09:01:00", open: null, high: null, low: null, last: 3000, volume: 12 }, bj("2026-12-07", "09:01"), 0);
+assert.deepStrictEqual([db6[5].open, db6[5].high, db6[5].low, db6[5].position], [3000, 3000, 3000, 1400]);
+// 周线：周一（这一周才第一天，周线里还没有这一周）→ 另起一根；这一周已走了周一、行情是周二 → 并进这一根
+let wb2 = C.periodic(fri, "week");
+C.applyLive(wb2, q1, bj("2026-12-07", "10:00"), "week");
+assert.deepStrictEqual(wb2[1], { ms: id("2026-12-07"), span: "w", open: 3043, high: 3047, low: 3025, close: 3029, volume: 566496, position: 1529409,
+                                end: id("2026-12-07"), pstart: id("2026-12-07"), pend: id("2026-12-14"), live: true });
+C.applyLive(wb2, Object.assign({}, q1, { time: "10:05:00", last: 3031, volume: 570000 }), bj("2026-12-07", "10:05"), "week");
+assert.strictEqual(wb2[1].volume, 570000);                  // 自己起的那一根：换成行情里的量
+// 月线：新的一年的第一个交易日 → 另起一根
+let mb2 = C.periodic(days.slice(0, 11), "month");           // 到 12-31
+C.applyLive(mb2, { date: "2027-01-04", time: "10:00:00", open: 24, high: 26, low: 23, last: 25, volume: 240, position: 2400 }, bj("2027-01-04", "10:00"), "month");
+assert.deepStrictEqual([mb2.length, mb2[2].ms, mb2[2].pstart, mb2[2].pend, mb2[2].open, mb2[2].close, mb2[2].volume], [3, id("2027-01-04"), id("2027-01-01"), id("2027-02-01"), 24, 25, 240]);
+// 行情属于哪个交易日
+assert.deepStrictEqual([["2026-12-07", "10:00"], ["2026-12-07", "21:30"], ["2026-12-08", "00:30"], ["2026-12-04", "21:30"], ["2026-12-05", "01:00"], ["2026-12-05", "10:00"], ["2026-12-04", "15:00"]]
+  .map(([d, t]) => C.quoteDay({ date: d, time: t + ":00" })), [id("2026-12-07"), id("2026-12-08"), id("2026-12-08"), id("2026-12-07"), id("2026-12-07"), id("2026-12-07"), id("2026-12-04")]);
+assert.strictEqual(C.quoteDay({ date: "坏", time: "" }), null);
+ok("日 K / 周 K / 月 K 上「今天」这一根：新浪的日线当天这一根收盘后才放，盘中照行情另起一根；夜盘算下一个交易日，不再并进走完的那一根");
 
 // ---- 分时数据：取最近一个交易日，铺到时间轴上，均价累计
 const D1 = "2026-12-02", D2 = "2026-12-03";
@@ -292,6 +351,11 @@ assert.strictEqual(C.barIndexAt(wB, bj("2026-12-08", "10:00")), -1);
 assert.strictEqual(C.barIndexAt(mB, bj("2026-12-04", "10:00")), 0);
 assert.strictEqual(C.barIndexAt([], bj("2026-12-04", "10:00")), -1);
 assert.strictEqual(C.barIndexAt(null, Date.now()), -1);
+// 周五夜盘、周六凌晨的单算下周一：日 K 上那一根是照行情起的 → 落在上面；图上没有这一根时（比如没接实时价）照旧不画
+const friLive = C.applyLive(C.dailyBars(fri), { date: "2026-12-04", time: "21:30:00", open: 40, high: 44, low: 39, last: 43, volume: 77 }, bj("2026-12-04", "21:30"), 0);
+assert.deepStrictEqual([C.barIndexAt(friLive, bj("2026-12-04", "21:30")), C.barIndexAt(friLive, bj("2026-12-05", "01:00")), C.barIndexAt(friLive, bj("2026-12-04", "14:00")),
+                        C.barIndexAt(C.dailyBars(fri), bj("2026-12-04", "21:30")), C.barIndexAt(friLive, bj("2026-12-05", "10:00"))],
+                       [5, 5, 4, -1, 5]);                        // 周五白天的单还在周五那一根；周末手动登记的单落在下周一那一根
 ok("下单落在哪一根 K 线：分钟线按所在的桶、日线按交易日（夜盘归次日）、周月线按覆盖范围");
 
 const tlN = C.timelineData([
