@@ -376,8 +376,17 @@
     return out;
   }
 
-  /** 这一天分时图的「昨结」：日线里该交易日之前最后一根的结算价；找不到就用行情里的昨结 */
-  function settleFor(tday, daily, fallback) {
+  /**
+   * 分时图的「昨结」。行情里的昨结和分时图这一节对得上（行情的最后一笔就落在这一节里）就用它——卡片上的涨跌幅、K 线的参照用的也是它；
+   * 对不上、或者行情里没有，才去日线里找该交易日之前最后一根的结算价。
+   * 不能日线优先：主力合约换月那天，日线最后一根还是老合约的结算价，分时图上已经是新合约的价
+   *（2026-12-09 凌晨的原油：日线 12-08 那根结算 591.4，行情里的昨结 577.4，现价 577 一带——拿 591.4 当中轴，整张图偏 2.4%）。
+   * quote = 行情对象（prev_settle / date / time），没有就传 null
+   */
+  function settleFor(tday, daily, quote) {
+    const qSettle = quote && quote.prev_settle ? quote.prev_settle : null;
+    const qMs = quote && quote.date && quote.time ? parseBarTime(quote.date + " " + quote.time) : null;
+    if (qSettle && tday !== null && tday !== undefined && qMs !== null && tradingDayId(qMs) === tday) return qSettle;
     let best = null, settle = null;
     if (tday !== null && tday !== undefined) {
       for (const r of daily || []) {
@@ -387,7 +396,7 @@
       }
       if (settle !== null) return settle;
     }
-    return fallback === undefined ? null : fallback;
+    return qSettle;
   }
 
   /** 价格的小数位数：跟着最新价的位数走（原油 622.9 是一位，玉米 2177 是整数） */
@@ -419,7 +428,7 @@
       const qMs = q && q.date && q.time ? parseBarTime(q.date + " " + q.time) : null;
       if (st.period === "timeline") {
         if (!st.tl) st.tl = timelineData(st.minute, st.prefix, st.nightClose);
-        st.settle = settleFor(st.tl.tday, st.daily, q && q.prev_settle !== undefined ? q.prev_settle : null);
+        st.settle = settleFor(st.tl.tday, st.daily, q || null);
         if (hasLast && qMs !== null) appendLive(st.tl, q, qMs);
       } else {
         // span：分钟数（1/5/15/30/60）、0（日K）、"week" / "month"

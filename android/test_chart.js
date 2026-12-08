@@ -282,12 +282,23 @@ ok("实时价：分时线接到当前这一分钟，最后一根 K 线跟着实�
 
 // ---- 昨结
 const daily = [{ date: "2026-12-02", settle: 3340 }, { date: "2026-12-03", settle: 3369 }, { date: "2026-12-04", settle: 3400 }];
-assert.strictEqual(C.settleFor(id("2026-12-04"), daily, 1), 3369);     // 12-04 这个交易日的昨结 = 12-03 的结算价
-assert.strictEqual(C.settleFor(id("2026-12-03"), daily, 1), 3340);
-assert.strictEqual(C.settleFor(id("2026-12-01"), daily, 7), 7);        // 之前没有日线 → 用行情里的昨结
-assert.strictEqual(C.settleFor(null, daily, 7), 7);
-assert.strictEqual(C.settleFor(id("2026-12-04"), null, undefined), null);
-ok("昨结：日线里该交易日之前最后一根的结算价，没有就退回行情");
+assert.strictEqual(C.settleFor(id("2026-12-04"), daily, null), 3369);     // 没有行情：日线里该交易日之前最后一根的结算价
+assert.strictEqual(C.settleFor(id("2026-12-03"), daily, null), 3340);
+assert.strictEqual(C.settleFor(id("2026-12-01"), daily, null), null);
+assert.strictEqual(C.settleFor(null, daily, null), null);
+assert.strictEqual(C.settleFor(id("2026-12-04"), null, null), null);
+// 行情里的昨结：和分时图这一节是同一个交易日就用它（卡片上的涨跌幅、K 线用的也是这个数）
+const qSame = { prev_settle: 3380, date: "2026-12-03", time: "21:30:00" };                  // 周三夜盘 → 归周四这个交易日
+assert.strictEqual(C.settleFor(id("2026-12-04"), daily, qSame), 3380);                       // 行情优先，不看日线里 12-03 那根的 3369
+assert.strictEqual(C.settleFor(id("2026-12-03"), daily, qSame), 3340);                       // 行情是别的交易日的：这一节按日线算
+assert.strictEqual(C.settleFor(id("2026-12-04"), daily, { prev_settle: 0, date: "2026-12-03", time: "21:30:00" }), 3369);   // 行情里没有昨结
+assert.strictEqual(C.settleFor(id("2026-12-04"), null, qSame), 3380);                        // 没有日线、对得上：用行情
+assert.strictEqual(C.settleFor(id("2026-12-01"), daily, qSame), 3380);                       // 日线里没有更早的：用行情
+// 换月那天（2026-12-09 凌晨的原油）：日线最后一根还是老合约的结算价 591.4，行情里是新合约的昨结 577.4，现价 577 一带——中轴要画在 577.4
+//（行情零点以后的日期是日历日：周三凌晨 02:16 的日期是 12-09）
+const rolled = [{ date: "2026-12-07", settle: 593.0 }, { date: "2026-12-08", settle: 591.4, low: 579 }];
+assert.strictEqual(C.settleFor(id("2026-12-09"), rolled, { prev_settle: 577.4, date: "2026-12-09", time: "02:16:59" }), 577.4);
+ok("昨结：行情里的昨结和分时图这一节是同一个交易日就用它（换月那天日线最后一根是老合约的），对不上或者没有才用日线，再没有就退回行情");
 
 // ---- 显示用格式
 assert.strictEqual(C.decimalsOf(622.9), 1);
