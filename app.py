@@ -3846,9 +3846,8 @@ async def _hq_quote(symbol: str) -> Optional[dict]:
     }
 
 
-# 主力合约解析：主连代码（MA0）→ 按成交量判定的主力月份合约（如 MA2703），缓存 30 分钟。
-# 只给要具体月份的接口用（席位持仓）。行情自己走连续合约（见 fetch_quote）：新浪的连续合约按持仓量映射，
-# 换月那几周和成交量最大的那个月份不是同一个合约，行情要是跟着成交量走，就和分钟线 / 日线对不上
+# 主力合约解析：主连代码（MA0）→ 新浪这个连续合约此刻跟的是哪个月份合约（如 MA2703），缓存 30 分钟。
+# 只给要具体月份的接口用（席位持仓）。行情、分钟线、日线都按连续合约算，席位也得是同一个合约的（见 fetch_quote）
 _DOM_TTL = 1800.0
 _dom_cache: dict[str, tuple[float, str]] = {}
 _CFFEX_PREFIX = {"IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"}
@@ -3877,13 +3876,19 @@ async def _dominant_contract(symbol: str) -> Optional[str]:
     cached = _dom_cache.get(pfx)
     if cached and loop_now - cached[0] < _DOM_TTL:
         return cached[1]
-    url = "https://hq.sinajs.cn/list=" + ",".join(f"nf_{pfx}{mo}" for mo in _candidate_months())
+    # 连续合约的行情就是它背后那个合约的行情原样照抄——成交量、持仓量一模一样（2026-12-12 凌晨拿 61 个品种核过，61 个都对得上）。
+    # 按这个认；认不出来（刚换月、缺字段）退回持仓量最大的那个。
+    # 以前按成交量挑：换月那几周成交量最大的常常还是快到期的近月（当晚 61 个里有 7 个：焦煤 / 玻璃 / PTA / LPG / 工业硅 / 烧碱 / 菜油），
+    # 席位上的增减是移仓不是方向，和页面其余的部分也不是同一个合约
+    codes = [f"{pfx}{mo}" for mo in _candidate_months()] + [f"{pfx}0"]
+    # 原始 URL（逗号不可 URL 编码，params 方式会被新浪拒）
+    url = "https://hq.sinajs.cn/list=" + ",".join(f"nf_{c}" for c in codes)
     try:
         r = await _hq_client().get(url, headers={"Referer": "https://finance.sina.com.cn"})
         txt = r.content.decode("gbk", errors="replace")
     except Exception:
         return cached[1] if cached else None
-    best, best_vol = None, 0.0
+    rows: dict[str, tuple[float, float]] = {}
     for line in txt.strip().split("\n"):
         mm = re.search(r'hq_str_nf_(\w+)="([^"]*)"', line)
         if not mm or not mm.group(2):
@@ -3892,12 +3897,16 @@ async def _dominant_contract(symbol: str) -> Optional[str]:
         if len(f) < 15:
             continue
         try:
-            vol = float(f[14])
+            rows[mm.group(1)] = (float(f[14]), float(f[13]))   # 成交量、持仓量
         except ValueError:
             continue
-        if vol > best_vol:
-            best, best_vol = mm.group(1), vol
-    if best and best_vol > 0:
+    cont = rows.pop(f"{pfx}0", None)
+    best = None
+    if cont and cont[1] > 0:
+        best = next((code for code, vo in rows.items() if vo == cont), None)
+    if best is None and rows:
+        best = max(rows, key=lambda code: rows[code][1])
+    if best:
         _dom_cache[pfx] = (loop_now, best)
         return best
     return cached[1] if cached else None
@@ -5201,7 +5210,7 @@ async def fetch_quote(symbol: str) -> dict:
     # 行情、分钟线、日线一律用同一个连续合约（symbol 本身，新浪按持仓量映射）。以前行情按成交量另挑一个主力月份合约，而分钟线 / 日线
     # 还是连续合约——换月那几周两边不是同一个合约：2026-12-11 的 PTA，行情是 TA2701（成交量最大），分钟线是 TA2703（持仓量最大），
     # 差 100 多个点，分时图的昨结线和最新价都飘在价格线外面；原油那天盘中还从 SC2701 换成 SC2702，行情凭空跳了 10 个点。
-    # 安卓版一直用的就是连续合约，两边现在一致。席位数据仍按成交量主力查（那个接口要具体月份），见 _seat_data
+    # 安卓版一直用的就是连续合约，两边现在一致。席位数据要具体月份，查的是连续合约背后那一个（见 _dominant_contract）
     if market_of(symbol) != "CFFEX":
         try:
             hq = await _hq_quote(symbol)

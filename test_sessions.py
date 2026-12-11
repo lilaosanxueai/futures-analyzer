@@ -640,6 +640,52 @@ def test_quote_uses_continuous_contract() -> None:
     check(got.get("last") == 3366.0 and got.get("symbol") == "MA0" and "contract" not in got and got.get("date") == "2026-12-04", f"行情是连续合约的：{got}")
 
 
+def test_dominant_contract_tracks_continuous() -> None:
+    """席位数据查的月份合约 = 连续合约背后那一个：连续合约的行情就是它的原样照抄（成交量、持仓量一模一样）。
+    以前按成交量挑：2026-12-11 的 PTA 挑到 TA2701（成交量最大、快到期），而页面其余部分按连续合约（TA2703）算，席位上的增减是移仓不是方向。
+    三个数的比例取自 2026-12-12 凌晨的真实行情"""
+    import app
+
+    def hq(code: str, vol: int, oi: int) -> str:
+        return f'var hq_str_nf_{code}="PTA{code[2:]},225959,5776.000,5792.000,5690.000,0.000,5710.000,5712.000,5714.000,0.000,5964.000,44,3,{oi},{vol},郑,PTA,2026-12-11,1";\n'
+
+    real = hq("TA2701", 282889, 632959) + hq("TA2702", 80971, 216508) + hq("TA2703", 220255, 733731)     # 成交量最大的是 2701
+    asked = []
+
+    class _Resp:
+        def __init__(self, text: str):
+            self.content = text.encode("gbk")
+
+    class _Client:
+        def __init__(self, text: str):
+            self.text = text
+
+        async def get(self, url, params=None, headers=None):
+            asked.append(url)
+            return _Resp(self.text)
+
+    async def resolve(text: str, sym: str = "TA0"):
+        app._hq_client, app._dom_cache = (lambda: _Client(text)), {}
+        return await app._dominant_contract(sym), await app._dominant_contract(sym)
+
+    saved = (app._hq_client, app._dom_cache)
+    try:
+        got = asyncio.run(resolve(real + hq("TA0", 220255, 733731)))          # 连续合约照抄的是 2703
+        check(got == ("TA2703", "TA2703"), f"连续合约跟的是 TA2703，不是成交量最大的 TA2701：{got}")
+        check(len(asked) == 1 and "nf_TA0" in asked[0], f"同一次请求里带上连续合约，第二次走缓存：{asked}")
+        got = asyncio.run(resolve(real + hq("TA0", 282889, 632959)))          # 连续合约还在 2701 上（持仓量最大的是 2703）：照它自己走的算
+        check(got[0] == "TA2701", f"连续合约跟的是 TA2701：{got}")
+        got = asyncio.run(resolve(real))                                      # 没有连续合约的行情：退回持仓量最大的
+        check(got[0] == "TA2703", f"认不出来时退回持仓量最大的：{got}")
+        got = asyncio.run(resolve(real + hq("TA0", 0, 0)))                    # 连续合约没有持仓（死品种）
+        check(got[0] == "TA2703", f"连续合约持仓为 0 时退回持仓量最大的：{got}")
+        got = asyncio.run(resolve(""))
+        check(got == (None, None), f"什么都没拿到：{got}")
+        check(asyncio.run(resolve(real, "TA2703"))[0] is None and asyncio.run(resolve(real, "IF0"))[0] is None, "具体月份、金融期货不解析")
+    finally:
+        app._hq_client, app._dom_cache = saved
+
+
 def main() -> int:
     if hasattr(sys.stdout, "buffer"):
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
