@@ -325,8 +325,24 @@
   const loOf = r => f(r.low) || f(r.close);
   const volOf = r => f(r.volume) || 0;
 
-  function intradayFlow(minute) {
-    // 日内量价仓结构（博弈的即时战场）：区间分位/短时动能/日内八状态/量能比
+  /**
+   * 行情里的最高最低并进这个交易日的当日区间：返回 [高, 低]，不该并就返回 null（和 psychology._quote_day_range 逐字对应）。
+   * 分钟线是每分钟抓几次快照拼出来的，极值总会漏掉一两个 tick，急跌急涨那几分钟还滞后几十秒（2026-12-11 13:34 的甲醇：
+   * 行情最低 3135，分钟线 3145）。行情是逐笔的，和页头的最高 / 最低是同一组数。
+   * 三个前提：①行情的最后一笔和分钟线是同一个合约（差得超过 0.5% 的是换月那会儿）；②行情的最后一笔就落在这个交易日里；
+   * ③每一头最多宽 1%。行情里没有日期 / 最高最低就不并
+   */
+  function quoteDayRange(day, last, hi, lo, quote) {
+    if (!quote) return null;
+    const qLast = f(quote.last), qHi = f(quote.high), qLo = f(quote.low);
+    if (!qLast || !qHi || !qLo || qHi < qLo || !last) return null;
+    if (Math.abs(qLast / last - 1) > 0.005) return null;
+    if (tradingDayOf(String(quote.date === undefined || quote.date === null ? "" : quote.date) + " " + String(quote.time === undefined || quote.time === null ? "" : quote.time)) !== day) return null;
+    return [qHi <= hi * 1.01 ? Math.max(hi, qHi) : hi, qLo >= lo * 0.99 ? Math.min(lo, qLo) : lo];
+  }
+
+  function intradayFlow(minute, quote) {
+    // 日内量价仓结构（博弈的即时战场）：区间分位/短时动能/日内八状态/量能比。quote = 实时行情，有就把它的最高最低并进当日区间
     const out = {
       day_high: null, day_low: null, pos_pct: null, vwap: null, vwap_dev: null,
       chg5m: null, chg15m: null, chg30m: null, pos_chg15: null, pos_chg30: null,
@@ -348,6 +364,8 @@
     const last = f(rows[n - 1].close);
     out.day_high = Math.max.apply(null, today.map(hiOf));
     out.day_low = Math.min.apply(null, today.map(loOf));
+    const merged = quoteDayRange(day, last, out.day_high, out.day_low, quote === undefined ? null : quote);
+    if (merged) { out.day_high = merged[0]; out.day_low = merged[1]; }
     const rng = out.day_high - out.day_low;
     out.pos_pct = rng > 0 ? pyRound((last - out.day_low) / rng * 100, 1) : 50.0;
     const vsum = sum(today.map(volOf));
@@ -618,8 +636,11 @@
             `日内低点 ${g6(dayLow)} 曾跌破开盘区间下沿 ${g6(irLow)}，现价已收回区间内（${g6(last)}）`,
             "打穿收回 + 若伴随放量长下影 = 打掉割肉盘后收回：跌破追空者被反手收割，下方「支撑破了」是错觉");
         }
-        // T3 双杀：日内高低点显著分离且都离开盘很远
-        if (dayHigh / opens - 1 > 0.006 && 1 - dayLow / opens > 0.006 && Math.abs(hiI - loI) >= 30) {
+        // T3 双杀：日内高低点显著分离、两条腿差不多长。后两个条件是 2026-12-11 那个暴跌日补的：那天 16 个核心品种里 5 个
+        //（原油 / PTA / 甲醇 / 黄金 / 白银）开盘第一根冲了一下就是全天的最高，之后一路下跌，也挂着「先冲高后跳水 = 双杀日，不宜恋战」。
+        // 开盘头 5 根里的极点不算一条腿；短腿不到长腿三分之一的，是一波走完（和 psychology.py 的 T3 同一套条件）
+        const upLeg = dayHigh / opens - 1, downLeg = 1 - dayLow / opens;
+        if (upLeg > 0.006 && downLeg > 0.006 && Math.abs(hiI - loI) >= 30 && Math.min(hiI, loI) >= 5 && Math.min(upLeg, downLeg) >= Math.max(upLeg, downLeg) / 3) {
           const upFirst = hiI < loI;
           add("double_kill",
             `日内先${upFirst ? "冲高" : "跳水"}至${upFirst ? "高 " + g6(dayHigh) : "低 " + g6(dayLow)}`
@@ -812,7 +833,7 @@
   function analyze(symbol, name, quote, daily, minute) {
     const ts = trendStats(daily);
     const cap = capitalFlow(daily);
-    const intra = intradayFlow(minute);
+    const intra = intradayFlow(minute, quote);
     const regimeKey = regime(ts, cap);
     const play = D.playbooks[regimeKey];
 

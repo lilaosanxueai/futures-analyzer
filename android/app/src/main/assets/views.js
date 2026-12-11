@@ -41,12 +41,24 @@
     /** 「这单最多亏多少元」的三个快捷档位（元，整个仓位）。只是帮你把金额换算成价位，不是从成交里统计出来的数 */
     const STOP_LOSSES = [100, 200, 300];
 
+    /**
+     * 这个品种的价格位数：看最近的价（行情 + 分钟线 + 日线）里带小数最多的那个，不只看最新价——
+     * 原油最新价落在整数上的那一会儿，558.9 会被四舍五入成 559（等于现价）
+     */
+    function decOf(sym) {
+      const C = window.SzdChart;
+      if (!C) return 2;
+      const m = st.min && st.min[sym], c = st.snaps && st.snaps[sym];
+      return C.priceDecimals(st.quotes[sym] || null, m ? m.rows : null, c ? c.daily : null);
+    }
+
     /** 这单最多亏 loss 元时的止损价；没有行情 / 乘数算不出（返回 null） */
     function stopHint(dir, lots, sym, loss, last, mult) {
-      const dec = window.SzdChart ? window.SzdChart.decimalsOf(last) : 2;
-      return G.stopFor(loss, dir, last, mult, lots, dec);
+      return G.stopFor(loss, dir, last, mult, lots, decOf(sym));
     }
-    const hintTxt = v => (v === null || v === undefined ? "--" : String(v));
+
+    /** 档位上的止损价照这个品种的位数写（原油的 560.0 不写成 560）；没有就是 -- */
+    const hintTxt = (v, sym) => (v === null || v === undefined ? "--" : window.SzdChart ? window.SzdChart.fmtP(v, decOf(sym)) : String(v));
 
     /**
      * 快捷档位的按钮：点一下把反推出来的止损价填进 target 指的那个输入框（app.js 处理）。
@@ -56,14 +68,14 @@
       const last = st.quotes[sym] && st.quotes[sym].last, mult = st.data.multiplier[pfxOf(sym)] || null;
       if (!(last > 0) || !mult) return "";
       return `<div class="presets stopchips" data-target="${esc(target)}"><span class="muted small">不知道写哪？按这单最多亏：</span>${STOP_LOSSES.map(n =>
-        `<button type="button" class="smallbtn" data-loss="${n}">${n} 元 → <span data-f="${hookPrefix}-${n}">${vol === false ? "" : esc(hintTxt(stopHint(dir, lots, sym, n, last, mult)))}</span></button>`).join("")}</div>`;
+        `<button type="button" class="smallbtn" data-loss="${n}">${n} 元 → <span data-f="${hookPrefix}-${n}">${vol === false ? "" : esc(hintTxt(stopHint(dir, lots, sym, n, last, mult), sym))}</span></button>`).join("")}</div>`;
     }
 
     /** 快捷档位上跟着行情变的那几个价格（给 app.js 原地更新用） */
     function stopChipFields(dir, lots, sym, hookPrefix) {
       const last = st.quotes[sym] && st.quotes[sym].last, mult = st.data.multiplier[pfxOf(sym)] || null;
       if (!(last > 0) || !mult) return [];
-      return STOP_LOSSES.map(n => ({ f: hookPrefix + "-" + n, base: "", text: hintTxt(stopHint(dir, lots, sym, n, last, mult)), cls: "" }));
+      return STOP_LOSSES.map(n => ({ f: hookPrefix + "-" + n, base: "", text: hintTxt(stopHint(dir, lots, sym, n, last, mult), sym), cls: "" }));
     }
 
     /** 补 / 改止损价的小表单：出现在那一行下面（行情页的持仓行和品种页的持仓条共用一份） */

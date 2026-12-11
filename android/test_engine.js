@@ -195,4 +195,41 @@ assert.deepStrictEqual(zone(103.4), []);                                        
 assert.deepStrictEqual(zone(49.9), ["现价 49.9 贴近整数关口 50"]);
 ok("开盘驱动要早盘那块贡献六成以上的波幅，并写上这一段的方向；整数关口按两位有效数字取（三位数看整百），离关口不到步长的 6%、最宽 0.4% 才算贴近");
 
-console.log("引擎「今天」的口径全部通过（7 组）");
+// ---- 双杀：两条腿差不多长，开盘头 5 根里的极点不算一条腿（和 test_sessions.py 的 test_double_kill_legs 对应）
+// 2026-12-11 暴跌日：16 个核心品种里 5 个开盘第一根冲了一下就是全天最高，之后一路下跌，却挂着「先冲高后跳水 = 双杀日，此日不宜恋战」
+const t0 = S.barLabelMs("2026-12-07 09:01:00");
+const legs = (nFlat, spike, tail) => Array.from({ length: 150 }, (_, i) => {            // 先 nFlat 根平在 100，下一根是 spike，平到 10:30，最后 60 根平在 tail
+  const c = i >= 90 ? tail : 100;
+  const b = run(label(t0 + i * 60000).slice(0, 16), 1, c, c, c, c)[0];
+  return i === nFlat ? Object.assign(b, { high: spike[0], low: spike[1] }) : b;
+});
+const dk = rows => E.detectTraps(rows, ts, cap, {}, "观察期").filter(t => t.type === "double_kill").map(t => t.evidence);
+assert.deepStrictEqual(dk(legs(0, [106.4, 99.9], 96.9)), []);                           // 开盘那一根的冲高不算一条腿
+assert.deepStrictEqual(dk(legs(4, [103, 99.9], 97)), []);                               // 头 5 根里的极点还不算
+assert.deepStrictEqual(dk(legs(5, [103, 99.9], 97)), ["日内先冲高至高 103，后跳水至低 97（高低点相差 85 分钟）"]);
+assert.deepStrictEqual(dk(legs(6, [106.4, 99.9], 96.9)), ["日内先冲高至高 106.4，后跳水至低 96.9（高低点相差 84 分钟）"]);
+assert.deepStrictEqual(dk(legs(6, [100.1, 97], 103)), ["日内先跳水至低 97，后拉升至高 103（高低点相差 84 分钟）"]);
+assert.deepStrictEqual(dk(legs(6, [100.1, 99.3], 103)), []);                             // 跌 0.7%、涨 3%：短腿不到长腿的三分之一，是一波走完
+assert.deepStrictEqual(dk(legs(6, [100.1, 99.3], 102)), ["日内先跳水至低 99.3，后拉升至高 102（高低点相差 84 分钟）"]);
+assert.deepStrictEqual(dk(legs(6, [100.5, 99.9], 99.5)), []);                            // 两头都不到 0.6%
+ok("双杀：开盘头 5 根里的极点不算一条腿，短腿得到长腿的三分之一；暴跌日里开盘冲一下就一路跌的那种不再叫双杀日");
+
+// ---- 当日区间带上行情里的最高最低（和 test_sessions.py 的 test_day_range_with_quote 对应）
+// 分钟线的极值总会漏一两个 tick，急跌那几分钟还滞后几十秒（2026-12-11 13:34 的甲醇：行情最低 3135，分钟线 3145）
+const qr = run("2026-12-07 09:01", 40, 100, 103, 99, 100);                               // 周一日盘，分钟线：高 103 / 低 99 / 最新 100
+const rangeOf = (rows, q) => { const x = E.intradayFlow(rows, q); return [x.day_high, x.day_low, x.pos_pct]; };
+const qSame = { date: "2026-12-07", time: "09:40:00", last: 100, high: 103.5, low: 98.8 };
+assert.deepStrictEqual(rangeOf(qr), [103, 99, 25]);                                      // 没有行情只按分钟线
+assert.deepStrictEqual(rangeOf(qr, null), [103, 99, 25]);
+assert.deepStrictEqual(rangeOf(qr, qSame), [103.5, 98.8, 25.5]);                         // 同一个交易日：并进来
+assert.deepStrictEqual(rangeOf(qr, Object.assign({}, qSame, { date: "2026-12-04", time: "14:30:00", high: 110, low: 95 })), [103, 99, 25]);   // 别的交易日的行情是旧的
+assert.deepStrictEqual(rangeOf(qr, Object.assign({}, qSame, { date: "", time: "09:40:00" })), [103, 99, 25]);   // 没有日期
+assert.deepStrictEqual(rangeOf(qr, Object.assign({}, qSame, { last: 102 })), [103, 99, 25]);          // 差 2%：换月那会儿不是同一个合约
+assert.deepStrictEqual(rangeOf(qr, Object.assign({}, qSame, { high: 104.2, low: 98.9 })), [103, 98.9, 26.8]);    // 高出 1% 以上的那一头不并，低的那头照并
+assert.deepStrictEqual(rangeOf(qr, Object.assign({}, qSame, { high: null })), [103, 99, 25]);
+assert.deepStrictEqual(rangeOf(qr, {}), [103, 99, 25]);
+assert.deepStrictEqual(rangeOf(qr, Object.assign({}, qSame, { high: 101, low: 100.5 })), [103, 99, 25]);  // 行情的区间在分钟线里面：不窄回去
+assert.deepStrictEqual(rangeOf(run("2026-12-04 21:01", 40, 95, 96, 94, 95), { date: "2026-12-05", time: "00:10:00", last: 95, high: 96.2, low: 93.8 }), [96.2, 93.8, 50]);   // 周五夜盘 + 周六凌晨的行情
+ok("当日区间带上行情里的最高最低：同一个合约、同一个交易日才并，每一头最多宽 1%；和页头的最高 / 最低是同一组数");
+
+console.log("引擎「今天」的口径全部通过（9 组）");

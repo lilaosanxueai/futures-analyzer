@@ -323,6 +323,8 @@ ${(() => {
 
   // 日内分时走势（1 分钟线 + 均价线 + 昨结基准 + 持仓止损/入场线；品种博弈页停留时每分钟自动刷新）
   let intradayTimer = null;
+  /** 一个价格带几位小数（去掉末尾的 0）：玉米 2177 → 0，原油 559.8 → 1，黄金 808.32 → 2 */
+  const priceDecimals = (v) => { const s = String(+v), i = s.indexOf("."); return i < 0 ? 0 : Math.min(4, s.length - i - 1); };
   async function loadIntradayChart(sym) {
     try {
       const d = await api("/api/intraday/" + encodeURIComponent(sym));
@@ -353,6 +355,8 @@ ${(() => {
       const mut = cs.getPropertyValue("--muted").trim() || "#8a93a6";
       const danger = cs.getPropertyValue("--danger").trim() || "#ef4444";
       const prices = items.map((x) => x.p);
+      // 价格带几位小数：看这一段分钟线、昨结、现价里带小数最多的那个（原油 / 焦炭一位、黄金两位）。以前一律按整数画，原油的昨结 580.7 写成 581
+      const dec = Math.min(3, Math.max(0, ...prices.map(priceDecimals), priceDecimals(d.prev_settle || 0), d.last != null ? priceDecimals(d.last) : 0));
       const vals = prices.concat(items.map((x) => x.a));
       if (d.prev_settle) vals.push(d.prev_settle);
       if (d.last != null) vals.push(d.last);  // 实时价可能超出分钟线范围，纳入刻度防圆点出界
@@ -369,7 +373,7 @@ ${(() => {
         const yy = top + f * (h - top - bottom);
         ctx.beginPath(); ctx.moveTo(40, yy); ctx.lineTo(w - 8, yy); ctx.stroke();
         const val = hi - f * (hi - lo);
-        ctx.fillText(val.toFixed(0), 2, yy + 3);
+        ctx.fillText(val.toFixed(dec), 2, yy + 3);
       });
       // 昨结基准（虚线）
       if (d.prev_settle) {
@@ -379,7 +383,7 @@ ${(() => {
         ctx.beginPath(); ctx.moveTo(40, y(d.prev_settle)); ctx.lineTo(w - 8, y(d.prev_settle)); ctx.stroke();
         ctx.restore();
         ctx.fillStyle = mut;
-        ctx.fillText("昨结 " + Number(d.prev_settle).toFixed(0), w - 78, y(d.prev_settle) - 4);
+        ctx.fillText("昨结 " + Number(d.prev_settle).toFixed(dec), w - 78, y(d.prev_settle) - 4);
       }
       // 持仓线：入场（灰点线）与止损（红虚线）——危险线看得见
       if (hold) {
@@ -388,13 +392,13 @@ ${(() => {
         ctx.strokeStyle = cs.getPropertyValue("--text").trim() || "#d6dce5";
         ctx.beginPath(); ctx.moveTo(40, y(hold.entry)); ctx.lineTo(w - 8, y(hold.entry)); ctx.stroke();
         ctx.fillStyle = mut;
-        ctx.fillText("入场 " + Number(hold.entry).toFixed(0), 44, y(hold.entry) - 4);
+        ctx.fillText("入场 " + Number(hold.entry).toFixed(dec), 44, y(hold.entry) - 4);
         if (hold.stop != null) {
           ctx.setLineDash([7, 4]);
           ctx.strokeStyle = danger; ctx.lineWidth = 1.6;
           ctx.beginPath(); ctx.moveTo(40, y(hold.stop)); ctx.lineTo(w - 8, y(hold.stop)); ctx.stroke();
           ctx.fillStyle = danger;
-          ctx.fillText("止损 " + Number(hold.stop).toFixed(0), 44, y(hold.stop) - 4);
+          ctx.fillText("止损 " + Number(hold.stop).toFixed(dec), 44, y(hold.stop) - 4);
         }
         ctx.restore();
       }
@@ -414,7 +418,7 @@ ${(() => {
       const lx = x(items.length - 1), ly = y(last);
       ctx.fillStyle = lineColor;
       ctx.beginPath(); ctx.arc(lx, ly, 3, 0, 7); ctx.fill();
-      const tag = Number(last).toFixed(1);
+      const tag = Number(last).toFixed(dec);
       ctx.font = "bold 11px sans-serif";
       const tw = ctx.measureText(tag).width + 8;
       ctx.fillStyle = lineColor;

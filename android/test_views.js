@@ -70,6 +70,14 @@ ok("教练快捷问题：手里有单时换成怎么处理手里的单");
   st.editStopId = null;
   html = V2.positionsCard();
   assert.ok(html.includes("止损价到了（3410）") && html.includes('>改 ✎</button>'));
+  // 原油：最新价正好落在整数上（559.0）。位数跟着分钟线走（一位）——以前只看最新价，558.9 / 558.8 / 558.7 全被四舍五入成 559（等于现价）
+  st.quotes = { SC0: { last: 559, name: "上海原油" } };
+  st.data.multiplier = { SC: 1000 };
+  st.min = { SC0: { rows: [{ datetime: "2026-12-11 13:37:00", open: 559.1, high: 559.3, low: 559, close: 559.1 }, { datetime: "2026-12-11 13:38:00", open: 559.1, high: 559.2, low: 559, close: 559 }] } };
+  assert.deepStrictEqual(V2.stopChipFields("long", 1, "SC0", "scug").map(x => x.text), ["558.9", "558.8", "558.7"]);
+  assert.deepStrictEqual(V2.stopChipFields("short", 1, "SC0", "scug").map(x => x.text), ["559.1", "559.2", "559.3"]);
+  st.quotes.SC0 = { last: 560, name: "上海原油" };                                                    // 正好是 560.0：照一位写，不写成 560
+  assert.deepStrictEqual(V2.stopChipFields("long", 1, "SC0", "scug").map(x => x.text), ["559.9", "559.8", "559.7"]);
   // 没有行情 / 乘数：不给快捷档位
   st.quotes = {};
   assert.strictEqual(V2.stopChipFields("long", 1, "MA0", "csug").length, 0);

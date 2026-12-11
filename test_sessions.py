@@ -495,6 +495,59 @@ def test_open_drive_and_round_zone() -> None:
         check(zone(last) == want, f"现价 {last}：{zone(last)}")
 
 
+def test_double_kill_legs() -> None:
+    """「日内双杀」要两条腿差不多长，开盘头 5 根里的极点不算一条腿。
+    2026-12-11 暴跌日：16 个核心品种里 5 个（原油 / PTA / 甲醇 / 黄金 / 白银）开盘第一根冲了一下就是全天最高，之后一路下跌，
+    却挂着「先冲高后跳水 = 双杀日，此日不宜恋战」。回放 16 个品种 103 节：某一刻挂着过双杀的 13 节里，这 5 节拿掉，其余 8 节保留"""
+    day = "2026-12-07"
+    flat = lambda c: (c, c, c, c)     # 一根平着的线
+
+    def legs(n_flat: int, spike: tuple, tail: float) -> list[dict]:
+        """150 根：先 n_flat 根平在 100，下一根是 spike（开 100、收 100，高 / 低由 spike 给），再平到 10:30，最后 60 根平在 tail"""
+        head = _run(f"{day} 09:01", n_flat, *flat(100))
+        t = (datetime.strptime(f"{day} 09:01", "%Y-%m-%d %H:%M") + timedelta(minutes=n_flat)).strftime("%Y-%m-%d %H:%M:%S")
+        return head + [bar(t, 100, spike[0], spike[1], 100, 10, 194000)] + _run(f"{day} 09:{2 + n_flat:02d}", 89 - n_flat, *flat(100)) + _run(f"{day} 10:31", 60, *flat(tail))
+
+    def dk(rows: list[dict]) -> list[str]:
+        return [t["evidence"] for t in psy.detect_traps(rows, {"last": 100.0}, {"oi_pct": None}, {}, "观察期") if t["type"] == "double_kill"]
+
+    # 开盘那一根冲到 106.4 就是最高（涨 6.4%），之后一路跌到 96.9（跌 3.1%）：开盘那一根不算一条腿
+    check(dk(legs(0, (106.4, 99.9), 96.9)) == [], f"开盘第一根的冲高不算双杀：{dk(legs(0, (106.4, 99.9), 96.9))}")
+    check(dk(legs(4, (103, 99.9), 97)) == [], f"头 5 根里的极点还不算：{dk(legs(4, (103, 99.9), 97))}")
+    check(dk(legs(5, (103, 99.9), 97)) == ["日内先冲高至高 103，后跳水至低 97（高低点相差 85 分钟）"], f"第 6 根起的极点才算：{dk(legs(5, (103, 99.9), 97))}")
+    check(dk(legs(6, (106.4, 99.9), 96.9)) == ["日内先冲高至高 106.4，后跳水至低 96.9（高低点相差 84 分钟）"], f"冲高之后跳水：{dk(legs(6, (106.4, 99.9), 96.9))}")
+    check(dk(legs(6, (100.1, 97), 103)) == ["日内先跳水至低 97，后拉升至高 103（高低点相差 84 分钟）"], f"先跳水后拉升：{dk(legs(6, (100.1, 97), 103))}")
+    # 短腿不到长腿的三分之一：早盘小跌 0.7%，之后一路涨 3%——是一波走完，不是双杀
+    check(dk(legs(6, (100.1, 99.3), 103)) == [], f"两条腿差太多不算双杀：{dk(legs(6, (100.1, 99.3), 103))}")
+    check(dk(legs(6, (100.1, 99.3), 102)) == ["日内先跳水至低 99.3，后拉升至高 102（高低点相差 84 分钟）"], f"跌 0.7%、涨 2%：过了三分之一，算：{dk(legs(6, (100.1, 99.3), 102))}")
+    check(dk(legs(6, (100.5, 99.9), 99.5)) == [], f"两头都不到 0.6%：{dk(legs(6, (100.5, 99.9), 99.5))}")
+
+
+def test_day_range_with_quote() -> None:
+    """当日区间带上行情里的最高最低。分钟线的极值总会漏一两个 tick（2026-12-11 周五夜盘收市后量 15 个品种：行情的最高 7 个更高、
+    8 个持平，最低 9 个更低、6 个持平，没有一个更靠里），急跌那几分钟还滞后几十秒（当天 13:34 的甲醇：行情最低 3135，分钟线 3145）。
+    三个前提：同一个合约、同一个交易日、每一头最多宽 1%"""
+    rows = _run("2026-12-07 09:01", 40, 100, 103, 99, 100)                 # 周一日盘，分钟线：高 103 / 低 99 / 最新 100
+
+    def got(r: list[dict], quote) -> tuple:
+        x = psy.intraday_flow(r, quote)
+        return (x["day_high"], x["day_low"], x["pos_pct"])
+
+    check(got(rows, None) == (103.0, 99.0, 25.0), f"没有行情只按分钟线：{got(rows, None)}")
+    same = {"date": "2026-12-07", "time": "09:40:00", "last": 100, "high": 103.5, "low": 98.8}
+    check(got(rows, same) == (103.5, 98.8, 25.5), f"同一个交易日：并进来：{got(rows, same)}")
+    check(got(rows, dict(same, date="2026-12-04", time="14:30:00", high=110, low=95)) == (103.0, 99.0, 25.0), "别的交易日的行情是旧的，不并")
+    check(got(rows, dict(same, date="", time="09:40:00")) == (103.0, 99.0, 25.0), "行情里没有日期：不并")
+    check(got(rows, dict(same, last=102)) == (103.0, 99.0, 25.0), "行情和分钟线差 2%：换月那会儿不是同一个合约，不并")
+    check(got(rows, dict(same, high=104.2, low=98.9)) == (103.0, 98.9, 26.8), f"高出 1% 以上的那一头不并（防坏数），低的那头照并：{got(rows, dict(same, high=104.2, low=98.9))}")
+    check(got(rows, dict(same, high=None)) == (103.0, 99.0, 25.0) and got(rows, {}) == (103.0, 99.0, 25.0), "行情里没有最高 / 最低就不并")
+    check(got(rows, dict(same, high=101, low=100.5)) == (103.0, 99.0, 25.0), "行情的区间在分钟线里面：不窄回去")
+    # 周五夜盘的分钟线 + 周六凌晨的行情：同一个交易日（都归下周一）
+    night = _run("2026-12-04 21:01", 40, 95, 96, 94, 95)
+    check(got(night, {"date": "2026-12-05", "time": "00:10:00", "last": 95, "high": 96.2, "low": 93.8}) == (96.2, 93.8, 50.0),
+          f"周五夜盘：{got(night, {'date': '2026-12-05', 'time': '00:10:00', 'last': 95, 'high': 96.2, 'low': 93.8})}")
+
+
 def test_get_minute_filters() -> None:
     import app
 
@@ -518,12 +571,17 @@ def test_get_minute_filters() -> None:
     check(got[1]["close"] == 94210.0 and got[1]["position"] == 194352.0, "字段照旧（close / position）")
 
 
+# 新浪 hq 行情的真实一行（2026-12-04 收盘后的甲醇连续）：品种名、时间、开高低、买、卖、最新、结算、昨结、买卖量、持仓、成交量、交易所、品种名、日期
+MA_HQ = ('var hq_str_nf_MA0="甲醇连续,230000,3322.000,3368.000,3295.000,0.000,3366.000,3367.000,3366.000,0.000,3387.000,170,335,'
+         '773958.000,883865,郑,甲醇,2026-12-04,1,,,,,,,,,3331.000,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0";\n')
+
+
 def test_hq_layout() -> None:
     """新浪 hq 行情只认商品期货那一种排布。金融期货是另一种排布（第一项就是开盘价、没有时间位），
     照商品的位置读会得到「最新价 0、最低价 = 成交量」——宁可返回 None。夹具是 2026-12-06 收盘后的两行真实行情"""
     import app
 
-    ma = 'var hq_str_nf_MA0="甲醇连续,230000,3322.000,3368.000,3295.000,0.000,3366.000,3367.000,3366.000,0.000,3387.000,170,335,773958.000,883865,郑,甲醇,2026-12-04,1,,,,,,,,,3331.000,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0";\n'
+    ma = MA_HQ
     im = ('var hq_str_nf_IM0="6332.000,6375.000,6019.000,6026.200,290874,1795411266.400,288484.000,6026.200,0.000,6913.400,5656.600,0.000,0.000,'
           '6294.800,6285.000,264945.000,6026.000,1,0.000,0,0.000,0,0.000,0,0.000,0,0.000,0,6027.400,1,0.000,0,0.000,0,0.000,0,0.000,0,2026-12-04,15:00:00,100,1,,,,,,,,,6172.471,中证1000指数期货连续";\n')
 
@@ -547,6 +605,39 @@ def test_hq_layout() -> None:
     check(q["prev_settle"] == 3387.0 and q["change"] == -21.0 and q["change_pct"] == -0.62, f"涨跌按昨结算：{q}")
     check(q["volume"] == 883865.0 and q["position"] == 773958.0 and q["bid"] == 3366.0 and q["ask"] == 3367.0 and q["time"] == "23:00:00", f"量仓买卖时间：{q}")
     check(q["name"] == "甲醇", f"品种名取的是 [16]，不是 [15] 的交易所简称：{q['name']}")
+    check(q["date"] == "2026-12-04", f"日期取的是 [17]：{q.get('date')}")
+
+
+def test_quote_uses_continuous_contract() -> None:
+    """行情走连续合约（和分钟线 / 日线是同一个合约），不再按成交量另挑主力月份合约。
+    2026-12-11 的 PTA：行情是 TA2701（成交量最大），分钟线 / 日线是 TA2703（持仓量最大），差 100 多个点，分时图的昨结线和最新价飘在价格线外面"""
+    import app
+
+    class _Resp:
+        def __init__(self, text: str):
+            self.content = text.encode("gbk")
+
+    asked = []
+
+    class _Client:
+        async def get(self, url, params=None, headers=None):
+            asked.append((params or {}).get("list"))
+            return _Resp(MA_HQ)
+
+    async def fake_dom(symbol):
+        return "MA2701"          # 按成交量挑出来的主力月份
+
+    async def no_ak(*args, **kwargs):
+        raise AssertionError("不该走到 akshare")
+
+    saved = (app._hq_client, app._dominant_contract, app.call_ak, app._quote_cache)
+    app._hq_client, app._dominant_contract, app.call_ak, app._quote_cache = (lambda: _Client()), fake_dom, no_ak, {}
+    try:
+        got = asyncio.run(app.fetch_quote("MA0"))
+    finally:
+        app._hq_client, app._dominant_contract, app.call_ak, app._quote_cache = saved
+    check(asked == ["nf_MA0"], f"行情只问了连续合约自己：{asked}")
+    check(got.get("last") == 3366.0 and got.get("symbol") == "MA0" and "contract" not in got and got.get("date") == "2026-12-04", f"行情是连续合约的：{got}")
 
 
 def main() -> int:

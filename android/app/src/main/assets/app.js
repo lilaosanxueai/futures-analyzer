@@ -20,6 +20,11 @@
   const num = v => (v === null || v === undefined ? "—" : String(v));
   const yuan = v => E.fmtYuan(v);
   const pfxOf = sym => sym.replace(/\d+$/, "");
+  /** 这个品种的价格带几位小数：看最近的价（行情 + 分钟线 + 日线）里带小数最多的那个，不只看最新价——它落在整数上的那一会儿位数会少 */
+  function priceDec(sym) {
+    const q = st.quotes[sym], m = st.min && st.min[sym], c = st.snaps && st.snaps[sym];
+    return window.SzdChart ? window.SzdChart.priceDecimals(q || null, m ? m.rows : null, c ? c.daily : null) : 2;
+  }
   const DIR = { long: ["多", "up"], short: ["空", "down"], watch: ["观望", "flat"] };
   const dirChip = d => { const x = DIR[d] || DIR.watch; return '<span class="chip ' + x[1] + '">' + x[0] + "</span>"; };
   const errText = e => (e && e.name === "AbortError" ? "请求超时" : e && e.message === "Failed to fetch" ? "网络不通" : e && e.message ? e.message : "未知错误");
@@ -873,8 +878,7 @@
   function presetAlert(pct) {
     const q = st.quotes[st.current];
     if (!st.current || !(q && q.last > 0)) return;
-    const dec = window.SzdChart ? window.SzdChart.decimalsOf(q.last) : 0;
-    const price = String(Number((q.last * (1 + pct)).toFixed(dec)));
+    const price = (q.last * (1 + pct)).toFixed(priceDec(st.current));
     st.alertForm.price = price;
     st.alertForm.side = pct < 0 ? "below" : "above";
     st.alertForm.msg = "";
@@ -1232,12 +1236,11 @@
     }
     if (!inp || !sym) return;
     const q = st.quotes[sym], last = q && q.last;
-    const dec = window.SzdChart ? window.SzdChart.decimalsOf(last) : 2;
-    const price = window.SzdGuard.stopFor(loss, dir, last, st.data.multiplier[pfxOf(sym)] || null, lots, dec);
+    const price = window.SzdGuard.stopFor(loss, dir, last, st.data.multiplier[pfxOf(sym)] || null, lots, priceDec(sym));
     if (!(price > 0)) return;
-    inp.value = String(price);
+    inp.value = price.toFixed(priceDec(sym));   // 照这个品种的位数写（原油的 560.0 不写成 560）
     if (target === "check") {
-      st.check.stop = String(price);
+      st.check.stop = inp.value;
       if (st.current) $("#sheet")._key = st.V.sheet({ volatile: false });
     }
     inp.focus();
@@ -1440,7 +1443,7 @@
     if (!el) return;
     if (!info) { el.textContent = ""; return; }
     const C = window.SzdChart;
-    const dec = C.decimalsOf(st.quotes[st.current] && st.quotes[st.current].last);
+    const dec = priceDec(st.current);
     if (info.type === "legend") {
       el.innerHTML = [5, 10, 20, 60].map(n => `<span class="ma ma${n}">MA${n} ${C.fmtP(info.ma[n], dec)}</span>`).join("");
     } else if (info.type === "tlhead") {

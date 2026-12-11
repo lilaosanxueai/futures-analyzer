@@ -3827,6 +3827,8 @@ async def _hq_quote(symbol: str) -> Optional[dict]:
         "name": name,
         "exchange": info.get("exchange", ""),
         "time": _fmt_time(f[1]),
+        # 行情里 [17] 是日期（零点以后是日历日）：引擎拿它判断这笔行情落在哪个交易日，能不能把最高最低并进当日区间
+        "date": f[17].strip() if len(f) > 17 else "",
         "last": last,
         "open": n(2),
         "high": n(3),
@@ -3844,8 +3846,9 @@ async def _hq_quote(symbol: str) -> Optional[dict]:
     }
 
 
-# 主力合约解析：新浪连续（nf_XXX0）按持仓量映射，近月逼仓时与市场活跃合约
-# 背离，故按成交量重新判定，缓存 30 分钟。
+# 主力合约解析：主连代码（MA0）→ 按成交量判定的主力月份合约（如 MA2703），缓存 30 分钟。
+# 只给要具体月份的接口用（席位持仓）。行情自己走连续合约（见 fetch_quote）：新浪的连续合约按持仓量映射，
+# 换月那几周和成交量最大的那个月份不是同一个合约，行情要是跟着成交量走，就和分钟线 / 日线对不上
 _DOM_TTL = 1800.0
 _dom_cache: dict[str, tuple[float, str]] = {}
 _CFFEX_PREFIX = {"IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"}
@@ -5194,15 +5197,15 @@ async def fetch_quote(symbol: str) -> dict:
         _quote_cache[symbol] = (loop_now, quote)
         return quote
 
-    # 国内商品期货：优先走新浪 hq 快路径（~0.2s、不占 V8 线程），失败退回 akshare
+    # 国内商品期货：优先走新浪 hq 快路径（~0.2s、不占 V8 线程），失败退回 akshare。
+    # 行情、分钟线、日线一律用同一个连续合约（symbol 本身，新浪按持仓量映射）。以前行情按成交量另挑一个主力月份合约，而分钟线 / 日线
+    # 还是连续合约——换月那几周两边不是同一个合约：2026-12-11 的 PTA，行情是 TA2701（成交量最大），分钟线是 TA2703（持仓量最大），
+    # 差 100 多个点，分时图的昨结线和最新价都飘在价格线外面；原油那天盘中还从 SC2701 换成 SC2702，行情凭空跳了 10 个点。
+    # 安卓版一直用的就是连续合约，两边现在一致。席位数据仍按成交量主力查（那个接口要具体月份），见 _seat_data
     if market_of(symbol) != "CFFEX":
         try:
-            dom = await _dominant_contract(symbol)
-            hq = await _hq_quote(dom or symbol)
+            hq = await _hq_quote(symbol)
             if hq:
-                if dom and dom != symbol:
-                    hq["symbol"] = symbol
-                    hq["contract"] = dom
                 _quote_cache[symbol] = (loop_now, hq)
                 return hq
         except Exception:

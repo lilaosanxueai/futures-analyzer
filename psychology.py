@@ -505,8 +505,30 @@ def capital_flow(daily: list[dict]) -> dict:
     return out
 
 
-def intraday_flow(minute: list[dict]) -> dict:
-    """日内量价仓结构（博弈的即时战场）：区间分位/短时动能/日内八状态/量能比"""
+def _quote_day_range(day: str, last: Optional[float], hi: float, lo: float, quote) -> Optional[tuple]:
+    """行情里的最高最低并进这个交易日的当日区间：返回 (高, 低)，不该并就返回 None。
+
+    分钟线是每分钟抓几次快照拼出来的，极值总会漏掉一两个 tick；急跌急涨那几分钟还滞后几十秒（2026-12-11 13:34 的甲醇：
+    行情最低 3135，分钟线 3145）。周五夜盘收市后量 15 个品种：行情的最高 7 个比分钟线高、8 个持平，最低 9 个更低、6 个持平，差 1~3 个 tick。
+    行情是逐笔的，和页头的最高 / 最低是同一组数。
+    三个前提：①行情的最后一笔和分钟线是同一个合约（差得超过 0.5% 的是换月那会儿，两边各说各的）；②行情的最后一笔就落在
+    这个交易日里（别的交易日的是旧行情）；③每一头最多宽 1%，防行情里的坏数。quote 没有日期 / 最高最低（老快照、别的来源）就不并
+    """
+    if not quote:
+        return None
+    q_last, q_hi, q_lo = _f(quote.get("last")), _f(quote.get("high")), _f(quote.get("low"))
+    if not q_last or not q_hi or not q_lo or q_hi < q_lo or not last:
+        return None
+    if abs(q_last / last - 1) > 0.005:
+        return None
+    if _minute_trading_day(f"{quote.get('date', '')} {quote.get('time', '')}") != day:
+        return None
+    return (max(hi, q_hi) if q_hi <= hi * 1.01 else hi, min(lo, q_lo) if q_lo >= lo * 0.99 else lo)
+
+
+def intraday_flow(minute: list[dict], quote: Optional[dict] = None) -> dict:
+    """日内量价仓结构（博弈的即时战场）：区间分位/短时动能/日内八状态/量能比。
+    quote = 这个品种的实时行情（带日期、时间、最高、最低），有就把它的最高最低并进当日区间；没有只按分钟线算"""
     out = {
         "day_high": None, "day_low": None, "pos_pct": None, "vwap": None, "vwap_dev": None,
         "chg5m": None, "chg15m": None, "chg30m": None, "pos_chg15": None, "pos_chg30": None,
@@ -530,6 +552,9 @@ def intraday_flow(minute: list[dict]) -> dict:
     last = float(rows[-1]["close"])
     out["day_high"] = max(float(r["high"] or r["close"]) for r in today)
     out["day_low"] = min(float(r["low"] or r["close"]) for r in today)
+    merged = _quote_day_range(day, last, out["day_high"], out["day_low"], quote)
+    if merged:
+        out["day_high"], out["day_low"] = merged
     rng = out["day_high"] - out["day_low"]
     out["pos_pct"] = round((last - out["day_low"]) / rng * 100, 1) if rng > 0 else 50.0
     vsum = sum(float(r.get("volume") or 0) for r in today)
@@ -836,8 +861,13 @@ def detect_traps(minute: list, ts: dict, cap: dict, intra: dict, regime_key: str
                      f"日内低点 {day_low:g} 曾跌破开盘区间下沿 {ir_low:g}，现价已收回区间内（{last:g}）",
                      "打穿收回 + 若伴随放量长下影 = 打掉割肉盘后收回：跌破追空者被反手收割，下方「支撑破了」是错觉")
 
-            # T3 双杀：日内高低点显著分离且都离开盘很远（双向收割日）
-            if (day_high / opens - 1) > 0.006 and (1 - day_low / opens) > 0.006 and abs(hi_i - lo_i) >= 30:
+            # T3 双杀：日内高低点显著分离、两条腿差不多长（双向收割日）。后两个条件是 2026-12-11 那个暴跌日补的：那天 16 个核心品种里
+            # 5 个（原油 / PTA / 甲醇 / 黄金 / 白银）开盘第一根冲了一下就是全天的最高，之后一路下跌，也挂着「先冲高后跳水 = 双杀日，
+            # 不宜恋战」。开盘头 5 根里的极点不算一条腿；短腿不到长腿三分之一的，是一波走完。
+            # 回放 16 个品种 103 节：某一刻挂着过双杀的 13 节里，这 5 节该拿掉，其余 8 节两头都走了一波，保留
+            up_leg, down_leg = day_high / opens - 1, 1 - day_low / opens
+            if (up_leg > 0.006 and down_leg > 0.006 and abs(hi_i - lo_i) >= 30
+                    and min(hi_i, lo_i) >= 5 and min(up_leg, down_leg) >= max(up_leg, down_leg) / 3):
                 first, second = ("冲高", "跳水") if hi_i < lo_i else ("跳水", "拉升")
                 _add("double_kill",
                      f"日内先{first}至{'高 ' + format(day_high, 'g') if hi_i < lo_i else '低 ' + format(day_low, 'g')}"
@@ -1065,7 +1095,7 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
     """四方心理博弈全景快照（纯计算）"""
     ts = trend_stats(daily)
     cap = capital_flow(daily)
-    intra = intraday_flow(minute)
+    intra = intraday_flow(minute, quote)
     regime_key = _regime(ts, cap)
     play = PLAYBOOKS[regime_key]
 

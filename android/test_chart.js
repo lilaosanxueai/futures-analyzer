@@ -312,7 +312,22 @@ assert.strictEqual(C.fmtPct(-1.234), "-1.23%");
 assert.strictEqual(C.fmtPct(0.5), "+0.50%");
 assert.strictEqual(C.fmtP(2177, 0), "2177");
 assert.strictEqual(C.fmtP(NaN, 1), "--");
-ok("格式：价格位数跟最新价走，量/仓用万、亿");
+ok("格式：一个价格的位数、量/仓用万、亿");
+
+// ---- 品种的价格位数：看最近的价里带小数最多的那个，不只看最新价（2026-12-11 日盘的原油：最新价 559.0 → 图上那行把昨结 580.7 写成 581，
+//      「最多亏 100 / 200 / 300 元」反推的止损 558.9 / 558.8 / 558.7 全成了 559）
+const scRows = [{ datetime: "2026-12-11 13:37:00", open: 559.1, high: 559.3, low: 559, close: 559.1 }, { datetime: "2026-12-11 13:38:00", open: 559.1, high: 559.2, low: 559, close: 559 }];
+assert.strictEqual(C.priceDecimals({ last: 559, prev_settle: 580.7 }, scRows, null), 1);              // 原油：最新价是整数，昨结 / 分钟线是一位
+assert.strictEqual(C.priceDecimals({ last: 559, prev_settle: 580.7 }, null, null), 1);               // 行情里只有昨结带小数也够
+assert.strictEqual(C.priceDecimals({ last: 559 }, scRows, null), 1);                                // 行情里没有昨结：看分钟线
+assert.strictEqual(C.priceDecimals({ last: 808 }, null, [{ date: "2026-12-10", close: 808.32, high: 808.4, low: 807.9, settle: 807.5 }]), 2);   // 黄金：808.40 自己是一位，别的价有两位
+assert.strictEqual(C.priceDecimals({ last: 808.4 }, [{ close: 808.4, high: 808.4, low: 808 }], null), 1);   // 手里只有这些价：按一位（不会少显示）
+assert.strictEqual(C.priceDecimals({ last: 2177, prev_settle: 2174 }, [{ close: 2177, high: 2178, low: 2175 }], [{ close: 2176, settle: 2174 }]), 0);   // 玉米：都是整数
+assert.strictEqual(C.priceDecimals({ last: 1500, prev_settle: 1500.5 }, null, null), 1);             // 焦炭：最小变动 0.5
+assert.strictEqual(C.priceDecimals(null, null, null), 1);                                           // 什么都没有：和以前一样
+assert.strictEqual(C.priceDecimals({ last: NaN, prev_settle: null, open: 0 }, [], []), 1);          // 坏值 / 0 不算
+assert.strictEqual(C.priceDecimals({ last: 1500.5678 }, null, null), 3);                            // 最多三位
+ok("价格位数：看最近的价（行情 + 分钟线 + 最近几根日线）里带小数最多的那个；原油 1 位、黄金 2 位、玉米 0 位");
 
 // ---- 标线摆位：坏数据不画；标签挤在一起时错开；贴着底部时整组往上顶，不出界（top / bottom 是标签中心的上下限）
 const yOf = p => 200 - p;                      // 价格 100 → y=100，90 → 110

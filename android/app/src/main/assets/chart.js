@@ -399,10 +399,26 @@
     return qSettle;
   }
 
-  /** 价格的小数位数：跟着最新价的位数走（原油 622.9 是一位，玉米 2177 是整数） */
+  /** 一个价格带几位小数（去掉末尾的 0）：原油 622.9 是一位，玉米 2177 是整数 */
   function decimalsOf(v) {
     const s = String(v), i = s.indexOf(".");
     return i < 0 ? 0 : Math.min(4, s.length - i - 1);
+  }
+
+  /**
+   * 这个品种的价格该带几位小数：看最近的价里带小数最多的那个——行情的几个价、分钟线、最近几根日线——取最多的。
+   * 以前只跟最新价一个数走：原油最新价正好是整数（559.0）的那一会儿位数成了 0，图上那行把昨结 580.7 写成 581，
+   * 「最多亏 100 / 200 / 300 元」反推的止损 558.9 / 558.8 / 558.7 全成了 559——一点就填进去一个等于现价的止损
+   *（2026-12-11 日盘的原油）。成交价都是最小变动价位的整数倍，几百个价里总有带满位数的：玉米 0 位、原油 / 焦炭 1 位、黄金 2 位。
+   * 什么数据都没有时是 1 位（和以前一样）。quote = 行情对象（可以没有），minute / daily = sources.js 解析出来的那两份
+   */
+  function priceDecimals(quote, minute, daily) {
+    let dec = -1;
+    const see = v => { if (typeof v === "number" && isFinite(v) && v > 0) dec = Math.max(dec, decimalsOf(v)); };
+    if (quote) ["last", "open", "high", "low", "bid", "ask", "prev_settle"].forEach(k => see(quote[k]));
+    for (const r of minute || []) { see(r.close); see(r.high); see(r.low); }
+    for (const r of (daily || []).slice(-20)) { see(r.close); see(r.high); see(r.low); see(r.settle); }
+    return dec < 0 ? 1 : Math.min(dec, 3);
   }
   const fmtP = (v, dec) => (v === null || v === undefined || !isFinite(v) ? "--" : v.toFixed(dec));
   function fmtWan(v) {
@@ -439,9 +455,8 @@
         // K 线用行情里的昨结当「今天涨跌」的基准；日线图上它同时是最新那根的参照
         st.settle = q && q.prev_settle !== undefined && q.prev_settle !== null ? q.prev_settle : null;
       }
-      // 价格的小数位数跟着最新价走；没有行情时跟最后一根收盘价走
-      const lastClose = st.period !== "timeline" && st.bars.length ? st.bars[st.bars.length - 1].close : null;
-      st.dec = hasLast ? decimalsOf(q.last) : lastClose !== null ? decimalsOf(lastClose) : 1;
+      // 价格的小数位数：看这个品种最近的价里带小数最多的那个（不只看最新价——它落在整数上的那一会儿位数会少）
+      st.dec = priceDecimals(q || null, st.minute, st.daily);
     }
 
     // ---- 基本画法
@@ -890,6 +905,7 @@
     maSeries: maSeries,
     settleFor: settleFor,
     decimalsOf: decimalsOf,
+    priceDecimals: priceDecimals,
     fmtP: fmtP,
     fmtWan: fmtWan,
     fmtPct: fmtPct,
