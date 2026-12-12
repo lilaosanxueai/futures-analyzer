@@ -823,7 +823,7 @@
     if (st5 === "减仓上行" && (pct || 50) >= 70) out.push("⚠ 反弹质量差：上行靠空头回补（减仓上行）而非新多，主力并未积极做多，追高谨慎");
     if (sti === "增仓下行" && (intra.chg15m || 0) < -0.2) out.push("⚠ 日内空头正在进攻（增仓下行）：此刻接多=和新空资金对赌，先让子弹飞");
     if (sti === "增仓上行" && (intra.chg15m || 0) > 0.2) out.push("ℹ 日内新多进场（增仓上行）：顺势方向偏多，但入场等回踩确认，不追急涨点");
-    if (regimeKey === "趋势下行") out.push("⚠ 逆势多单=送流动性：趋势下行中每一次反弹都是主力加空的位置，你的多单就是对手盘");
+    if (regimeKey === "趋势下行") out.push("⚠ 逆势多单=送流动性：趋势下行中每一次反弹都是加空或空头离场的位置，你的多单就是对手盘");
     if (regimeKey === "趋势上行") out.push("ℹ 顺势方向偏多：可回调企稳后跟进，止损放结构位；勿摸顶做空");
     return out.slice(0, 4);
   }
@@ -856,6 +856,9 @@
     };
 
     const fm = D.force_motives[regimeKey] || {};
+    // 趋势下行里 5 日是减仓下行：收割链换成出清的写法（默认那条写的是「增仓下压」，和页面上的「5 日持仓」对不上）
+    const cut = regimeKey === "趋势下行" && cap.state5 === "减仓下行" && !!fm.chain_cut;
+    const harvestChain = cut ? fm.chain_cut : (fm.chain || "");
     const cyc = cycleStage(ts, cap);
     const traps = detectTraps(minute, ts, cap, intra, regimeKey);
 
@@ -891,7 +894,7 @@
       playbook: {
         main_force: play.main_force,
         force_motive: fm.motive || "",
-        harvest_chain: fm.chain || "",
+        harvest_chain: harvestChain,
         fantasy: play.fantasy,
         follow: play.follow,
         risk: play.desc,
@@ -986,9 +989,12 @@
     const trap = ((snap.parties || {}).retail || {}).trap_risk;
     const hasTrap = trap !== null && trap !== undefined;
     const trapEvi = hasTrap ? `散户陷阱${trap}/100` : "";
+    // 陷阱指数 ≥ 60 → 对着第一票（资金方向）再投一票弱的，把置信度压一压。
+    // 以前这一票写的是「散户多头拥挤 / 散户空头拥挤=反向信号」：陷阱指数是按行情阶段定的分数，并没有持仓方向的数据，
+    // 散户挤在哪一边说不上来（剧本里写的恰恰是散户爱在下跌里抄底）；这里只说规则做了什么
     if (hasTrap && trap >= 60) {
-      if (votes.length && votes[0][0] === "long") votes.push(["short", 0.8, `${trapEvi}（散户多头拥挤=反向信号）`]);
-      else if (votes.length && votes[0][0] === "short") votes.push(["long", 0.8, `${trapEvi}（散户空头拥挤=反向信号）`]);
+      if (votes.length && votes[0][0] === "long") votes.push(["short", 0.8, `${trapEvi}（陷阱指数高，往反方向投一票）`]);
+      else if (votes.length && votes[0][0] === "short") votes.push(["long", 0.8, `${trapEvi}（陷阱指数高，往反方向投一票）`]);
     }
 
     let ls = 0, ss = 0, ws = 0;

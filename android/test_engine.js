@@ -10,7 +10,8 @@ const path = require("path");
 const E = require("./app/src/main/assets/engine.js");
 const S = require("./app/src/main/assets/sources.js");
 
-E.setData(JSON.parse(fs.readFileSync(path.join(__dirname, "app", "src", "main", "assets", "data.json"), "utf8")));
+const DATA = JSON.parse(fs.readFileSync(path.join(__dirname, "app", "src", "main", "assets", "data.json"), "utf8"));   // 真的 data.json：剧本是从这里来的
+E.setData(DATA);
 
 let n = 0;
 const ok = name => { n++; console.log("\u2713 " + name); };
@@ -232,4 +233,33 @@ assert.deepStrictEqual(rangeOf(qr, Object.assign({}, qSame, { high: 101, low: 10
 assert.deepStrictEqual(rangeOf(run("2026-12-04 21:01", 40, 95, 96, 94, 95), { date: "2026-12-05", time: "00:10:00", last: 95, high: 96.2, low: 93.8 }), [96.2, 93.8, 50]);   // 周五夜盘 + 周六凌晨的行情
 ok("当日区间带上行情里的最高最低：同一个合约、同一个交易日才并，每一头最多宽 1%；和页头的最高 / 最低是同一组数");
 
-console.log("引擎「今天」的口径全部通过（9 组）");
+// ---- 剧本文案跟着持仓方向走：趋势下行里 5 日是减仓下行时，收割链不再写「增仓下压」
+//      （和同一页上的「5 日持仓 -17.6%」对着干——2026-12-12 的 PTA）。和 test_sessions.py 的 test_narrative_follows_open_interest 是同一组数字
+{
+  const pad = n => String(n).padStart(2, "0");
+  const day = i => { const d = new Date(Date.UTC(2026, 5, 1) + i * 86400000); return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()); };
+  const closeAt = i => (i < 130 ? 100 + (i - 90) * 0.75 : i < 145 ? 130 : [128.5, 127, 125, 123.5, 122][i - 145]);
+  const holds = { cut: [1000, 960, 920, 880, 840, 800], add: [1000, 1080, 1160, 1240, 1320, 1400] };   // 第 144 … 149 天的持仓（千手）
+  const series = kind => Array.from({ length: 150 }, (_, i) => ({ date: day(i), open: closeAt(i), high: closeAt(i) + 0.5, low: closeAt(i) - 0.5, close: closeAt(i), volume: 1000,
+    hold: i < 144 ? 1000000 : holds[kind][i - 144] * 1000 }));
+  const snapOf = kind => E.analyze("TA0", "PTA", { last: 122, change_pct: -6.15, position: series(kind)[149].hold, volume: 1000, time: "15:00:00" }, series(kind), []);
+  const cut = snapOf("cut"), add = snapOf("add");
+  assert.deepStrictEqual([cut.regime.key, cut.capital.state5, add.capital.state5], ["趋势下行", "减仓下行", "增仓下行"]);
+  const fm = DATA.force_motives["趋势下行"];
+  assert.strictEqual(cut.playbook.harvest_chain, fm.chain_cut);
+  assert.ok(!cut.playbook.harvest_chain.includes("增仓下压"));
+  assert.strictEqual(add.playbook.harvest_chain, fm.chain);
+  for (const s of [cut, add]) {
+    const mf = s.playbook.main_force;
+    assert.ok(mf.includes("增仓下行") && mf.includes("减仓下行") && !mf.includes("持续增仓下压"));
+    assert.ok(s.warnings.some(w => w.includes("加空或空头离场")) && !s.warnings.some(w => w.includes("主力加空")));
+  }
+  // 方向研判里「陷阱指数」那一票：只说规则做了什么，不再写「散户空头拥挤=反向信号」（陷阱指数是按行情阶段定的分数，没有持仓方向的数据）
+  const loud = s => Object.assign({}, s, { parties: Object.assign({}, s.parties, { retail: Object.assign({}, s.parties.retail, { trap_risk: 70 }) }) });
+  const ev = E.signalFromSnapshot("TA0", loud(add), null).evidence;
+  assert.ok(ev.includes("散户陷阱70/100（陷阱指数高，往反方向投一票）") && !ev.some(x => x.includes("拥挤")));
+  assert.ok(!E.signalFromSnapshot("TA0", add, null).evidence.some(x => x.includes("陷阱指数高")));   // 陷阱指数不到 60：没有这一票
+}
+ok("剧本文案跟着持仓方向走：减仓下行那天收割链不写「增仓下压」，警告两种情况都说得通；方向研判的证据不断言散户挤在哪一边");
+
+console.log("引擎「今天」的口径全部通过（10 组）");

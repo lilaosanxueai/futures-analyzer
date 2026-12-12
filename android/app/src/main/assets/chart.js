@@ -101,12 +101,12 @@
       const ms = parseBarTime(r.datetime);
       if (ms === null) continue;
       timed.push({ r: r, ms: ms });
-      const id = tradingDayId(ms);
+      const id = tlDay(ms);
       if (id > last) last = id;
     }
     let sumV = 0, sumPV = 0;
     for (const o of timed) {
-      if (tradingDayId(o.ms) !== last) continue;
+      if (tlDay(o.ms) !== last) continue;
       const i = slotOf.get(minuteOfDay(o.ms));
       if (i === undefined) continue;
       const r = o.r, v = r.volume || 0;
@@ -216,7 +216,7 @@
    * 接上去的这一分钟没有成交量，均价沿用前一根。
    */
   function appendLive(d, q, qMs) {
-    if (!d.count || d.tday === null || tradingDayId(qMs) !== d.tday) return d;
+    if (!d.count || d.tday === null || tlDay(qMs) !== d.tday) return d;
     // 实时价的时间是真实时刻（带秒），落在它所在的那一分钟里——不像分钟线的标签那样是结束时刻
     const i = d.slots.indexOf(minuteOfDay(qMs));
     if (i < 0) return d;
@@ -235,6 +235,14 @@
     const wd = (new Date(id).getUTCDay() + 6) % 7;         // 0 = 周一 … 6 = 周日
     return id + (wd === 5 ? 2 : wd === 6 ? 1 : 0) * DAY;
   };
+
+  /**
+   * 某一时刻属于哪个交易日（UTC 零点）：晚上 8 点以后算下一个交易日，周五夜盘、周六凌晨算下周一。
+   * 分时图的日期、K 线十字光标上的日期、下单标记落在哪一根，都用它——和引擎（tradingDayOf）、电脑版是同一个口径。
+   * 以前分时图直接用 tradingDayId（日历日 +1）：周五夜盘那一节的标题写「12-12 分时」（周六），
+   * 同一节在日 K 上那一根却标 12-14（2026-12-12 周六的 PTA）。
+   */
+  const tlDay = ms => (ms === null ? null : skipWeekend(tradingDayId(ms)));
 
   /**
    * 行情属于哪个交易日（UTC 零点，能和日线的日期直接比）。行情里的开高低收、量、持仓是按交易日算的
@@ -300,7 +308,7 @@
   }
   /** 十字光标上的时间：分钟线带上交易日（MM-DD HH:MM）；日 / 周 / 月线是这一根覆盖的日期范围 */
   function fullTime(b) {
-    if (typeof b.span === "number" && b.span > 0) return dayLabel(tradingDayId(b.ms)) + " " + barTime(b);
+    if (typeof b.span === "number" && b.span > 0) return dayLabel(tlDay(b.ms)) + " " + barTime(b);
     return b.pstart !== undefined && b.pstart !== b.end ? dayLabel(b.pstart) + "~" + dayLabel(b.end) : dayLabel(b.end);
   }
 
@@ -331,7 +339,7 @@
    * 日 / 周 / 月线按「交易日」算——夜盘属于下一个交易日，和日线的日期是同一个口径；周五夜盘、周六凌晨算下周一。
    */
   function barIndexAt(bars, ts) {
-    const day = skipWeekend(tradingDayId(ts));    // 周五夜盘、周六凌晨算下周一——日 K 上那一根是照行情起的（或收盘后新浪放出来的）
+    const day = tlDay(ts);    // 周五夜盘、周六凌晨算下周一——日 K 上那一根是照行情起的（或收盘后新浪放出来的）
     for (let i = 0; i < (bars || []).length; i++) {
       const b = bars[i];
       if (typeof b.span === "number" && b.span > 0) {
@@ -351,7 +359,7 @@
    * 和实时价同一个口径：按真实时刻所在的那一分钟（带秒的不进位），中间没成交的分钟、休市的钟点都不在轴上。
    */
   function timelineSlot(tl, ts) {
-    if (!tl || tl.tday === null || tl.tday === undefined || tradingDayId(ts) !== tl.tday) return -1;
+    if (!tl || tl.tday === null || tl.tday === undefined || tlDay(ts) !== tl.tday) return -1;
     return tl.slots.indexOf(minuteOfDay(ts));
   }
 
@@ -386,7 +394,7 @@
   function settleFor(tday, daily, quote) {
     const qSettle = quote && quote.prev_settle ? quote.prev_settle : null;
     const qMs = quote && quote.date && quote.time ? parseBarTime(quote.date + " " + quote.time) : null;
-    if (qSettle && tday !== null && tday !== undefined && qMs !== null && tradingDayId(qMs) === tday) return qSettle;
+    if (qSettle && tday !== null && tday !== undefined && qMs !== null && tlDay(qMs) === tday) return qSettle;
     let best = null, settle = null;
     if (tday !== null && tday !== undefined) {
       for (const r of daily || []) {
@@ -428,6 +436,18 @@
     return String(Math.round(v));
   }
   const fmtPct = pct => (pct === null || pct === undefined || !isFinite(pct) ? "--" : (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%");
+
+  /**
+   * 分时图的价格范围：以昨结为轴上下对称，半宽 = 当天偏离昨结最大的那一边（最少 0.2%）。网格线 5 条（从上到下），各带一个价格和涨跌幅。
+   * 以前网格线画在「半宽 ÷ 2」的位置上，右边的涨跌幅却按整份半宽算——是实际值的两倍：
+   * 2026-12-12 周六的 PTA，最低 5690 对着昨结 5964 是 -4.59%，图上最下面一行价格写 5690、涨跌幅写 -9.19%。
+   */
+  function tlScale(settle, hi, lo) {
+    const dev = Math.max(hi - settle, settle - lo, settle * 0.002);
+    const rows = [];
+    for (let k = 2; k >= -2; k--) { const price = settle + k * dev / 2; rows.push({ price: price, pct: (price - settle) / settle * 100 }); }
+    return { dev: dev, rows: rows };
+  }
 
 // ---------------------------------------------------------------- 画图 + 手势
 
@@ -582,16 +602,16 @@
       const settle = st.settle !== null && st.settle !== undefined ? st.settle : d.close.find(v => v !== null);
       let hi = -Infinity, lo = Infinity;
       for (let i = 0; i < d.n; i++) if (d.close[i] !== null) { if (d.high[i] > hi) hi = d.high[i]; if (d.low[i] < lo) lo = d.low[i]; }
-      const dev = Math.max(hi - settle, settle - lo, settle * 0.002);
+      const sc = tlScale(settle, hi, lo), dev = sc.dev;
       const y = v => a.T + (settle + dev - v) / (2 * dev) * a.priceH;
       const x = i => a.plotL + (d.n > 1 ? i / (d.n - 1) : 0) * a.plotW;
 
-      // 网格；左边价格、右边涨跌幅
-      for (let k = -2; k <= 2; k++) {
-        const yy = Math.round(y(settle + k * dev / 2)) + 0.5, col = k > 0 ? UP : k < 0 ? DOWN : AXIS;
-        line(a.plotL, yy, a.plotR, yy, k === 0 ? "#41577d" : GRID, k === 0 ? [4, 4] : null);
-        text(fmtP(settle + k * dev / 2, st.dec), a.plotL - 4, yy, col, "right", 10);
-        text(fmtPct(k * dev / settle * 100), a.plotR + 4, yy, col, "left", 10);
+      // 网格；左边价格、右边涨跌幅（同一行上的价格和涨跌幅是同一个点）
+      for (const row of sc.rows) {
+        const yy = Math.round(y(row.price)) + 0.5, col = row.price > settle ? UP : row.price < settle ? DOWN : AXIS;
+        line(a.plotL, yy, a.plotR, yy, col === AXIS ? "#41577d" : GRID, col === AXIS ? [4, 4] : null);
+        text(fmtP(row.price, st.dec), a.plotL - 4, yy, col, "right", 10);
+        text(fmtPct(row.pct), a.plotR + 4, yy, col, "left", 10);
       }
       // 各节分界 + 时间刻度
       let lastX = a.plotL + 30;
@@ -690,7 +710,7 @@
       for (let k = 0; k <= 4; k++) {
         const i = v.start + Math.round(k * (v.end - v.start - 1) / 4);
         // 分钟线：一根是一天里第一根时写 MM-DD，否则写 HH:MM；日 / 周 / 月线写这一根最后一个日历日
-        const lab = isMin(bars[i]) ? (i === 0 || tradingDayId(bars[i].ms) !== tradingDayId(bars[i - 1].ms) ? dayLabel(tradingDayId(bars[i].ms)) : barTime(bars[i])) : barTime(bars[i]);
+        const lab = isMin(bars[i]) ? (i === 0 || tlDay(bars[i].ms) !== tlDay(bars[i - 1].ms) ? dayLabel(tlDay(bars[i].ms)) : barTime(bars[i])) : barTime(bars[i]);
         text(lab, clamp(x(i), a.plotL + 20, a.plotR - 20), st.H - 9, AXIS, "center", 10);
       }
       // 竖网格线
@@ -892,6 +912,7 @@
     parseBarTime: parseBarTime,
     parseDay: parseDay,
     tradingDayId: tradingDayId,
+    tlDay: tlDay,
     dayLabel: dayLabel,
     daySessions: daySessions,
     timelineTemplate: timelineTemplate,
@@ -909,6 +930,7 @@
     fmtP: fmtP,
     fmtWan: fmtWan,
     fmtPct: fmtPct,
+    tlScale: tlScale,
     barTime: barTime,
     fullTime: fullTime,
     layoutLevels: layoutLevels,

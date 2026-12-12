@@ -289,6 +289,46 @@ def _trap_kinds(rows: list[dict]) -> list[str]:
     return sorted(t["type"] for t in psy.detect_traps(rows, {"last": 100.0}, {"oi_pct": None}, {}, "观察期"))
 
 
+def test_narrative_follows_open_interest() -> None:
+    """趋势下行的剧本不能和页面上的「5 日持仓」对着干：5 日是减仓下行时，收割链换成出清的写法；
+    方向研判里「陷阱指数」那一票只说规则做了什么（陷阱指数是按行情阶段定的分数，并没有持仓方向的数据）"""
+    def close_at(i: int) -> float:
+        if i < 130:
+            return 100 + (i - 90) * 0.75
+        return 130 if i < 145 else [128.5, 127, 125, 123.5, 122][i - 145]
+
+    holds = {"cut": [1000, 960, 920, 880, 840, 800], "add": [1000, 1080, 1160, 1240, 1320, 1400]}   # 第 144 … 149 天的持仓（千手）
+
+    def series(kind: str) -> list[dict]:
+        return [{"date": f"d{i:03d}", "open": close_at(i), "high": close_at(i) + 0.5, "low": close_at(i) - 0.5,
+                 "close": close_at(i), "volume": 1000, "hold": 1000000 if i < 144 else holds[kind][i - 144] * 1000}
+                for i in range(150)]
+
+    def snap_of(kind: str) -> dict:
+        rows = series(kind)
+        return psy.analyze("TA0", "PTA", {"last": 122, "change_pct": -6.15, "position": rows[-1]["hold"], "volume": 1000, "time": "15:00:00"}, rows, [])
+
+    cut, add = snap_of("cut"), snap_of("add")
+    got = [cut["regime"]["key"], cut["capital"]["state5"], add["capital"]["state5"]]
+    check(got == ["趋势下行", "减仓下行", "增仓下行"], f"前置：行情阶段 / 5 日状态不对：{got}")
+    fm = psy.FORCE_MOTIVES["趋势下行"]
+    check(cut["playbook"]["harvest_chain"] == fm["chain_cut"] and "增仓下压" not in cut["playbook"]["harvest_chain"],
+          f"减仓下行那天收割链要换成出清的写法：{cut['playbook']['harvest_chain']}")
+    check(add["playbook"]["harvest_chain"] == fm["chain"], "增仓下行：照默认那条")
+    for s in (cut, add):
+        mf = s["playbook"]["main_force"]
+        check("增仓下行" in mf and "减仓下行" in mf and "持续增仓下压" not in mf, "「主力在做什么」要把增仓、减仓两种情况都说到")
+        check(any("加空或空头离场" in w for w in s["warnings"]) and not any("主力加空" in w for w in s["warnings"]),
+              f"趋势下行的警告：{s['warnings']}")
+    import app
+    loud = dict(add)
+    loud["parties"] = dict(add["parties"], retail=dict(add["parties"]["retail"], trap_risk=70))
+    ev = app._signal_from_snapshot("TA0", loud, None)["evidence"]
+    check(any("散户陷阱70/100（陷阱指数高，往反方向投一票）" in x for x in ev) and not any("拥挤" in x for x in ev),
+          f"方向研判的证据不再断言散户挤在哪一边：{ev}")
+    check(not any("陷阱指数高" in x for x in app._signal_from_snapshot("TA0", add, None)["evidence"]), "陷阱指数不到 60：没有这一票")
+
+
 def test_night_session_rules() -> None:
     """「今天」改成交易日以后，夜盘当成一个交易时段来读；顺手修掉「尾盘异动」几乎每次都触发"""
     # 节奏谱按交易日里的先后排：21 点的块排在零点以后的块前面，方向翻转才数得对

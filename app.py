@@ -6364,11 +6364,13 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
     trap = ((snap.get("parties") or {}).get("retail") or {}).get("trap_risk")
     trap_evi = f"散户陷阱{trap}/100" if trap is not None else ""
     if trap is not None and trap >= 60:
-        # 高陷阱=散户拥挤 → 反着来
+        # 高陷阱 → 对着第一票（资金方向）再投一票弱的，把置信度压一压。
+        # 以前这一票写的是「散户多头拥挤 / 散户空头拥挤=反向信号」：陷阱指数是按行情阶段定的分数，并没有持仓方向的数据，
+        # 散户挤在哪一边说不上来（剧本里写的恰恰是散户爱在下跌里抄底）；这里只说规则做了什么
         if votes and votes[0][0] == "long":
-            votes.append(("short", 0.8, trap_evi + "（散户多头拥挤=反向信号）"))
+            votes.append(("short", 0.8, trap_evi + "（陷阱指数高，往反方向投一票）"))
         elif votes and votes[0][0] == "short":
-            votes.append(("long", 0.8, trap_evi + "（散户空头拥挤=反向信号）"))
+            votes.append(("long", 0.8, trap_evi + "（陷阱指数高，往反方向投一票）"))
 
     # 汇总
     long_score = sum(w for d, w, _ in votes if d == "long")

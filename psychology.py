@@ -196,7 +196,10 @@ PLAYBOOKS = {
             "抄底被套后扛单、加仓摊平",
         ],
         "main_force": (
-            "下行趋势里空头主力持续增仓下压，逼多头认输；每一次弱反弹都被用来加空。"
+            # 两种持仓方向都要说得通。以前只写「空头主力持续增仓下压」：5 日是减仓下行的那天，
+            # 同一页面上「5 日持仓 -17.6%」「空头获利兑现」和这句话对着干（2026-12-12 的 PTA）
+            "下行趋势里空头占主动，但要看持仓往哪边走：增仓下行是新空还在进场、逼多头认输，"
+            "每一次弱反弹都被用来加空；减仓下行是多头止损出清、空头获利离场，反弹靠回补、没有新多承接。"
             "趋势终结的信号不是「跌多了」，而是：减仓下行转增仓上行、放量长下影、"
             "持仓明显下降+价格不再创新低。"
         ),
@@ -305,6 +308,8 @@ FORCE_MOTIVES = {
     "趋势下行": {
         "motive": "逼多认输：每一次反弹都是加空和出货的位置",
         "chain": "反弹给「企稳」希望 → 散户抄底 → 增仓下压 → 抄底盘止损引发连锁下跌，抄底者互为燃料",
+        # 5 日是减仓下行时用这一条：那几天的新低是多头止损盘砸出来的，不是新空增仓压下来的
+        "chain_cut": "反弹给「企稳」希望 → 散户抄底 → 空头回补完就停、没有新多接力 → 再破位，抄底盘止损又成了卖压",
     },
     "低位阴跌": {
         "motive": "消耗多头耐心：不给像样的反弹，逼出带血筹码",
@@ -1083,7 +1088,7 @@ def _warnings(regime_key: str, ts: dict, cap: dict, intra: dict) -> list[str]:
     if sti == "增仓上行" and (intra.get("chg15m") or 0) > 0.2:
         out.append("ℹ 日内新多进场（增仓上行）：顺势方向偏多，但入场等回踩确认，不追急涨点")
     if regime_key == "趋势下行":
-        out.append("⚠ 逆势多单=送流动性：趋势下行中每一次反弹都是主力加空的位置，你的多单就是对手盘")
+        out.append("⚠ 逆势多单=送流动性：趋势下行中每一次反弹都是加空或空头离场的位置，你的多单就是对手盘")
     if regime_key == "趋势上行":
         out.append("ℹ 顺势方向偏多：可回调企稳后跟进，止损放结构位；勿摸顶做空")
     return out[:4]
@@ -1116,6 +1121,9 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
     }
 
     fm = FORCE_MOTIVES.get(regime_key, {})
+    # 趋势下行里 5 日是减仓下行：收割链换成出清的写法（默认那条写的是「增仓下压」，和页面上的「5 日持仓」对不上）
+    cut = regime_key == "趋势下行" and cap.get("state5") == "减仓下行"
+    harvest_chain = fm.get("chain_cut", "") if cut and fm.get("chain_cut") else fm.get("chain", "")
     cyc = cycle_stage(ts, cap)
     traps = detect_traps(minute, ts, cap, intra, regime_key)
 
@@ -1151,7 +1159,7 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
         "playbook": {
             "main_force": play["main_force"],
             "force_motive": fm.get("motive", ""),
-            "harvest_chain": fm.get("chain", ""),
+            "harvest_chain": harvest_chain,
             "fantasy": play["fantasy"],
             "follow": play["follow"],
             "risk": play.get("desc", ""),

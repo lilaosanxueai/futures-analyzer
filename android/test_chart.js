@@ -66,16 +66,19 @@ assert.strictEqual(tTl.close[269], 110.21);                // 15:15
 assert.strictEqual(tTl.vol[0], null);
 ok("国债分时：真实的 255 根线各就各位，09:15–09:30 是空的");
 
-// 新浪把周五夜盘 00:00 那一根标成「下周一 00:00:00」：不剔的话它的交易日（周一）成了最新的一天，别的线全被筛掉，
-// 分时图上只剩它孤零零一个点（真实行情 595.6，它 587.3）
+// 新浪把周五夜盘 00:00 那一根标成「下周一 00:00:00」（它的日期本来就是交易日：周五夜盘算下周一）。这一根的值是错的
+//（真实行情 595.6，它 587.3），不剔的话盖在 00:00 的槽位上。以前更糟：只有它的交易日（周一）是最新的一天，
+// 别的线（分时图按日历日 + 1 算成周六）全被筛掉，分时图上只剩它孤零零一个点；2026-12-13 起分时图也按交易日算，别的线不会被筛掉
 const S0 = require("./app/src/main/assets/sources.js");
 const scNight = [];
 for (let m = 1261; m <= 1439; m++) scNight.push(at("2026-12-04", hhmm(m), 594, 595, 593, 594.5, 20, 19000));      // 周五 21:01 … 23:59
 scNight.push(at("2026-12-05", "00:00", 594.5, 595, 594, 594.8, 30, 19020));                                       // 零点那一根（真实线里它排在 00:01 前面）
 for (let m = 1; m <= 150; m++) scNight.push(at("2026-12-05", hhmm(m), 594, 595, 593, 594.6, 20, 19010));        // 周六 00:01 … 02:30
 const stray = at("2026-12-07", "00:00", 586.4, 587.3, 586.2, 587.3, 88, 19169);                                  // 真实的错标线（原油连续）
+const scRaw = C.timelineData(scNight.concat([stray]), "SC", 150);
+assert.deepStrictEqual([scRaw.count, scRaw.tday], [331, id("2026-12-07")]);       // 周五夜盘 + 周六凌晨 + 错标线，全归下周一这个交易日
+assert.strictEqual(scRaw.close[179], 587.3);                   // 不剔：错标线盖住了 00:00 那一根
 const scTl = C.timelineData(S0.dropOffSession(scNight.concat([stray]), "SC", { SC: 150 }), "SC", 150);
-assert.strictEqual(C.timelineData(scNight.concat([stray]), "SC", 150).count, 1);   // 只画出那根错标线
 assert.strictEqual(scTl.count, 330);
 assert.strictEqual(scTl.close[179], 594.8);                 // 00:00 那一根落在 1440 的槽位上，以前这里一直是空的
 assert.strictEqual(scTl.close[180], 594.6);                 // 00:01
@@ -299,6 +302,57 @@ assert.strictEqual(C.settleFor(id("2026-12-01"), daily, qSame), 3380);          
 const rolled = [{ date: "2026-12-07", settle: 593.0 }, { date: "2026-12-08", settle: 591.4, low: 579 }];
 assert.strictEqual(C.settleFor(id("2026-12-09"), rolled, { prev_settle: 577.4, date: "2026-12-09", time: "02:16:59" }), 577.4);
 ok("昨结：行情里的昨结和分时图这一节是同一个交易日就用它（换月那天日线最后一根是老合约的），对不上或者没有才用日线，再没有就退回行情");
+
+// ---- 分时图的刻度：网格线在「昨结 ± 半宽 ÷ 2」上，同一行的价格和涨跌幅要是同一个点
+//      （以前涨跌幅按整份半宽算：2026-12-12 周六的 PTA 最低 5690、昨结 5964，实际 -4.59%，图上写 -9.19%）
+const gs1 = C.tlScale(5964, 5792, 5690);
+assert.deepStrictEqual(gs1.rows.map(r => r.price), [6238, 6101, 5964, 5827, 5690]);
+assert.deepStrictEqual(gs1.rows.map(r => C.fmtPct(r.pct)), ["+4.59%", "+2.30%", "+0.00%", "-2.30%", "-4.59%"]);
+for (const r of gs1.rows) assert.ok(Math.abs(r.pct - (r.price - 5964) / 5964 * 100) < 1e-9);   // 每一行都对得上
+assert.strictEqual(gs1.rows[4].price, 5690);                    // 偏离大的那一边（最低价）贴着图的下边
+const gs2 = C.tlScale(3000, 3003, 2998);                        // 波动很小：至少 ±0.2%
+assert.strictEqual(gs2.dev, 6);
+assert.strictEqual(C.fmtPct(gs2.rows[0].pct), "+0.20%");
+ok("分时图刻度：5 条网格线，价格和涨跌幅是同一个点；半宽取偏离昨结最大的一边（最少 0.2%）");
+
+// ---- 周五夜盘归下周一：分时图的日期、K 线十字光标上的日期、下单标记，和日 K 上「今天这一根」同一个口径
+//      （以前分时图标题写「12-12 分时」——周六的日期，同一节在日 K 上标的是 12-14）
+const FRI = "2026-12-11", MON = "2026-12-14";
+assert.strictEqual(C.tlDay(bj(FRI, "21:01")), id(MON));         // 周五夜盘 → 下周一
+assert.strictEqual(C.tlDay(bj("2026-12-12", "02:30")), id(MON)); // 周六凌晨 → 下周一
+assert.strictEqual(C.tlDay(bj("2026-12-13", "10:00")), id(MON)); // 周日白天 → 下周一
+assert.strictEqual(C.tlDay(bj(MON, "09:01")), id(MON));          // 周一日盘：和周五夜盘是同一个交易日
+assert.strictEqual(C.tlDay(bj("2026-12-10", "21:01")), id("2026-12-11"));
+assert.strictEqual(C.tlDay(bj(FRI, "15:00")), id(FRI));
+assert.strictEqual(C.tlDay(null), null);
+const wtl = C.timelineData([row(D2, "21:01", 1, 1, 1, 10, 1, 100),                       // 别的交易日的，不该出现
+  row(FRI, "21:01", 5776, 5778, 5775, 5777, 50, 735000), row(FRI, "23:00", 5720, 5721, 5718, 5719, 50, 733800)], "TA", 1380);
+assert.strictEqual(wtl.tday, id(MON));
+assert.strictEqual(wtl.count, 2);
+// 到 02:30 的品种（原油、黄金）：周六凌晨那一段也是同一个交易日
+const satl = C.timelineData([row(FRI, "21:01", 548, 548, 547, 547.5, 10, 30000), row("2026-12-12", "00:01", 547, 547.5, 546.5, 546.6, 10, 29900)], "SC", 150);
+assert.deepStrictEqual([satl.tday, satl.count], [id(MON), 2]);
+// 周五 22:00 的一笔落在这一张图上，周四 22:00 的不落
+assert.ok(C.timelineSlot(wtl, bj(FRI, "22:00")) >= 0);
+assert.strictEqual(C.timelineSlot(wtl, bj("2026-12-10", "22:00")), -1);
+// 实时价（周五 22:59:59）接在周五夜盘的线上；同一笔实时价接不到周四夜盘那张图上
+let wlv = C.timelineData([row(FRI, "22:00", 5710, 5712, 5709, 5711, 5, 734000)], "TA", 1380);
+C.appendLive(wlv, { date: FRI, time: "22:30:03", last: 5714, position: 733731 }, bj(FRI, "22:30") + 3000);
+assert.deepStrictEqual([wlv.count, wlv.close[89], wlv.oi[89]], [2, 5714, 733731]);
+wlv = C.timelineData([row("2026-12-10", "22:00", 5710, 5712, 5709, 5711, 5, 734000)], "TA", 1380);
+C.appendLive(wlv, { date: FRI, time: "22:30:03", last: 5714, position: 733731 }, bj(FRI, "22:30") + 3000);
+assert.strictEqual(wlv.count, 1);
+// 昨结：周五夜盘这一节的昨结是周五的结算价——行情里带了对得上就用行情的，没带就用日线里周五那一根
+const wkDaily = [{ date: "2026-12-10", settle: 5900 }, { date: FRI, settle: 5964 }];
+assert.strictEqual(C.settleFor(id(MON), wkDaily, { prev_settle: 5964, date: FRI, time: "22:59:59" }), 5964);
+assert.strictEqual(C.settleFor(id(MON), wkDaily, { prev_settle: 9999, date: "2026-12-10", time: "22:59:59" }), 5964);   // 行情是别的交易日的
+// K 线十字光标上的时间、下单标记落在哪一根：周五 21:05 这一根 5 分钟线（标签是结束时刻 21:10）写的是 12-14
+const wbars = C.aggregate([row("2026-12-10", "23:00", 1, 1, 1, 5, 1, 1), row(FRI, "21:06", 5776, 5778, 5775, 5777, 50, 735000)], 5);
+assert.strictEqual(wbars.length, 2);
+assert.strictEqual(C.fullTime(wbars[1]), "12-14 21:10");
+assert.strictEqual(C.barIndexAt(wbars, bj(FRI, "21:06")), 1);
+assert.strictEqual(C.barIndexAt(wbars, bj("2026-12-12", "00:10")), -1);   // 不在任何一根里
+ok("周五夜盘归下周一：分时图的日期、实时价、十字光标、下单标记和日 K 上「今天这一根」同一个口径");
 
 // ---- 显示用格式
 assert.strictEqual(C.decimalsOf(622.9), 1);
