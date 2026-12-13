@@ -752,7 +752,9 @@
 
       // 资金
       const cap = s.capital, t = s.trend;
-      html += `<div class="sec"><h4>资金（日线）</h4>
+      // 今天这一根是照行情起的：日线的读数含着今天盘中的走法。换月那天接不上（行情已是新合约、日线还是老合约的），说一声
+      html += `<div class="sec"><h4>资金（日线）${s.live_bar ? '<span class="tag">含今天盘中</span>' : ""}</h4>
+        ${s.roll ? '<div class="warnline">换月中：行情和分钟线已经是新合约，日线还是老合约的——这一节的 60 日分位、资金状态还是老合约的，等收盘后新合约的日线出来才换过来。</div>' : ""}
         <div class="kv">
           <span class="k">5 日状态</span><span>${esc(cap.state5 || "数据不足")}</span>
           <span class="k">资金评分</span><span>${cap.score > 0 ? "+" : ""}${cap.score}（${esc(cap.bias)}）</span>
@@ -774,7 +776,7 @@
           <span class="k">区间位置</span><span>${it.pos_pct === null ? "—" : esc(num(it.pos_pct)) + "% 分位"}</span>
           <span class="k">VWAP</span><span>${it.vwap === null ? "—" : esc(num(it.vwap)) + "（偏离 " + esc(pctTxt(it.vwap_dev)) + "）"}</span>
           <span class="k">15 分钟持仓</span><span>${it.pos_chg15 === null ? "—" : (it.pos_chg15 > 0 ? "+" : "") + esc(num(it.pos_chg15)) + " 手（" + esc(it.state || "—") + "）"}</span>
-          <span class="k">量能</span><span>${it.vol_ratio === null ? "—" : esc(num(it.vol_ratio)) + "× 日均"} · 连续 ${Math.abs(it.streak || 0)} 根${it.streak >= 0 ? "阳" : "阴"}线</span>
+          <span class="k">量能</span><span>${it.vol_ratio === null ? "—" : esc(num(it.vol_ratio)) + "× 日内均量"} · 连续 ${Math.abs(it.streak || 0)} 根${it.streak >= 0 ? "阳" : "阴"}线</span>
         </div>
         ${it.rhythm && it.rhythm.label ? `<div class="muted small">${esc(it.rhythm.label)}</div>` : ""}
         ${it.pattern ? `<div class="warnline"><b>${esc(it.pattern.tag)}</b>：${esc(it.pattern.evidence)}<div class="muted small">→ ${esc(it.pattern.action)}</div></div>` : ""}

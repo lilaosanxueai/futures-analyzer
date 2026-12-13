@@ -255,10 +255,12 @@ ${(() => {
             <div class="kv"><span class="k">动量</span><span class="v">5日 ${fmtPct(t.chg5)} / 20日 ${fmtPct(t.chg20)}</span></div>
             <div class="kv"><span class="k">大势偏向</span><span class="v">${t.bias === "up" ? "上行" : t.bias === "down" ? "下行" : "震荡"}</span></div>
           </div>
+          ${s.live_bar ? '<div class="muted small" style="padding:0 14px 10px">60 日分位、动量、资金状态含今天盘中（新浪的日线当天这一根收盘后才放，这里照行情起一根）</div>' : ""}
         </div>
         <div class="card">
           <div class="card-head"><h2>资金博弈证据（价 × 量 × 持仓）</h2></div>
           <div class="kv-list">
+            ${s.roll ? '<div class="kv"><span class="k">换月中</span><span class="v">行情和分钟线已经是新合约，日线还是老合约的——60 日分位、资金状态还是老合约的，等收盘后新合约的日线出来才换过来</span></div>' : ""}
             <div class="kv"><span class="k">日线八状态</span><span class="v">${esc(cap.state5 || "数据不足")}</span></div>
             <div class="kv"><span class="k">5日价/持仓</span><span class="v">${fmtPct(cap.price_chg5)} / ${fmtPct(cap.oi_chg5)}</span></div>
             <div class="kv"><span class="k">20日持仓趋势</span><span class="v">${fmtPct(cap.oi_trend20)}${cap.oi_pct != null ? "（拥挤度 " + cap.oi_pct + "% 分位" + (cap.oi_pct >= 80 ? "，拥挤" : "") + "）" : ""}</span></div>

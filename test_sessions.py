@@ -329,6 +329,69 @@ def test_narrative_follows_open_interest() -> None:
     check(not any("陷阱指数高" in x for x in app._signal_from_snapshot("TA0", add, None)["evidence"]), "陷阱指数不到 60：没有这一票")
 
 
+def test_live_bar_and_today_oi() -> None:
+    """日线只到昨收：交易日里把行情照成「今天这一根」接在后面（同一个合约才接）；今日持仓比昨收；5 日持仓比 5 个交易日；
+    量能比只看走完的日线。和 android/test_engine.js 的同一组数字"""
+    from datetime import date, timedelta
+
+    def series(n: int, end: str, hold=None, vol=None) -> list[dict]:
+        last = date.fromisoformat(end)
+        return [{"date": (last - timedelta(days=n - 1 - i)).isoformat(), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+                 "volume": vol(i) if vol else 100, "hold": hold(i) if hold else 1000, "settle": 100.0} for i in range(n)]
+
+    flat = series(70, "2026-12-10")
+    q_live = {"date": "2026-12-11", "time": "10:00:00", "last": 90.0, "open": 99.0, "high": 100.0, "low": 89.0,
+              "prev_settle": 100.0, "position": 1200.0, "volume": 50.0, "change_pct": -10.0}
+    rows, live, rolled = psy.with_live_bar(flat, q_live)
+    check(not rolled and len(flat) == 70 and len(rows) == 71 and live == {"date": "2026-12-11", "open": 99.0, "high": 100.0, "low": 89.0, "close": 90.0,
+                                                                           "volume": 50.0, "hold": 1200.0, "settle": None, "live": True}, f"交易日里照行情另起一根：{live}")
+    snap = psy.analyze("TA0", "PTA", q_live, flat, [])
+    check(snap["live_bar"] is True and snap["roll"] is False, f"快照上的标记：{snap['live_bar']} / {snap['roll']}")
+    # 不接的话 60 根收盘全是一样的，分位 100；接上去之后现价是这 60 天里最低的
+    old = psy.analyze("TA0", "PTA", {"last": 90.0}, flat, [])
+    check(old["trend"]["pct60"] == 100.0 and old["regime"]["key"] != snap["regime"]["key"], f"行情里没有日期：照旧（{old['regime']['key']}）")
+    check(snap["trend"]["pct60"] == 1.7 and snap["trend"]["chg5"] == -10.0 and snap["regime"]["key"] == "低位恐慌",
+          f"接上去之后行情阶段跟着盘面走：{snap['trend']['pct60']} / {snap['trend']['chg5']} / {snap['regime']['key']}")
+    check(snap["capital"]["state5"] == "增仓下行" and snap["capital"]["vol_ratio"] == 1.0, f"资金状态算上今天这一根；量能比只看走完的日线：{snap['capital']}")
+    check(snap["oi_chg_today"] == 200, f"今日持仓 = 现在的持仓 − 昨收的持仓：{snap['oi_chg_today']}")
+    # 换月：行情已是新合约（昨结和日线最后一根的结算价对不上）→ 不接、不比，标出来
+    q_roll = dict(q_live, prev_settle=95.0)
+    rows, live, rolled = psy.with_live_bar(flat, q_roll)
+    snap_roll = psy.analyze("TA0", "PTA", q_roll, flat, [])
+    check(rolled and live is None and rows is flat, "换月那天不接")
+    check(snap_roll["roll"] is True and snap_roll["live_bar"] is False and snap_roll["oi_chg_today"] is None and snap_roll["capital"]["price_chg5"] == 0.0,
+          f"换月那天：日线读数还是老合约的、今日持仓不比：{snap_roll['roll']} / {snap_roll['oi_chg_today']} / {snap_roll['capital']['price_chg5']}")
+    # 当天这一根已经放出来了（收盘后）：不再接；今日持仓比的是它之前那一根
+    pub = series(71, "2026-12-11", hold=lambda i: 1100 if i == 70 else 1000)
+    q_close = dict(q_live, time="15:00:00", last=100.0)
+    rows, live, rolled = psy.with_live_bar(pub, q_close)
+    snap_close = psy.analyze("TA0", "PTA", q_close, pub, [])
+    check(not rolled and live is None and rows is pub and snap_close["live_bar"] is False and snap_close["oi_chg_today"] == 200,
+          f"收盘后日线里已有今天这一根：{snap_close['live_bar']} / {snap_close['oi_chg_today']}")
+    # 周五夜盘（归下周一）：日线到周五，夜盘的行情接上去；昨收 = 周五那一根
+    q_night = dict(q_live, time="21:30:00", last=101.0, open=100.0, high=102.0, low=100.0, position=1150.0, volume=5.0)
+    rows, live, rolled = psy.with_live_bar(pub, q_night)
+    snap_night = psy.analyze("TA0", "PTA", q_night, pub, [])
+    check(not rolled and live is not None and live["date"] == "2026-12-14" and snap_night["oi_chg_today"] == 50,
+          f"周五夜盘归下周一：{live and live['date']} / {snap_night['oi_chg_today']}")
+    # 行情里没有日期（测试、回放）：照旧比 daily[-2]
+    snap_old = psy.analyze("TA0", "PTA", {"last": 90.0, "position": 1200.0}, pub, [])
+    check(snap_old["live_bar"] is False and snap_old["roll"] is False and snap_old["oi_chg_today"] == 200,
+          f"行情里没有日期：{snap_old['live_bar']} / {snap_old['oi_chg_today']}")
+    # 和昨收差过 25%：当坏数弃用
+    check(psy.analyze("TA0", "PTA", dict(q_live, position=5000.0), flat, [])["oi_chg_today"] is None, "持仓差过 25% 不比")
+    # 5 日持仓比 5 个交易日（6 个点）：持仓每天 +10，最后是 1690
+    rising = series(70, "2026-12-10", hold=lambda i: 1000 + 10 * i)
+    got = psy.capital_flow(rising)["oi_chg5"]
+    check(got == 3.05, f"5 日持仓 = (1690 − 1640) / 1640 = 3.05（以前取 4 个交易日是 2.42）：{got}")
+    # 量能比只看走完的日线：最后 5 天放量一倍（(55×100 + 5×200) / 60 ≈ 108.3 → 1.85×），今天这一根（量 50）不算、也不挤走窗口里的一根
+    heavy = series(70, "2026-12-10", vol=lambda i: 200 if i >= 65 else 100)
+    _, lv, _ = psy.with_live_bar(heavy, q_live)
+    got = [psy.capital_flow(heavy)["vol_ratio"], psy.capital_flow(heavy + [lv])["vol_ratio"]]
+    check(got == [1.85, 1.85], f"量能比：{got}")
+    check(psy._party_speculator({}, {"vol_ratio": 0.5, "chg15m": 0.0})["evidence"] == "量能仅 0.5× 日内均量，存量资金主导", "日内量能比的说法：是日内均量，不是日均")
+
+
 def test_night_session_rules() -> None:
     """「今天」改成交易日以后，夜盘当成一个交易时段来读；顺手修掉「尾盘异动」几乎每次都触发"""
     # 节奏谱按交易日里的先后排：21 点的块排在零点以后的块前面，方向翻转才数得对

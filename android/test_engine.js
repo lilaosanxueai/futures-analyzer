@@ -262,4 +262,46 @@ ok("当日区间带上行情里的最高最低：同一个合约、同一个交�
 }
 ok("剧本文案跟着持仓方向走：减仓下行那天收割链不写「增仓下压」，警告两种情况都说得通；方向研判的证据不断言散户挤在哪一边");
 
-console.log("引擎「今天」的口径全部通过（10 组）");
+// ---- 日线只到昨收：交易日里把行情照成「今天这一根」接在后面（同一个合约才接）；今日持仓比昨收；5 日持仓比 5 个交易日；量能比只看走完的日线
+//      和 test_sessions.py 的 test_live_bar_and_today_oi 是同一组数字
+{
+  const series = (n, end, hold, vol) => {
+    const last = Date.parse(end + "T00:00:00Z");
+    return Array.from({ length: n }, (_, i) => ({ date: new Date(last - (n - 1 - i) * 86400000).toISOString().slice(0, 10), open: 100, high: 101, low: 99, close: 100,
+      volume: vol ? vol(i) : 100, hold: hold ? hold(i) : 1000, settle: 100 }));
+  };
+  const flat = series(70, "2026-12-10");
+  const qLive = { date: "2026-12-11", time: "10:00:00", last: 90, open: 99, high: 100, low: 89, prev_settle: 100, position: 1200, volume: 50, change_pct: -10 };
+  let [rows, live, rolled] = E.withLiveBar(flat, qLive);
+  assert.deepStrictEqual([rolled, flat.length, rows.length], [false, 70, 71]);                   // 原来的日线不动
+  assert.deepStrictEqual(live, { date: "2026-12-11", open: 99, high: 100, low: 89, close: 90, volume: 50, hold: 1200, settle: null, live: true });
+  const snap = E.analyze("TA0", "PTA", qLive, flat, []);
+  assert.deepStrictEqual([snap.live_bar, snap.roll], [true, false]);
+  const old = E.analyze("TA0", "PTA", { last: 90 }, flat, []);                                    // 行情里没有日期：照旧
+  assert.deepStrictEqual([old.trend.pct60, old.regime.key !== snap.regime.key], [100, true]);   // 不接的话 60 根收盘全一样，分位 100
+  assert.deepStrictEqual([snap.trend.pct60, snap.trend.chg5, snap.regime.key], [1.7, -10, "低位恐慌"]);   // 接上去之后现价是这 60 天里最低的
+  assert.deepStrictEqual([snap.capital.state5, snap.capital.vol_ratio], ["增仓下行", 1]);
+  assert.strictEqual(snap.oi_chg_today, 200);                                                    // 现在的持仓 − 昨收的持仓
+  const qRoll = Object.assign({}, qLive, { prev_settle: 95 });                                   // 昨结和日线最后一根的结算价对不上：换月
+  [rows, live, rolled] = E.withLiveBar(flat, qRoll);
+  assert.deepStrictEqual([rolled, live, rows === flat], [true, null, true]);
+  const snapRoll = E.analyze("TA0", "PTA", qRoll, flat, []);
+  assert.deepStrictEqual([snapRoll.roll, snapRoll.live_bar, snapRoll.oi_chg_today, snapRoll.capital.price_chg5], [true, false, null, 0]);
+  const pub = series(71, "2026-12-11", i => (i === 70 ? 1100 : 1000));                            // 当天这一根已经放出来了（收盘后）
+  const qClose = Object.assign({}, qLive, { time: "15:00:00", last: 100 });
+  [rows, live, rolled] = E.withLiveBar(pub, qClose);
+  const snapClose = E.analyze("TA0", "PTA", qClose, pub, []);
+  assert.deepStrictEqual([rolled, live, rows === pub, snapClose.live_bar, snapClose.oi_chg_today], [false, null, true, false, 200]);
+  const qNight = Object.assign({}, qLive, { time: "21:30:00", last: 101, open: 100, high: 102, low: 100, position: 1150, volume: 5 });   // 周五夜盘归下周一
+  [rows, live, rolled] = E.withLiveBar(pub, qNight);
+  assert.deepStrictEqual([rolled, live.date, E.analyze("TA0", "PTA", qNight, pub, []).oi_chg_today], [false, "2026-12-14", 50]);
+  const snapOld = E.analyze("TA0", "PTA", { last: 90, position: 1200 }, pub, []);                // 行情里没有日期：照旧比 daily[-2]
+  assert.deepStrictEqual([snapOld.live_bar, snapOld.roll, snapOld.oi_chg_today], [false, false, 200]);
+  assert.strictEqual(E.analyze("TA0", "PTA", Object.assign({}, qLive, { position: 5000 }), flat, []).oi_chg_today, null);   // 和昨收差过 25%：不比
+  assert.strictEqual(E.analyze("TA0", "PTA", { last: 100 }, series(70, "2026-12-10", i => 1000 + 10 * i), []).capital.oi_chg5, 3.05);   // (1690 − 1640) / 1640，5 个交易日
+  const heavy = series(70, "2026-12-10", null, i => (i >= 65 ? 200 : 100));                      // 最后 5 天放量一倍；今天这一根（量 50）不算
+  assert.deepStrictEqual([E.analyze("TA0", "PTA", { last: 100 }, heavy, []).capital.vol_ratio, E.analyze("TA0", "PTA", qLive, heavy, []).capital.vol_ratio], [1.85, 1.85]);
+}
+ok("日线只到昨收：交易日里照行情另起一根（同一个合约才接，换月那天标出来）；今日持仓比昨收；5 日持仓比 5 个交易日；量能比只看走完的日线");
+
+console.log("引擎「今天」的口径全部通过（11 组）");

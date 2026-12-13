@@ -270,15 +270,19 @@
     if (lastH > 0) {
       out.oi_pct = pyRound(holdAll.filter(h => h <= lastH).length / holdAll.length * 100, 1);
     }
-    const win5 = seg.slice(-5);
-    out.oi_chg5 = win5[0] ? pyRound((win5[4] - win5[0]) / win5[0] * 100, 2) : null;
+    // 5 日持仓：和「5 日涨跌」一样比 5 个交易日之前（6 个点）。以前取最后 5 个点、只比了 4 个交易日
+    const win5 = seg.slice(-6);
+    out.oi_chg5 = win5[0] ? pyRound((win5[win5.length - 1] - win5[0]) / win5[0] * 100, 2) : null;
     if (seg.length >= 21 && seg[seg.length - 21]) {
       out.oi_trend20 = pyRound((lastH - seg[seg.length - 21]) / seg[seg.length - 21] * 100, 2);
     } else if (seg[0]) {
       out.oi_trend20 = pyRound((lastH - seg[0]) / seg[0] * 100, 2);
     }
 
-    const v5 = sum(vols.slice(-5)) / 5, v60 = sum(vols.slice(-60)) / 60;
+    // 量能比只看走完的日线（最近 60 根）：照行情起的那一根（live）今天的量还没走完，算进去会把它压低一到两成，
+    // 还会把窗口里一根走完的日线挤出去
+    const doneVols = daily.filter(r => !r.live && f(r.close) && f(r.volume) !== null).map(r => f(r.volume) || 0);
+    const v5 = sum(doneVols.slice(-5)) / 5, v60 = sum(doneVols.slice(-60)) / 60;
     out.vol_ratio = v60 ? pyRound(v5 / v60, 2) : null;
 
     const p5 = out.price_chg5, o5 = out.oi_chg5;
@@ -339,6 +343,41 @@
     if (Math.abs(qLast / last - 1) > 0.005) return null;
     if (tradingDayOf(String(quote.date === undefined || quote.date === null ? "" : quote.date) + " " + String(quote.time === undefined || quote.time === null ? "" : quote.time)) !== day) return null;
     return [qHi <= hi * 1.01 ? Math.max(hi, qHi) : hi, qLo >= lo * 0.99 ? Math.min(lo, qLo) : lo];
+  }
+
+  /** 行情的最后一笔属于哪个交易日；行情里没有日期 / 时间返回 null */
+  function quoteDay(quote) {
+    if (!quote || !quote.date || !quote.time) return null;
+    return tradingDayOf(quote.date + " " + quote.time);
+  }
+
+  /** 行情里的昨结就是上一根走完的日线的结算价 → 行情和日线是同一个月份合约。换月那天对不上
+   *  （2026-12-11 的 PTA：分钟线从 21:01 那一根起是 TA2703，日线到 12-11 还是 TA2701；新合约昨结 5964，老合约结算 6086） */
+  function sameContract(settle, prevSettle) {
+    const s = f(settle), p = f(prevSettle);
+    return s !== null && p !== null && s > 0 && Math.abs(p / s - 1) <= 0.001;
+  }
+
+  /** 行情所在交易日之前、已经走完的日线。认不出行情的交易日返回 [] */
+  function completedDaily(daily, day) {
+    return day ? daily.filter(r => String(r.date === undefined || r.date === null ? "" : r.date).slice(0, 10) < day) : [];
+  }
+
+  /** 日线只到昨收（新浪当天这一根收盘之后才放）：交易日里把行情照成「今天这一根」接在后面，行情阶段、资金状态才跟着盘面走。
+   *  返回 [日线, 接上去的那一根 / null, 是不是正在换月]（psychology.with_live_bar）。
+   *  不接的两种：行情的交易日不比日线最后一根新（当天这一根已经放出来了）；行情和日线不是同一个合约（换月那天，
+   *  接上去等于把两个合约的价差算成今天的涨跌）——这时第三项是 true */
+  function withLiveBar(daily, quote) {
+    const rows = daily.filter(r => f(r.close) !== null);
+    const day = quoteDay(quote), last = quote ? f(quote.last) : null;
+    if (!rows.length || day === null || last === null) return [daily, null, false];
+    const lastDate = String(rows[rows.length - 1].date === undefined || rows[rows.length - 1].date === null ? "" : rows[rows.length - 1].date).slice(0, 10);
+    if (day <= lastDate) return [daily, null, false];
+    if (!sameContract(rows[rows.length - 1].settle, quote.prev_settle)) return [daily, null, true];
+    const orLast = k => { const v = f(quote[k]); return v === null ? last : v; };
+    const live = { date: day, open: orLast("open"), high: orLast("high"), low: orLast("low"), close: last,
+      volume: f(quote.volume) || 0, hold: f(quote.position), settle: null, live: true };
+    return [rows.concat([live]), live, false];
   }
 
   function intradayFlow(minute, quote) {
@@ -525,7 +564,7 @@
       if (bodyVol > 0 && tailVol / tail.length / (bodyVol / Math.max(1, today.length - 30)) > 2.5) {
         const direction = f(tail[tail.length - 1].close) > f(tail[0].open) ? "拉升" : "下杀";
         out.tag = "Late-Spike";
-        out.evidence = `尾盘 30 分钟量能达日均 2.5× 以上，方向${direction}`;
+        out.evidence = `尾盘 30 分钟每分钟均量到之前 2.5 倍以上，方向${direction}`;
         out.action = "尾盘异动：次日开盘惯性延续概率高，注意隔夜跳空方向";
       }
     }
@@ -761,21 +800,22 @@
     if (vr >= 1.5 && c15 > 0.1) {
       return {
         stance: "放量追涨",
-        evidence: `近15分钟量能 ${pyStr(vr)}× 日均，15分 ${sgn(c15, 2)}%，连续 ${Math.abs(streak)} 根${streak > 0 ? "阳" : "阴"}线`,
+        evidence: `近15分钟量能 ${pyStr(vr)}× 日内均量，15分 ${sgn(c15, 2)}%，连续 ${Math.abs(streak)} 根${streak > 0 ? "阳" : "阴"}线`,
         intent: "热钱短线进攻，情绪升温——他们在赚情绪的钱，也在制造情绪", confidence: "medium",
       };
     }
     if (vr >= 1.5 && c15 < -0.1) {
       return {
         stance: "放量杀跌",
-        evidence: `近15分钟量能 ${pyStr(vr)}× 日均，15分 ${sgn(c15, 2)}%`,
+        evidence: `近15分钟量能 ${pyStr(vr)}× 日内均量，15分 ${sgn(c15, 2)}%`,
         intent: "热钱砸盘/止损潮，短线恐慌放大波动", confidence: "medium",
       };
     }
     if (vr <= 0.7) {
-      return { stance: "离场观望", evidence: `量能仅 ${pyStr(vr)}× 日均，存量资金主导`, intent: "热钱不参与，波动缺乏燃料，追涨杀跌都难有延续", confidence: "medium" };
+      // 日内量能比 = 近 15 分钟均量 ÷ 本交易日至今的分钟均量。收市前那十几分钟天然缩量，这条在每一节快收的时候都会挂着
+      return { stance: "离场观望", evidence: `量能仅 ${pyStr(vr)}× 日内均量，存量资金主导`, intent: "热钱不参与，波动缺乏燃料，追涨杀跌都难有延续", confidence: "medium" };
     }
-    return { stance: "正常参与", evidence: `量能 ${pyStr(vr)}× 日均，15分 ${sgn(c15, 2)}%`, intent: "常规短线进出，无极端情绪", confidence: "low" };
+    return { stance: "正常参与", evidence: `量能 ${pyStr(vr)}× 日内均量，15分 ${sgn(c15, 2)}%`, intent: "常规短线进出，无极端情绪", confidence: "low" };
   }
 
   function partyRetail(regimeKey, play, ts, cap, intra) {
@@ -831,18 +871,33 @@
   // ------------------------------------------------------------ 主入口
 
   function analyze(symbol, name, quote, daily, minute) {
+    // 日线只到昨收：交易日里把行情照成「今天这一根」接在后面，行情阶段、资金状态跟着盘面走（换月那天不接，见 withLiveBar）
+    const liveRes = withLiveBar(daily, quote);
+    daily = liveRes[0];
+    const rolled = liveRes[2];
     const ts = trendStats(daily);
     const cap = capitalFlow(daily);
     const intra = intradayFlow(minute, quote);
     const regimeKey = regime(ts, cap);
     const play = D.playbooks[regimeKey];
 
-    // 今日持仓变化：实时持仓 vs 昨日日线持仓（跳变 >25% 视为换月污染，弃用）
+    // 今日持仓变化：实时持仓 vs 昨收的持仓 = 行情所在交易日之前、最后一根走完的日线的持仓。
+    // 以前取 daily[-2]：日线最后一根本来就是昨天的——比的是两个交易日前的持仓。换月那天行情和日线不是同一个合约，不比；
+    // 和昨收差过 25% 的也当坏数弃用。行情里没有日期（测试、回放）照旧
     const oiNow = f(quote.position);
     let oiChgToday = null;
     if (oiNow !== null) {
-      const prevHolds = daily.slice(-3, -1).map(r => f(r.hold)).filter(h => h !== null);
-      if (prevHolds.length && prevHolds[prevHolds.length - 1] > 0
+      const day = quoteDay(quote);
+      let prevHolds, same;
+      if (day !== null) {
+        const base = completedDaily(daily, day);
+        prevHolds = base.slice(-1).map(r => f(r.hold)).filter(h => h !== null);
+        same = base.length > 0 && sameContract(base[base.length - 1].settle, quote.prev_settle);
+      } else {
+        prevHolds = daily.slice(-3, -1).map(r => f(r.hold)).filter(h => h !== null);
+        same = true;
+      }
+      if (same && prevHolds.length && prevHolds[prevHolds.length - 1] > 0
           && Math.abs(oiNow / prevHolds[prevHolds.length - 1] - 1) <= 0.25) {
         oiChgToday = pyRound(oiNow - prevHolds[prevHolds.length - 1]);
       }
@@ -882,6 +937,9 @@
       change_pct: f(quote.change_pct),
       position: oiNow,
       oi_chg_today: oiChgToday,
+      // 正在换月：行情（和分钟线）已经是新合约，日线还是老合约的——当天这一根没接，日线的读数还是老合约的
+      roll: rolled,
+      live_bar: liveRes[1] !== null,
       volume: f(quote.volume),
       time: quote.time || "",
       regime: { key: regimeKey, label: play.label, desc: play.desc },
@@ -927,7 +985,7 @@
       lines.push(
         `- 日内结构：区间 ${pyStr(intra.day_low)}~${pyStr(intra.day_high)}（${pyStr(intra.pos_pct)}% 分位），` +
         `VWAP ${pyStr(intra.vwap)}（偏离 ${sgn(intra.vwap_dev || 0, 2)}%）；15分 ${sgn(intra.chg15m || 0, 2)}%，` +
-        `持仓15分 ${sgn(intra.pos_chg15 || 0, 0)}（${intra.state || "数据不足"}）；量能 ${pyStr(intra.vol_ratio || 0)}× 日均`);
+        `持仓15分 ${sgn(intra.pos_chg15 || 0, 0)}（${intra.state || "数据不足"}）；量能 ${pyStr(intra.vol_ratio || 0)}× 日内均量`);
     }
     const oiT = s.oi_chg_today;
     if (oiT !== null && oiT !== undefined) {
@@ -1080,5 +1138,6 @@
     intradayFlow: intradayFlow, detectTraps: detectTraps,                 // 供 test_engine.js 用（和 test_sessions.py 里的同名用例对应）
     inOpeningHour: inOpeningHour,
     sessionOf: sessionOf,
+    withLiveBar: withLiveBar,
   };
 });

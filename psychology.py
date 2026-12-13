@@ -453,7 +453,9 @@ def capital_flow(daily: list[dict]) -> dict:
     # 持仓拥挤度：当前持仓在近 60 日的百分位（高位=拥挤，反转的燃料越充足）
     if seg[-1] > 0:
         out["oi_pct"] = round(sum(1 for h in hold_all if h <= seg[-1]) / len(hold_all) * 100, 1)
-    win5 = seg[-5:]
+    # 5 日持仓：和「5 日涨跌」一样比 5 个交易日之前（6 个点）。以前取最后 5 个点、只比了 4 个交易日——
+    # 2026-12-12 休市时对账：纯碱写 -18.13%，按 5 个交易日是 -30.34%；原油写 +50.91%，按 5 个是 +35.1%
+    win5 = seg[-6:]
     out["oi_chg5"] = round((win5[-1] - win5[0]) / win5[0] * 100, 2) if win5[0] else None
     if len(seg) >= 21 and seg[-21]:
         out["oi_trend20"] = round((seg[-1] - seg[-21]) / seg[-21] * 100, 2)
@@ -461,8 +463,12 @@ def capital_flow(daily: list[dict]) -> dict:
         # 连续段不足 21 日：用段内可比范围
         out["oi_trend20"] = round((seg[-1] - seg[0]) / seg[0] * 100, 2)
 
-    v5 = sum(vols[-5:]) / 5
-    v60 = sum(vols[-60:]) / 60
+    # 量能比只看走完的日线（最近 60 根）：照行情起的那一根（live）今天的量还没走完，算进去会把它压低一到两成，
+    # 还会把窗口里一根走完的日线挤出去
+    done_vols = [float(r.get("volume") or 0) for r in daily
+                 if not r.get("live") and _f(r.get("close")) and _f(r.get("volume")) is not None]
+    v5 = sum(done_vols[-5:]) / 5
+    v60 = sum(done_vols[-60:]) / 60
     out["vol_ratio"] = round(v5 / v60, 2) if v60 else None
 
     p5, o5 = out["price_chg5"], out["oi_chg5"]
@@ -529,6 +535,59 @@ def _quote_day_range(day: str, last: Optional[float], hi: float, lo: float, quot
     if _minute_trading_day(f"{quote.get('date', '')} {quote.get('time', '')}") != day:
         return None
     return (max(hi, q_hi) if q_hi <= hi * 1.01 else hi, min(lo, q_lo) if q_lo >= lo * 0.99 else lo)
+
+
+def _quote_day(quote) -> Optional[str]:
+    """行情的最后一笔属于哪个交易日（"2026-12-14"；周五夜盘归下周一）。行情里没有日期 / 时间返回 None"""
+    if not quote or not quote.get("date") or not quote.get("time"):
+        return None
+    return _minute_trading_day(f"{quote['date']} {quote['time']}")
+
+
+def _same_contract(settle, prev_settle) -> bool:
+    """行情里的昨结就是上一根走完的日线的结算价 → 行情和日线是同一个月份合约。
+    换月那天对不上：新浪的连续合约在持仓量反超的那一晚换合约，行情和分钟线已经是新合约、日线还是老合约的
+    （2026-12-11 的 PTA：分钟线从 21:01 那一根起是 TA2703，日线到 12-11 还是 TA2701；新合约昨结 5964，老合约结算 6086，
+    现价 5714 对日线收盘 5952——差的 176 点是两个合约的价差，不是行情）"""
+    s, p = _f(settle), _f(prev_settle)
+    return s is not None and p is not None and s > 0 and abs(p / s - 1) <= 0.001
+
+
+def _completed_daily(daily: list, day: Optional[str]) -> list:
+    """行情所在交易日之前、已经走完的日线。认不出行情的交易日返回空"""
+    if not day:
+        return []
+    return [r for r in daily if str(r.get("date") or "")[:10] < day]
+
+
+def with_live_bar(daily: list, quote) -> tuple[list, Optional[dict], bool]:
+    """日线只到昨收（新浪当天这一根收盘之后才放）：交易日里把行情照成「今天这一根」接在后面，
+    行情阶段、资金状态才跟着盘面走。返回 (日线, 接上去的那一根 / None, 是不是正在换月)。
+    2026-12-13 拿 16 个品种 3 天半的真实分钟线回放（日盘 728 个时刻、夜盘 480 个）：不接的话，
+    行情阶段在 32% / 35% 的时刻和接上去的不一样，方向研判在 27% / 37% 的时刻不一样——
+    甲醇 12-09 夜盘跌下来，页面上到第二天下午都是「趋势上行」；豆粕 12-08 夜盘是新低，页面写「趋势上行」。
+    不接的两种：
+      · 行情的交易日不比日线最后一根新（当天这一根已经放出来了，日线里已经有它）；
+      · 行情和日线不是同一个合约（换月那天，接上去等于把两个合约的价差算成今天的涨跌、持仓差算成增减仓）——这时 rolled = True。"""
+    rows = [r for r in daily if _f(r.get("close")) is not None]
+    day = _quote_day(quote)
+    last = _f(quote.get("last")) if quote else None
+    if not rows or day is None or last is None:
+        return daily, None, False
+    newest = day <= str(rows[-1].get("date") or "")[:10]
+    same = _same_contract(rows[-1].get("settle"), quote.get("prev_settle"))
+    if newest:
+        return daily, None, False
+    if not same:
+        return daily, None, True
+
+    def _or_last(k: str) -> float:
+        v = _f(quote.get(k))
+        return last if v is None else v
+
+    live = {"date": day, "open": _or_last("open"), "high": _or_last("high"), "low": _or_last("low"), "close": last,
+            "volume": _f(quote.get("volume")) or 0, "hold": _f(quote.get("position")), "settle": None, "live": True}
+    return rows + [live], live, False
 
 
 def intraday_flow(minute: list[dict], quote: Optional[dict] = None) -> dict:
@@ -727,7 +786,7 @@ def _intraday_pattern(today: list[dict], intra: dict, last: float) -> Optional[d
         if body_vol > 0 and tail_vol / len(tail) / (body_vol / max(1, len(today) - 30)) > 2.5:
             direction = "拉升" if float(tail[-1]["close"]) > float(tail[0]["open"]) else "下杀"
             out.update({"tag": "Late-Spike",
-                        "evidence": f"尾盘 30 分钟量能达日均 2.5× 以上，方向{direction}",
+                        "evidence": f"尾盘 30 分钟每分钟均量到之前 2.5 倍以上，方向{direction}",
                         "action": "尾盘异动：次日开盘惯性延续概率高，注意隔夜跳空方向"})
     return out if out["tag"] else None
 
@@ -1008,15 +1067,16 @@ def _party_speculator(ts: dict, intra: dict) -> dict:
     if vr is None or c15 is None:
         return {"stance": "未知", "evidence": "日内数据不足", "intent": "—", "confidence": "low"}
     if vr >= 1.5 and c15 > 0.1:
-        return {"stance": "放量追涨", "evidence": f"近15分钟量能 {vr}× 日均，15分 {c15:+.2f}%，连续 {abs(streak)} 根{'阳' if streak > 0 else '阴'}线",
-                "intent": "热钱短线进攻，情绪升温——他们在赚情绪的钱，也在制造情绪", "confidence": "medium"}
+            return {"stance": "放量追涨", "evidence": f"近15分钟量能 {vr}× 日内均量，15分 {c15:+.2f}%，连续 {abs(streak)} 根{'阳' if streak > 0 else '阴'}线",
+                    "intent": "热钱短线进攻，情绪升温——他们在赚情绪的钱，也在制造情绪", "confidence": "medium"}
     if vr >= 1.5 and c15 < -0.1:
-        return {"stance": "放量杀跌", "evidence": f"近15分钟量能 {vr}× 日均，15分 {c15:+.2f}%",
+        return {"stance": "放量杀跌", "evidence": f"近15分钟量能 {vr}× 日内均量，15分 {c15:+.2f}%",
                 "intent": "热钱砸盘/止损潮，短线恐慌放大波动", "confidence": "medium"}
     if vr <= 0.7:
-        return {"stance": "离场观望", "evidence": f"量能仅 {vr}× 日均，存量资金主导",
+        # 日内量能比 = 近 15 分钟均量 ÷ 本交易日至今的分钟均量。收市前那十几分钟天然缩量，这条在每一节快收的时候都会挂着
+        return {"stance": "离场观望", "evidence": f"量能仅 {vr}× 日内均量，存量资金主导",
                 "intent": "热钱不参与，波动缺乏燃料，追涨杀跌都难有延续", "confidence": "medium"}
-    return {"stance": "正常参与", "evidence": f"量能 {vr}× 日均，15分 {c15:+.2f}%",
+    return {"stance": "正常参与", "evidence": f"量能 {vr}× 日内均量，15分 {c15:+.2f}%",
             "intent": "常规短线进出，无极端情绪", "confidence": "low"}
 
 
@@ -1098,19 +1158,31 @@ def _warnings(regime_key: str, ts: dict, cap: dict, intra: dict) -> list[str]:
 
 def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund: Optional[dict] = None) -> dict:
     """四方心理博弈全景快照（纯计算）"""
+    # 日线只到昨收：交易日里把行情照成「今天这一根」接在后面，行情阶段、资金状态跟着盘面走（换月那天不接，见 with_live_bar）
+    daily, live, rolled = with_live_bar(daily, quote)
     ts = trend_stats(daily)
     cap = capital_flow(daily)
     intra = intraday_flow(minute, quote)
     regime_key = _regime(ts, cap)
     play = PLAYBOOKS[regime_key]
 
-    # 今日持仓变化：实时持仓 vs 昨日日线持仓（跳变 >40% 视为换月污染，弃用）
+    # 今日持仓变化：实时持仓 vs 昨收的持仓 = 行情所在交易日之前、最后一根走完的日线的持仓。
+    # 以前取 daily[-2]：新浪当天这一根收盘之后才放，日线最后一根本来就是昨天的——比的是两个交易日前的持仓
+    # （2026-12-12 休市时对账：PTA 写「-8,995 手」，比的是 12-10 的持仓；玉米写 +88,341，比昨收是 +15,695）。
+    # 换月那天行情和日线不是同一个合约，不比；和昨收差过 25% 的也当坏数弃用
     oi_now = _f(quote.get("position"))
     oi_chg_today = None
     if oi_now is not None:
-        prev_holds = [_f(r.get("hold")) for r in daily[-3:-1]]
+        day = _quote_day(quote)
+        if day:
+            base = _completed_daily(daily, day)
+            prev_holds = [_f(r.get("hold")) for r in base[-1:]]
+            same = bool(base) and _same_contract(base[-1].get("settle"), quote.get("prev_settle"))
+        else:
+            prev_holds = [_f(r.get("hold")) for r in daily[-3:-1]]      # 行情里没有日期（测试、回放）：照旧
+            same = True
         prev_holds = [h for h in prev_holds if h is not None]
-        if prev_holds and prev_holds[-1] > 0 and abs(oi_now / prev_holds[-1] - 1) <= 0.25:
+        if prev_holds and same and prev_holds[-1] > 0 and abs(oi_now / prev_holds[-1] - 1) <= 0.25:
             oi_chg_today = round(oi_now - prev_holds[-1])
 
     parties = {
@@ -1147,6 +1219,9 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
         "change_pct": _f(quote.get("change_pct")),
         "position": oi_now,
         "oi_chg_today": oi_chg_today,
+        # 正在换月：行情（和分钟线）已经是新合约，日线还是老合约的——当天这一根没接，日线的读数（60 日分位、资金状态）还是老合约的
+        "roll": rolled,
+        "live_bar": bool(live),
         "volume": _f(quote.get("volume")),
         "time": quote.get("time", ""),
         "regime": {"key": regime_key, "label": play["label"], "desc": play["desc"]},
@@ -1198,7 +1273,7 @@ def to_context_text(snap: dict) -> str:
             f"- 日内结构：区间 {intra['day_low']}~{intra['day_high']}（{intra.get('pos_pct')}% 分位），"
             f"VWAP {intra.get('vwap')}（偏离 {intra.get('vwap_dev') or 0:+.2f}%）；"
             f"15分 {intra.get('chg15m') or 0:+.2f}%，持仓15分 {intra.get('pos_chg15') or 0:+.0f}"
-            f"（{intra.get('state') or '数据不足'}）；量能 {intra.get('vol_ratio') or 0}× 日均"
+            f"（{intra.get('state') or '数据不足'}）；量能 {intra.get('vol_ratio') or 0}× 日内均量"
         )
     oi_t = s.get("oi_chg_today")
     if oi_t is not None:
