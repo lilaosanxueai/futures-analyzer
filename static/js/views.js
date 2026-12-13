@@ -60,7 +60,8 @@
     FA.state.psych[sym] = snap;
     renderPsychHeader(snap);
     renderPsychBody(snap);
-    loadMiniChart(sym);
+    // 价格的读数按主力合约自己的日线算时，这条线也画它自己的（主连的线在换月处接着两个合约的价差）
+    loadMiniChart(snap.price_own && snap.contract ? snap.contract : sym);
     loadIntradayChart(sym);
   }
   FA.loadPsych = loadPsych;
@@ -103,6 +104,16 @@
 
   function renderPsychBody(s) {
     const t = s.trend || {}, cap = s.capital || {}, intra = s.intraday || {}, r = s.parties.retail;
+    // 价格读数的依据：按主力合约自己的日线算的时候，只在换月后 60 个交易日内说出来——再往后两份日线算出来一样。
+    // 主连的日线还没换成新合约的那一天（s.roll）写在资金那一栏的「换月中」里
+    const rolledRecently = s.roll_bars != null && s.roll_bars <= 60;
+    const basisNote = s.price_own
+      ? (rolledRecently && !s.roll
+        ? `<div class="muted small" style="padding:0 14px 10px">价格读数按 ${esc(s.contract || "主力合约")} 自己的日线算：主连的日线 ${s.roll_bars} 个交易日前换成这个合约，带着两个合约的价差</div>`
+        : "")
+      : (s.contract
+        ? `<div class="muted small" style="padding:0 14px 10px">主力合约（${esc(s.contract)}）自己的日线没取到，价格读数按主连算</div>`
+        : "");
     const factors = (cap.factors || []).map((f) => '<div class="kv"><span class="k">·</span><span class="v" style="text-align:left">' + esc(f) + "</span></div>").join("");
     const warns = (s.warnings || []).map((w) => "<li>" + esc(w) + "</li>").join("");
     const trapsHtml = (s.traps || []).length
@@ -256,12 +267,15 @@ ${(() => {
             <div class="kv"><span class="k">大势偏向</span><span class="v">${t.bias === "up" ? "上行" : t.bias === "down" ? "下行" : "震荡"}</span></div>
           </div>
           ${s.live_bar ? '<div class="muted small" style="padding:0 14px 10px">60 日分位、动量、资金状态含今天盘中（新浪的日线当天这一根收盘后才放，这里照行情起一根）</div>' : ""}
+          ${basisNote}
         </div>
         <div class="card">
           <div class="card-head"><h2>资金博弈证据（价 × 量 × 持仓）</h2></div>
           <div class="kv-list">
-            ${s.roll ? '<div class="kv"><span class="k">换月中</span><span class="v">行情和分钟线已经是新合约，日线还是老合约的——60 日分位、资金状态还是老合约的，等收盘后新合约的日线出来才换过来</span></div>' : ""}
-            <div class="kv"><span class="k">日线八状态</span><span class="v">${esc(cap.state5 || "数据不足")}</span></div>
+            ${s.roll ? '<div class="kv"><span class="k">换月中</span><span class="v">' + (s.price_own
+              ? "价格读数已经按 " + esc(s.contract || "新合约") + " 自己的日线算；持仓、成交还是老合约的——新浪的连续合约日线要等新合约第一根日线出来才换，今天这一根没接"
+              : "行情和分钟线已经是新合约，日线还是老合约的——60 日分位、资金状态还是老合约的，等收盘后新合约的日线出来才换过来") + "</span></div>" : ""}
+            <div class="kv"><span class="k">日线八状态</span><span class="v">${esc(cap.state5 || (rolledRecently && s.roll_bars < 5 ? "换月中，暂不比" : "数据不足"))}</span></div>
             <div class="kv"><span class="k">5日价/持仓</span><span class="v">${fmtPct(cap.price_chg5)} / ${fmtPct(cap.oi_chg5)}</span></div>
             <div class="kv"><span class="k">20日持仓趋势</span><span class="v">${fmtPct(cap.oi_trend20)}${cap.oi_pct != null ? "（拥挤度 " + cap.oi_pct + "% 分位" + (cap.oi_pct >= 80 ? "，拥挤" : "") + "）" : ""}</span></div>
             <div class="kv"><span class="k">量能（vs 60日均量）</span><span class="v">${cap.vol_ratio == null ? "--" : cap.vol_ratio + "×"}（资金评分 ${cap.score > 0 ? "+" : ""}${cap.score}，${esc(cap.bias)}）</span></div>

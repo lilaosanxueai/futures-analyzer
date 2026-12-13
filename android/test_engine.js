@@ -304,4 +304,60 @@ ok("剧本文案跟着持仓方向走：减仓下行那天收割链不写「增�
 }
 ok("日线只到昨收：交易日里照行情另起一根（同一个合约才接，换月那天标出来）；今日持仓比昨收；5 日持仓比 5 个交易日；量能比只看走完的日线");
 
-console.log("引擎「今天」的口径全部通过（11 组）");
+// ---- 价格的读数按主力合约（连续合约背后那个月份合约）自己的日线算：主连的日线在换月处接着两个合约的价差；
+//      连续合约的持仓段从换月那一根起算。和 test_sessions.py 的 test_price_by_own_contract 是同一组数字。
+//      模拟的一次换月：老合约收 100、持仓 1000；新合约头几根收 86…90、持仓 1250（+25%，不到「跳过 40%」那条线）
+{
+  const end = Date.parse("2026-12-10T00:00:00Z");
+  const day = k => new Date(end - k * 86400000).toISOString().slice(0, 10);          // k = 离 12-10 几天
+  const row = (k, close, hold) => ({ date: day(k), open: close, high: close + 1, low: close - 1, close, volume: 100, hold, settle: close });
+  const old = (n, after) => Array.from({ length: n }, (_, i) => row(after + n - 1 - i, 100, 1000));        // 连续合约里老合约那一段
+  const neu = n => Array.from({ length: n }, (_, i) => row(n - 1 - i, 90 - (n - 1 - i), 1250));             // 换成新合约之后的头几根
+  const hist = (n, after) => Array.from({ length: n }, (_, i) => row(after + n - 1 - i, i < n - 25 ? 95 : 80, 200));   // 新合约自己更早的走势
+  const q = { date: "2026-12-11", time: "10:00:00", last: 91, open: 90, high: 92, low: 90, prev_settle: 90, position: 1300, volume: 50, change_pct: 1.11 };
+
+  // 换月后第 5 根走完的日线 + 今天这一根：5 日涨跌两边一样；主连的 60 根里 54 根是老合约——20 日跌 9%、10% 分位、区间震荡；按合约自己是 13.75%、51.7%、趋势上行
+  const cont = old(65, 5).concat(neu(5)), own = hist(65, 5).concat(neu(5));
+  const base = E.analyze("TA0", "PTA", q, cont, []);
+  assert.deepStrictEqual([base.trend.chg5, base.trend.chg20, base.trend.pct60, base.trend.bias, base.regime.key, base.capital.price_chg5], [5.81, -9, 10, "down", "区间震荡", 5.81]);
+  assert.deepStrictEqual([base.price_own, base.roll_bars], [false, null]);                            // 不给合约自己的日线：照旧按主连
+  const snap = E.analyze("TA0", "PTA", q, cont, [], own);
+  assert.deepStrictEqual([snap.trend.chg5, snap.trend.chg20, snap.trend.pct60, snap.trend.bias, snap.regime.key, snap.capital.price_chg5,
+    snap.capital.oi_chg5, snap.capital.state5, snap.capital.vol_ratio, snap.capital.oi_trend20], [5.81, 13.75, 51.7, "up", "趋势上行", 5.81, 4, "增仓上行", 1, 4]);
+  assert.deepStrictEqual([snap.price_own, snap.roll_bars, snap.roll, snap.live_bar, snap.oi_chg_today], [true, 5, false, true, 50]);
+  assert.ok(E.toContextText(snap).includes("- 口径：价格的读数按主力合约自己的日线算（主连的日线 5 个交易日前换成现在这个合约，带着两个合约的价差）；持仓、成交按主连"));
+  assert.strictEqual(E.sinceRoll(cont, own), 5);
+
+  // 换月后不满 5 根（4 根走完的 + 今天这一根）：主连读成「5 日跌 9%、低位恐慌、增仓 30%」；按合约自己是「涨 13.75%、50% 分位」，持仓不比、量能比照给
+  const cont4 = old(66, 4).concat(neu(4)), own4 = hist(66, 4).concat(neu(4));
+  const base4 = E.analyze("TA0", "PTA", q, cont4, []);
+  assert.deepStrictEqual([base4.trend.chg5, base4.trend.pct60, base4.regime.key, base4.capital.oi_chg5, base4.capital.state5], [-9, 8.3, "低位恐慌", 30, "增仓下行"]);
+  const snap4 = E.analyze("TA0", "PTA", q, cont4, [], own4);
+  assert.deepStrictEqual([snap4.roll_bars, snap4.capital.state5, snap4.capital.oi_chg5, snap4.capital.factors.some(x => x.includes("连续段仅 5 日")), snap4.capital.vol_ratio],
+    [4, null, null, true, 1]);
+  assert.deepStrictEqual([snap4.trend.chg5, snap4.trend.pct60, snap4.capital.price_chg5, snap4.follow], [13.75, 50, 13.75, "资金方向不明——降低频率，等持仓量表态"]);
+
+  // 换月那天：行情已经是新合约、主连的日线还是老合约的 → 第 0 根；价格照新合约算、今天这一根接得上，持仓那一节不比
+  const cont0 = old(70, 0), own0 = hist(70, 1).concat(neu(1));
+  const snap0 = E.analyze("TA0", "PTA", q, cont0, [], own0);
+  assert.deepStrictEqual([E.sinceRoll(cont0, own0), snap0.price_own, snap0.roll, snap0.roll_bars, snap0.live_bar], [0, true, true, 0, true]);
+  assert.deepStrictEqual([snap0.trend.chg5, snap0.capital.state5, snap0.capital.vol_ratio, snap0.oi_chg_today, snap0.capital.factors.some(x => x.includes("连续段仅 0 日"))],
+    [13.75, null, 1, null, true]);
+
+  // 没换过月：两份日线一模一样，读数和不给的时候完全相同
+  const flat = Array.from({ length: 70 }, (_, i) => row(69 - i, 100, 1000));
+  const qFlat = Object.assign({}, q, { prev_settle: 100 });
+  const same = E.analyze("TA0", "PTA", qFlat, flat, [], flat), plain = E.analyze("TA0", "PTA", qFlat, flat, []);
+  assert.deepStrictEqual([same.trend, same.capital], [plain.trend, plain.capital]);
+  assert.deepStrictEqual([same.price_own, same.roll_bars, E.sinceRoll(flat, flat)], [true, 70, 70]);
+
+  // 用不上的四种：没给、不到 25 根、比主连的旧、和行情不是同一个合约——都照旧按主连算
+  for (const bad of [null, own.slice(-24), own.slice(0, -1), own.map(r => Object.assign({}, r, { settle: 100 }))]) {
+    const s = E.analyze("TA0", "PTA", q, cont, [], bad);
+    assert.deepStrictEqual([s.price_own, s.roll_bars, s.trend, s.capital], [false, null, base.trend, base.capital]);
+  }
+  assert.deepStrictEqual([E.sinceRoll(cont, own.slice(0, -1)), E.sinceRoll(cont, [])], [null, null]);   // 最后一根的日期对不上：不下结论
+}
+ok("价格读数按主力合约自己的日线算：换月后 60 日分位 / 20 日涨跌不再带着两个合约的价差；持仓段从换月那一根起算（换月后 5 天不比，量能比照给）；用不上时照旧按主连");
+
+console.log("引擎「今天」的口径全部通过（12 组）");

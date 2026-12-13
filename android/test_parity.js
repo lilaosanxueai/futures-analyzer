@@ -57,11 +57,18 @@ async function main() {
     }
     const pfx = sym.replace(/\d+$/, "");
     const name = quote.name || data.prefix_cn[pfx] || sym;
-    inputs[sym] = { name: name, quote: quote, daily: daily, minute: minute, intl: intl };
-    const snap = E.analyze(sym, name, quote, daily, minute);
+    // 主力合约自己的日线：和 App 一样认（同一次行情请求里带着主连和往后 12 个月的月份合约，比成交量、持仓量）、一样只留最近 150 根
+    const months = S.candidateMonths(Date.now());
+    const dom = S.pickDominant(S.parseHq(new TextDecoder("gbk").decode(await get(
+      S.HQ_URL + [sym].concat(months.map(m => pfx + m)).map(c => "nf_" + c).join(","), true))), sym, months);
+    const own = dom ? (S.parseDaily((await get(S.KLINE_URLS[0] + S.DAY_PATH + dom + "&type=2021_04_12", false)).toString("utf8")) || []).slice(-150) : null;
+    inputs[sym] = { name: name, quote: quote, daily: daily, minute: minute, intl: intl, own: own, contract: dom };
+    const snap = E.analyze(sym, name, quote, daily, minute, own);
     snap.intl_anchor = intl;
+    snap.contract = dom;
     js[sym] = { snap: snap, signal: E.signalFromSnapshot(sym, snap, rpSymbols) };
-    console.log(`${sym.padEnd(4)} ${name}  日线 ${daily.length} 根 / 分钟 ${minute.length} 根 → ${snap.regime.label}｜${snap.capital.state5 || "持仓数据不足"}｜信号 ${js[sym].signal.direction}`);
+    console.log(`${sym.padEnd(4)} ${name}  日线 ${daily.length} 根 / 分钟 ${minute.length} 根 → ${snap.regime.label}｜${snap.capital.state5 || "持仓数据不足"}｜信号 ${js[sym].signal.direction}`
+      + (snap.price_own ? `｜价格按 ${dom} 自己的日线（换月后第 ${snap.roll_bars} 根）` : "｜价格按主连"));
   }
   // JSON 把负零写成 0，符号就丢了：外盘涨跌四舍五入成 -0 的话，JS 这头格式化是 "-0.00%"，Python 读到的是 0、成了 "+0.00%"
   //（2026-12-08 凌晨 COMEX 黄金就是这样）。先换成记号，再把它写回 -0.0，Python 的 json 读出来还是负零

@@ -203,6 +203,9 @@
       active: S.domesticSessionActive(pfxOf(sym), st.data.night_close),
     }));
 
+    /** 5 日持仓是不是因为刚换月不比：主连的日线换成现在这个合约还不满 5 根（engine.analyze 的 roll_bars），6 个点里还有老合约的 */
+    const oiPaused = s => s.roll_bars !== null && s.roll_bars !== undefined && s.roll_bars < 5;
+
     /**
      * 行情卡上会变的字段。整卡渲染和 app.js 的原地更新共用这一份：刷新时只改这些文字，不重建卡片
      * （每 8 秒把列表重建一次会打断手指的惯性滚动，看着也闪）。
@@ -215,7 +218,7 @@
       else if (!c && q && (st.snapErr || {})[sym]) f.cap = st.snapErr[sym];
       if (c) {
         const pct60 = c.snap.trend.pct60;
-        f.cap = "资金 " + (c.snap.capital.state5 || "数据不足") + (isOldAnalysis(sym, c) ? "（旧的）" : "");
+        f.cap = "资金 " + (c.snap.capital.state5 || (oiPaused(c.snap) ? "换月中，暂不比" : "数据不足")) + (isOldAnalysis(sym, c) ? "（旧的）" : "");
         f.pct60 = pct60 === null ? 50 : pct60;
         f.pct60Txt = "60日 " + (pct60 === null ? "—" : num(pct60) + "%") + "分位";
         f.chip = dirChip(c.sig.direction);
@@ -752,11 +755,22 @@
 
       // 资金
       const cap = s.capital, t = s.trend;
-      // 今天这一根是照行情起的：日线的读数含着今天盘中的走法。换月那天接不上（行情已是新合约、日线还是老合约的），说一声
+      // 价格读数的依据：按主力合约（连续合约背后那个月份合约）自己的日线算——主连的日线在每次换月处接着两个合约的价差。
+      // 只在换月后 60 个交易日内说出来（再往后两份日线算出来一样）；主连的日线还没换成新合约的那一天（s.roll）持仓、成交那一节还是老合约的
+      const contract = esc(s.contract || "新合约");
+      const basis = s.roll
+        ? (s.price_own
+          ? `换月中：价格已经按 ${contract} 自己的日线算；持仓、成交这一节还是老合约的——新浪的连续合约日线要等新合约第一根日线出来才换，今天这一根没接。`
+          : "换月中：行情和分钟线已经是新合约，日线还是老合约的——这一节的读数还是老合约的，等收盘后新合约的日线出来才换过来。")
+        : s.price_own
+          ? (s.roll_bars !== null && s.roll_bars !== undefined && s.roll_bars <= 60
+            ? `价格读数按 ${contract} 自己的日线算：主连的日线 ${s.roll_bars} 个交易日前换成这个合约，带着两个合约的价差。`
+            : "")
+          : (s.contract ? `主力合约（${esc(s.contract)}）自己的日线没取到，价格读数按主连算。` : "");
       html += `<div class="sec"><h4>资金（日线）${s.live_bar ? '<span class="tag">含今天盘中</span>' : ""}</h4>
-        ${s.roll ? '<div class="warnline">换月中：行情和分钟线已经是新合约，日线还是老合约的——这一节的 60 日分位、资金状态还是老合约的，等收盘后新合约的日线出来才换过来。</div>' : ""}
+        ${basis ? (s.roll || !s.price_own ? `<div class="warnline">${basis}</div>` : `<div class="muted small">${basis}</div>`) : ""}
         <div class="kv">
-          <span class="k">5 日状态</span><span>${esc(cap.state5 || "数据不足")}</span>
+          <span class="k">5 日状态</span><span>${esc(cap.state5 || (oiPaused(s) ? "换月中，暂不比" : "数据不足"))}</span>
           <span class="k">资金评分</span><span>${cap.score > 0 ? "+" : ""}${cap.score}（${esc(cap.bias)}）</span>
           <span class="k">5 日涨跌</span><span class="${cls(cap.price_chg5)}">${esc(pctTxt(cap.price_chg5))}</span>
           <span class="k">5 日持仓</span><span>${cap.oi_chg5 === null ? "—" : esc(num(cap.oi_chg5)) + "%"}</span>

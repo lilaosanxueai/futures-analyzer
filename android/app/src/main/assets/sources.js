@@ -248,6 +248,32 @@
 
   /** 刚开盘这几分钟不下「没开盘」的结论：行情慢半拍很正常 */
   const OPEN_GRACE_MS = 5 * 60000;
+
+  /** 从 nowMs 所在的月份起，往后 12 个月：["2612", "2701", …]。认主力合约时候选的月份 */
+  function candidateMonths(nowMs) {
+    const d = bjDate(nowMs === undefined ? Date.now() : nowMs);
+    const y = d.getFullYear(), m = d.getMonth();
+    const out = [];
+    for (let k = 0; k <= 12; k++) out.push(String((y + Math.floor((m + k) / 12)) % 100).padStart(2, "0") + String((m + k) % 12 + 1).padStart(2, "0"));
+    return out;
+  }
+
+  /**
+   * 连续合约（sym，如 "TA0"）此刻跟的是哪个月份合约，返回它的代码（如 "TA2703"）；对不上返回 null，不猜。
+   * 依据：新浪的连续合约行情就是它背后那个合约的行情原样照抄，成交量、持仓量一模一样（2026-12-12 凌晨拿 61 个品种核过，61 个都对得上）。
+   * quotes 必须是同一次请求里拿到的行情（成交量隔几秒就变，分两次拿就没法比），带着连续合约自己和 months 里的各个月份合约。
+   * 认出它是为了取它自己的日线：价格的读数按那个合约自己的走势算，主连的日线在每次换月处接着两个合约的价差（engine.analyze）。
+   */
+  function pickDominant(quotes, sym, months) {
+    const cont = quotes[sym];
+    if (!cont || !(cont.position > 0) || cont.volume === null) return null;
+    const pfx = String(sym).replace(/0$/, "");
+    const hit = (months || []).find(mo => {
+      const q = quotes[pfx + mo];
+      return !!q && q.position === cont.position && q.volume === cont.volume;
+    });
+    return hit ? pfx + hit : null;
+  }
   /** 行情是这么久之内拿到的，才拿它下结论 */
   const QUOTE_FRESH_MS = 90000;
 
@@ -429,6 +455,8 @@
     cacheStale: cacheStale,
     retryWait: retryWait,
     OPEN_GRACE_MS: OPEN_GRACE_MS,
+    candidateMonths: candidateMonths,
+    pickDominant: pickDominant,
     QUOTE_FRESH_MS: QUOTE_FRESH_MS,
     sessionStartMs: sessionStartMs,
     sessionNotOpen: sessionNotOpen,

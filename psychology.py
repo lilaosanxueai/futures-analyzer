@@ -414,9 +414,11 @@ def trend_stats(daily: list[dict]) -> dict:
     return out
 
 
-def capital_flow(daily: list[dict]) -> dict:
+def capital_flow(daily: list[dict], price_chg5: Optional[float] = None, roll_bars: Optional[int] = None) -> dict:
     """资金博弈（日线级）：价/量/持仓三要素的八状态矩阵 + 中期资金流向。
-    这是推断主力行为的核心证据——持仓量变化=真金白银的仓位表态。"""
+    这是推断主力行为的核心证据——持仓量变化=真金白银的仓位表态。
+    price_chg5：价格按主力合约自己的日线算时由调用方传进来（analyze）；不传就用这里的收盘价算。
+    roll_bars：连续合约最近 roll_bars 根走完的日线是现在这个合约的（见 _since_roll；None = 不知道）——持仓只在这一段里比"""
     rows = [r for r in daily[-60:] if _f(r.get("close")) and _f(r.get("volume")) is not None]
     out = {
         "state5": None, "price_chg5": None, "oi_chg5": None,
@@ -429,12 +431,21 @@ def capital_flow(daily: list[dict]) -> dict:
     vols = [float(r.get("volume") or 0) for r in rows]
     holds = [float(r["hold"]) for r in rows if _f(r.get("hold")) is not None]
 
-    out["price_chg5"] = round((closes[-1] / closes[-6] - 1) * 100, 2) if closes[-6] else None
+    out["price_chg5"] = price_chg5 if price_chg5 is not None else (
+        round((closes[-1] / closes[-6] - 1) * 100, 2) if closes[-6] else None)
 
     if not holds or sum(holds) == 0 or sum(vols) == 0:
         # 外盘数据源无持仓/成交量：降级为价格动量
         out["factors"].append("（数据源无持仓量，资金判断仅基于价格动量）")
         return out
+
+    # 量能比只看走完的日线（最近 60 根）：照行情起的那一根（live）今天的量还没走完，算进去会把它压低一到两成，
+    # 还会把窗口里一根走完的日线挤出去。算在持仓之前——刚换月那几天持仓类统计暂停，量能比照给
+    done_vols = [float(r.get("volume") or 0) for r in daily
+                 if not r.get("live") and _f(r.get("close")) and _f(r.get("volume")) is not None]
+    v5 = sum(done_vols[-5:]) / 5
+    v60 = sum(done_vols[-60:]) / 60
+    out["vol_ratio"] = round(v5 / v60, 2) if v60 else None
 
     hold_all = [float(r.get("hold") or 0) for r in rows]
     # 换月保护：主连日线在主力合约切换日持仓会跳变（常 >40%），跨段比较无意义。
@@ -445,6 +456,13 @@ def capital_flow(daily: list[dict]) -> dict:
         if a > 0 and b > 0 and abs(a / b - 1) > 0.4:
             seg_start = i
             break
+    if roll_bars is not None:
+        # 知道换月是哪一根（_since_roll）：那一根之前的持仓是老合约的。新浪的连续合约跟着持仓量最大的月份合约走，
+        # 换过来那天持仓凭空多一截（2026-12-13 数过 48 个品种 220 个交易日里的 372 次换月：中位 +28%，最小的 +4%）——
+        # 上面只认跳过 40% 的，多数换月认不出来，换月后 5 天里「5 日持仓」读的其实是这一跳
+        # （12-11 的棉花写 +17.68%，全品种所有月份加起来是 +1.83%；豆粕 +14.62% 对 +1.45%）。
+        # 0 也是一个答案（换月那天：主连的日线还没换成新合约），所以这里不能写成 if roll_bars
+        seg_start = max(seg_start, sum(1 for r in rows if not r.get("live")) - roll_bars)
     seg = hold_all[seg_start:]
     if len(seg) < 6:
         out["factors"].append(f"（主力合约近期换月（连续段仅 {len(seg)} 日），持仓类统计暂停）")
@@ -462,14 +480,6 @@ def capital_flow(daily: list[dict]) -> dict:
     elif seg[0]:
         # 连续段不足 21 日：用段内可比范围
         out["oi_trend20"] = round((seg[-1] - seg[0]) / seg[0] * 100, 2)
-
-    # 量能比只看走完的日线（最近 60 根）：照行情起的那一根（live）今天的量还没走完，算进去会把它压低一到两成，
-    # 还会把窗口里一根走完的日线挤出去
-    done_vols = [float(r.get("volume") or 0) for r in daily
-                 if not r.get("live") and _f(r.get("close")) and _f(r.get("volume")) is not None]
-    v5 = sum(done_vols[-5:]) / 5
-    v60 = sum(done_vols[-60:]) / 60
-    out["vol_ratio"] = round(v5 / v60, 2) if v60 else None
 
     p5, o5 = out["price_chg5"], out["oi_chg5"]
     if p5 is not None and o5 is not None:
@@ -563,8 +573,8 @@ def _completed_daily(daily: list, day: Optional[str]) -> list:
 def with_live_bar(daily: list, quote) -> tuple[list, Optional[dict], bool]:
     """日线只到昨收（新浪当天这一根收盘之后才放）：交易日里把行情照成「今天这一根」接在后面，
     行情阶段、资金状态才跟着盘面走。返回 (日线, 接上去的那一根 / None, 是不是正在换月)。
-    2026-12-13 拿 16 个品种 3 天半的真实分钟线回放（日盘 728 个时刻、夜盘 480 个）：不接的话，
-    行情阶段在 32% / 35% 的时刻和接上去的不一样，方向研判在 27% / 37% 的时刻不一样——
+    2026-12-13 拿 16 个品种 3 天半的真实分钟线回放（日盘 728 个时刻、夜盘 480 个，认出换月的时刻不接）：不接的话，
+    行情阶段在 28% / 30% 的时刻和接上去的不一样，方向研判在 16% / 24% 的时刻不一样——
     甲醇 12-09 夜盘跌下来，页面上到第二天下午都是「趋势上行」；豆粕 12-08 夜盘是新低，页面写「趋势上行」。
     不接的两种：
       · 行情的交易日不比日线最后一根新（当天这一根已经放出来了，日线里已经有它）；
@@ -588,6 +598,45 @@ def with_live_bar(daily: list, quote) -> tuple[list, Optional[dict], bool]:
     live = {"date": day, "open": _or_last("open"), "high": _or_last("high"), "low": _or_last("low"), "close": last,
             "volume": _f(quote.get("volume")) or 0, "hold": _f(quote.get("position")), "settle": None, "live": True}
     return rows + [live], live, False
+
+
+def _own_series(own_daily, daily: list, quote) -> Optional[list]:
+    """主力合约（连续合约背后那个月份合约）自己的日线，接上今天这一根。用不了返回 None，调用方照旧按连续合约算：
+      · 没给，或者不到 25 根（新上市的合约）；
+      · 比连续合约的日线旧（最后一根不是同一天）——两份不是同一个新鲜度，不混着用；
+      · 行情和它不是同一个合约（with_live_bar 认为在换月：认错了合约，或者数据错位）"""
+    if not own_daily:
+        return None
+    rows = [r for r in own_daily if _f(r.get("close")) is not None]
+    cont = [r for r in daily if not r.get("live") and _f(r.get("close")) is not None]
+    if len(rows) < 25 or not cont:
+        return None
+    if str(rows[-1].get("date") or "")[:10] < str(cont[-1].get("date") or "")[:10]:
+        return None
+    own, _, rolled = with_live_bar(rows, quote)
+    return None if rolled else own
+
+
+def _since_roll(daily: list, own: list) -> Optional[int]:
+    """连续合约最近有几根走完的日线和主力合约自己的日线一模一样——就是换月后的第几根。
+    新浪的连续合约是「持仓量最大的那个月份合约」的原样照抄：换过来之后两份日线是同一份，换过来之前连续合约那边是老合约的
+    （收盘价、持仓量都不同）。换月那天行情已经是新合约、连续合约的日线还是老合约的 → 0。
+    两边最后一根的日期对不上（哪一边的数据旧了）返回 None，不下结论。只看走完的 bar"""
+    a = [r for r in daily if not r.get("live")]
+    b = [r for r in own if not r.get("live")]
+    if not a or not b:
+        return None
+    last_date = str(a[-1].get("date") or "")[:10]
+    b = [r for r in b if str(r.get("date") or "")[:10] <= last_date]
+    if not b or str(b[-1].get("date") or "")[:10] != last_date:
+        return None
+    k = 0
+    for x, y in zip(reversed(a), reversed(b)):
+        if (str(x.get("date") or "")[:10] != str(y.get("date") or "")[:10]
+                or _f(x.get("close")) != _f(y.get("close")) or _f(x.get("hold")) != _f(y.get("hold"))):
+            break
+        k += 1
+    return k
 
 
 def intraday_flow(minute: list[dict], quote: Optional[dict] = None) -> dict:
@@ -1156,12 +1205,25 @@ def _warnings(regime_key: str, ts: dict, cap: dict, intra: dict) -> list[str]:
 
 # ---------------------------------------------------------------- 主入口
 
-def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund: Optional[dict] = None) -> dict:
-    """四方心理博弈全景快照（纯计算）"""
+def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund: Optional[dict] = None,
+            own_daily: Optional[list] = None) -> dict:
+    """四方心理博弈全景快照（纯计算）。
+    own_daily：主力合约（连续合约背后那个月份合约）自己的日线。给了且用得上，价格的读数——5 日 / 20 日涨跌、60 日分位和区间、
+    20 日均线、大势偏向——按它算。新浪的连续合约每次换月都把两个合约的价差接进日线里：2026-12-13 数过 48 个品种最近 220 个交易日里的
+    372 次换月，价差中位 0.84%、九成以内 6.4%；换月后 5 个交易日里「5 日涨跌」和合约自己的平均差 2.3 个点、11% 方向相反，
+    「60 日分位」平均差 10 个点，行情阶段 34% 不一样（12-11 的豆粕写「-9.19%、低位恐慌」，豆粕 2705 自己是 -0.48%、48% 分位；
+    甲醇写 -5.83%，甲醇 2703 自己是 +3.21%）；换月 60 个交易日以后两份日线算出来完全一样。
+    持仓、成交还是用连续合约的；知道换月是哪一根之后，持仓只在那之后比（capital_flow 的 roll_bars）"""
     # 日线只到昨收：交易日里把行情照成「今天这一根」接在后面，行情阶段、资金状态跟着盘面走（换月那天不接，见 with_live_bar）
     daily, live, rolled = with_live_bar(daily, quote)
-    ts = trend_stats(daily)
-    cap = capital_flow(daily)
+    own = _own_series(own_daily, daily, quote)
+    roll_bars = _since_roll(daily, own) if own is not None else None
+    if own is not None:
+        ts = trend_stats(own)
+        cap = capital_flow(daily, price_chg5=ts.get("chg5"), roll_bars=roll_bars)
+    else:
+        ts = trend_stats(daily)
+        cap = capital_flow(daily)
     intra = intraday_flow(minute, quote)
     regime_key = _regime(ts, cap)
     play = PLAYBOOKS[regime_key]
@@ -1219,9 +1281,13 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
         "change_pct": _f(quote.get("change_pct")),
         "position": oi_now,
         "oi_chg_today": oi_chg_today,
-        # 正在换月：行情（和分钟线）已经是新合约，日线还是老合约的——当天这一根没接，日线的读数（60 日分位、资金状态）还是老合约的
+        # 正在换月：行情（和分钟线）已经是新合约，连续合约的日线还是老合约的——当天这一根没接，持仓、成交那一部分的读数还是老合约的
         "roll": rolled,
-        "live_bar": bool(live),
+        # 价格的读数含不含今天盘中：按合约自己的日线算时看那一份（换月那天主连接不上、合约自己的接得上）
+        "live_bar": bool(own[-1].get("live")) if own is not None else bool(live),
+        # 价格的读数是不是按主力合约自己的日线算的；连续合约最近几根走完的日线是现在这个合约的（None = 不知道）
+        "price_own": own is not None,
+        "roll_bars": roll_bars,
         "volume": _f(quote.get("volume")),
         "time": quote.get("time", ""),
         "regime": {"key": regime_key, "label": play["label"], "desc": play["desc"]},
@@ -1266,6 +1332,9 @@ def to_context_text(snap: dict) -> str:
         f"- 资金博弈（日线）：{cap.get('state5') or '数据不足'}；20日持仓 {cap.get('oi_trend20') or 0:+.1f}%；"
         f"量能 {cap.get('vol_ratio') or 0}× 60日均量；资金评分 {cap['score']:+d}（{cap['bias']}）",
     ]
+    if s.get("price_own") and s.get("roll_bars") is not None and s["roll_bars"] <= 60:
+        lines.insert(3, "- 口径：价格的读数按主力合约自己的日线算（主连的日线 {} 个交易日前换成现在这个合约，带着两个合约的价差）；持仓、成交按主连{}"
+                    .format(s["roll_bars"], "，换月中：这一节还是老合约的、今天这一根没接" if s.get("roll") else ""))
     for f in cap.get("factors", [])[:4]:
         lines.append(f"  - {f}")
     if intra.get("day_high"):

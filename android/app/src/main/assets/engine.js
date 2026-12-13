@@ -233,8 +233,12 @@
     return out;
   }
 
-  function capitalFlow(daily) {
-    // 资金博弈（日线级）：价/量/持仓三要素的八状态矩阵 + 中期资金流向
+  /**
+   * 资金博弈（日线级）：价/量/持仓三要素的八状态矩阵 + 中期资金流向（psychology.capital_flow）。
+   * priceChg5：价格按主力合约自己的日线算时由 analyze 传进来；不传就用这里的收盘价算。
+   * rollBars：连续合约最近 rollBars 根走完的日线是现在这个合约的（见 sinceRoll；null / undefined = 不知道）——持仓只在这一段里比
+   */
+  function capitalFlow(daily, priceChg5, rollBars) {
     const rows = daily.slice(-60).filter(r => f(r.close) && f(r.volume) !== null);
     const out = {
       state5: null, price_chg5: null, oi_chg5: null, oi_trend20: null,
@@ -245,19 +249,36 @@
     const closes = rows.map(r => f(r.close));
     const vols = rows.map(r => f(r.volume) || 0);
     const holds = rows.filter(r => f(r.hold) !== null).map(r => f(r.hold));
-    out.price_chg5 = closes[n - 6] ? pyRound((closes[n - 1] / closes[n - 6] - 1) * 100, 2) : null;
+    out.price_chg5 = priceChg5 !== null && priceChg5 !== undefined ? priceChg5
+      : (closes[n - 6] ? pyRound((closes[n - 1] / closes[n - 6] - 1) * 100, 2) : null);
 
     if (!holds.length || sum(holds) === 0 || sum(vols) === 0) {
       // 外盘数据源无持仓/成交量：降级为价格动量
       out.factors.push("（数据源无持仓量，资金判断仅基于价格动量）");
       return out;
     }
+
+    // 量能比只看走完的日线（最近 60 根）：照行情起的那一根（live）今天的量还没走完，算进去会把它压低一到两成，
+    // 还会把窗口里一根走完的日线挤出去。算在持仓之前——刚换月那几天持仓类统计暂停，量能比照给
+    const doneVols = daily.filter(r => !r.live && f(r.close) && f(r.volume) !== null).map(r => f(r.volume) || 0);
+    const v5 = sum(doneVols.slice(-5)) / 5, v60 = sum(doneVols.slice(-60)) / 60;
+    out.vol_ratio = v60 ? pyRound(v5 / v60, 2) : null;
+
     const holdAll = rows.map(r => f(r.hold) || 0);
     // 换月保护：主连日线在主力合约切换日持仓会跳变（常 >40%），只用跳变点之后的同合约连续段
     let segStart = 0;
     for (let i = holdAll.length - 1; i > 0; i--) {
       const a = holdAll[i], b = holdAll[i - 1];
       if (a > 0 && b > 0 && Math.abs(a / b - 1) > 0.4) { segStart = i; break; }
+    }
+    if (rollBars !== null && rollBars !== undefined) {
+      // 知道换月是哪一根（sinceRoll）：那一根之前的持仓是老合约的。新浪的连续合约跟着持仓量最大的月份合约走，
+      // 换过来那天持仓凭空多一截（2026-12-13 数过 48 个品种 220 个交易日里的 372 次换月：中位 +28%，最小的 +4%）——
+      // 上面只认跳过 40% 的，多数换月认不出来，换月后 5 天里「5 日持仓」读的其实是这一跳
+      // （12-11 的棉花写 +17.68%，全品种所有月份加起来是 +1.83%；豆粕 +14.62% 对 +1.45%）。
+      // 0 也是一个答案（换月那天：主连的日线还没换成新合约），所以不能写成 if (rollBars)
+      const nDone = rows.filter(r => !r.live).length;
+      segStart = Math.max(segStart, nDone - rollBars);
     }
     const seg = holdAll.slice(segStart);
     if (seg.length < 6) {
@@ -278,12 +299,6 @@
     } else if (seg[0]) {
       out.oi_trend20 = pyRound((lastH - seg[0]) / seg[0] * 100, 2);
     }
-
-    // 量能比只看走完的日线（最近 60 根）：照行情起的那一根（live）今天的量还没走完，算进去会把它压低一到两成，
-    // 还会把窗口里一根走完的日线挤出去
-    const doneVols = daily.filter(r => !r.live && f(r.close) && f(r.volume) !== null).map(r => f(r.volume) || 0);
-    const v5 = sum(doneVols.slice(-5)) / 5, v60 = sum(doneVols.slice(-60)) / 60;
-    out.vol_ratio = v60 ? pyRound(v5 / v60, 2) : null;
 
     const p5 = out.price_chg5, o5 = out.oi_chg5;
     if (p5 !== null && o5 !== null) {
@@ -378,6 +393,44 @@
     const live = { date: day, open: orLast("open"), high: orLast("high"), low: orLast("low"), close: last,
       volume: f(quote.volume) || 0, hold: f(quote.position), settle: null, live: true };
     return [rows.concat([live]), live, false];
+  }
+
+  /**
+   * 主力合约（连续合约背后那个月份合约）自己的日线，接上今天这一根；用不了返回 null，analyze 照旧按连续合约算（psychology._own_series）。
+   * 用不了的三种：没给 / 不到 25 根；比连续合约的日线旧（最后一根不是同一天，两份不是同一个新鲜度）；
+   * 行情和它不是同一个合约（withLiveBar 认为在换月：认错了合约，或者数据错位）
+   */
+  function ownSeries(ownDaily, daily, quote) {
+    if (!ownDaily) return null;
+    const rows = ownDaily.filter(r => f(r.close) !== null);
+    const cont = daily.filter(r => !r.live && f(r.close) !== null);
+    if (rows.length < 25 || !cont.length) return null;
+    const dayOf = r => String(r.date === undefined || r.date === null ? "" : r.date).slice(0, 10);
+    if (dayOf(rows[rows.length - 1]) < dayOf(cont[cont.length - 1])) return null;
+    const res = withLiveBar(rows, quote);
+    return res[2] ? null : res[0];
+  }
+
+  /**
+   * 连续合约最近有几根走完的日线和主力合约自己的日线一模一样——就是换月后的第几根（psychology._since_roll）。
+   * 新浪的连续合约是「持仓量最大的那个月份合约」的原样照抄：换过来之后两份日线是同一份，换过来之前连续合约那边是老合约的
+   *（收盘价、持仓量都不同）。换月那天行情已经是新合约、连续合约的日线还是老合约的 → 0。
+   * 两边最后一根的日期对不上（哪一边的数据旧了）返回 null，不下结论。只看走完的 bar
+   */
+  function sinceRoll(daily, own) {
+    const dayOf = r => String(r.date === undefined || r.date === null ? "" : r.date).slice(0, 10);
+    const a = daily.filter(r => !r.live);
+    let b = own.filter(r => !r.live);
+    if (!a.length || !b.length) return null;
+    const lastDate = dayOf(a[a.length - 1]);
+    b = b.filter(r => dayOf(r) <= lastDate);
+    if (!b.length || dayOf(b[b.length - 1]) !== lastDate) return null;
+    let k = 0;
+    for (let i = a.length - 1, j = b.length - 1; i >= 0 && j >= 0; i--, j--) {
+      if (dayOf(a[i]) !== dayOf(b[j]) || f(a[i].close) !== f(b[j].close) || f(a[i].hold) !== f(b[j].hold)) break;
+      k++;
+    }
+    return k;
   }
 
   function intradayFlow(minute, quote) {
@@ -870,13 +923,28 @@
 
   // ------------------------------------------------------------ 主入口
 
-  function analyze(symbol, name, quote, daily, minute) {
+  /**
+   * 主入口（psychology.analyze）。ownDaily = 主力合约（连续合约背后那个月份合约）自己的日线：给了且用得上，
+   * 价格的读数——5 日 / 20 日涨跌、60 日分位和区间、20 日均线、大势偏向——按它算。新浪的连续合约每次换月都把两个合约的价差
+   * 接进日线里（2026-12-13 数过 48 个品种最近 220 个交易日里的 372 次换月：换月后 5 个交易日里「5 日涨跌」和合约自己的平均差 2.3 个点，
+   * 「60 日分位」平均差 10 个点；12-11 的豆粕写 -9.19%，豆粕 2705 自己是 -0.48%；甲醇写 -5.83%，甲醇 2703 自己是 +3.21%）。
+   * 持仓、成交还是用连续合约的；知道换月是哪一根之后，持仓只在那之后比（capitalFlow 的 rollBars）
+   */
+  function analyze(symbol, name, quote, daily, minute, ownDaily) {
     // 日线只到昨收：交易日里把行情照成「今天这一根」接在后面，行情阶段、资金状态跟着盘面走（换月那天不接，见 withLiveBar）
     const liveRes = withLiveBar(daily, quote);
     daily = liveRes[0];
     const rolled = liveRes[2];
-    const ts = trendStats(daily);
-    const cap = capitalFlow(daily);
+    const own = ownSeries(ownDaily, daily, quote);
+    const rollBars = own ? sinceRoll(daily, own) : null;
+    let ts, cap;
+    if (own) {
+      ts = trendStats(own);
+      cap = capitalFlow(daily, ts.chg5, rollBars);
+    } else {
+      ts = trendStats(daily);
+      cap = capitalFlow(daily);
+    }
     const intra = intradayFlow(minute, quote);
     const regimeKey = regime(ts, cap);
     const play = D.playbooks[regimeKey];
@@ -937,9 +1005,13 @@
       change_pct: f(quote.change_pct),
       position: oiNow,
       oi_chg_today: oiChgToday,
-      // 正在换月：行情（和分钟线）已经是新合约，日线还是老合约的——当天这一根没接，日线的读数还是老合约的
+      // 正在换月：行情（和分钟线）已经是新合约，连续合约的日线还是老合约的——当天这一根没接，持仓、成交那一部分的读数还是老合约的
       roll: rolled,
-      live_bar: liveRes[1] !== null,
+      // 价格的读数含不含今天盘中：按合约自己的日线算时看那一份（换月那天主连接不上、合约自己的接得上）
+      live_bar: own ? !!own[own.length - 1].live : liveRes[1] !== null,
+      // 价格的读数是不是按主力合约自己的日线算的；连续合约最近几根走完的日线是现在这个合约的（null = 不知道）
+      price_own: own !== null,
+      roll_bars: rollBars,
       volume: f(quote.volume),
       time: quote.time || "",
       regime: { key: regimeKey, label: play.label, desc: play.desc },
@@ -980,6 +1052,10 @@
       `- 资金博弈（日线）：${cap.state5 || "数据不足"}；20日持仓 ${sgn(cap.oi_trend20 || 0, 1)}%；` +
         `量能 ${pyStr(cap.vol_ratio || 0)}× 60日均量；资金评分 ${sgnInt(cap.score)}（${cap.bias}）`,
     ];
+    if (s.price_own && s.roll_bars !== null && s.roll_bars !== undefined && s.roll_bars <= 60) {
+      lines.splice(3, 0, `- 口径：价格的读数按主力合约自己的日线算（主连的日线 ${s.roll_bars} 个交易日前换成现在这个合约，带着两个合约的价差）；` +
+        `持仓、成交按主连${s.roll ? "，换月中：这一节还是老合约的、今天这一根没接" : ""}`);
+    }
     for (const fac of (cap.factors || []).slice(0, 4)) lines.push(`  - ${fac}`);
     if (intra.day_high) {
       lines.push(
@@ -1139,5 +1215,6 @@
     inOpeningHour: inOpeningHour,
     sessionOf: sessionOf,
     withLiveBar: withLiveBar,
+    ownSeries: ownSeries, sinceRoll: sinceRoll,
   };
 });

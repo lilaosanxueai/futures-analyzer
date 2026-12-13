@@ -392,6 +392,90 @@ def test_live_bar_and_today_oi() -> None:
     check(psy._party_speculator({}, {"vol_ratio": 0.5, "chg15m": 0.0})["evidence"] == "量能仅 0.5× 日内均量，存量资金主导", "日内量能比的说法：是日内均量，不是日均")
 
 
+def test_price_by_own_contract() -> None:
+    """价格的读数按主力合约（连续合约背后那个月份合约）自己的日线算：主连的日线在换月处接着两个合约的价差；
+    连续合约的持仓段从换月那一根起算（以前只认跳过 40% 的，2026-12-13 数的 372 次换月里中位才 +28%）。
+    和 android/test_engine.js 的同一组数字。模拟的一次换月：老合约收 100、持仓 1000；新合约头几根收 86…90、持仓 1250（+25%）"""
+    from datetime import date, timedelta
+
+    end = date(2026, 12, 10)
+    day = lambda k: (end - timedelta(days=k)).isoformat()   # k = 离 12-10 几天
+
+    def row(k: int, close: float, hold: float) -> dict:
+        return {"date": day(k), "open": close, "high": close + 1, "low": close - 1, "close": close,
+                "volume": 100, "hold": hold, "settle": close}
+
+    old = lambda n, after: [row(after + n - 1 - i, 100.0, 1000.0) for i in range(n)]         # 连续合约里老合约那一段（after = 它之后还有几根新合约的）
+    new = lambda n: [row(n - 1 - i, 90.0 - (n - 1 - i), 1250.0) for i in range(n)]     # 连续合约换成新合约之后的头几根
+    hist = lambda n, after: [row(after + n - 1 - i, 95.0 if i < n - 25 else 80.0, 200.0) for i in range(n)]   # 新合约自己更早的走势
+
+    q = {"date": "2026-12-11", "time": "10:00:00", "last": 91.0, "open": 90.0, "high": 92.0, "low": 90.0,
+         "prev_settle": 90.0, "position": 1300.0, "volume": 50.0, "change_pct": 1.11}
+
+    # 换月后第 5 根走完的日线 + 今天这一根：5 日涨跌两边都在新合约里了、一样；可是主连的 60 根里 54 根是老合约（收 100）——
+    # 照它算是「20 日跌 9%、10% 分位、大势下行、区间震荡」，按新合约自己的走势是「20 日涨 13.75%、51.7% 分位、大势上行、趋势上行」
+    cont, own = old(65, 5) + new(5), hist(65, 5) + new(5)
+    base = psy.analyze("TA0", "PTA", q, cont, [])
+    check((base["trend"]["chg5"], base["trend"]["chg20"], base["trend"]["pct60"], base["trend"]["bias"], base["regime"]["key"], base["capital"]["price_chg5"])
+          == (5.81, -9.0, 10.0, "down", "区间震荡", 5.81),
+          f"不给主力合约自己的日线：照旧按主连算（{base['trend']['chg5']} / {base['trend']['chg20']} / {base['trend']['pct60']} / {base['trend']['bias']} / {base['regime']['key']}）")
+    check(base["price_own"] is False and base["roll_bars"] is None, "没有合约自己的日线：price_own = False")
+    snap = psy.analyze("TA0", "PTA", q, cont, [], own_daily=own)
+    got = (snap["trend"]["chg5"], snap["trend"]["chg20"], snap["trend"]["pct60"], snap["trend"]["bias"], snap["regime"]["key"], snap["capital"]["price_chg5"],
+           snap["capital"]["oi_chg5"], snap["capital"]["state5"], snap["capital"]["vol_ratio"], snap["capital"]["oi_trend20"])
+    check(got == (5.81, 13.75, 51.7, "up", "趋势上行", 5.81, 4.0, "增仓上行", 1.0, 4.0),
+          f"按合约自己的日线算价格；持仓只比换月之后的（(1300 − 1250) / 1250）：{got}")
+    check(snap["price_own"] is True and snap["roll_bars"] == 5 and snap["roll"] is False and snap["live_bar"] is True,
+          f"快照上的标记：{snap['price_own']} / {snap['roll_bars']} / {snap['roll']} / {snap['live_bar']}")
+    check(snap["oi_chg_today"] == 50, f"今日持仓照旧按主连（现在这个合约）比：{snap['oi_chg_today']}")
+    check("- 口径：价格的读数按主力合约自己的日线算（主连的日线 5 个交易日前换成现在这个合约，带着两个合约的价差）；持仓、成交按主连" in psy.to_context_text(snap),
+          "给 AI 的上下文里写明口径")
+    check(psy._since_roll(cont, own) == 5, "换月后的第几根：5")
+
+    # 换月后不满 5 根（4 根走完的 + 今天这一根）：6 个点里还有老合约的，持仓类统计暂停、量能比照给。
+    # 不暂停的话读的是 (1300 − 1000) / 1000 = +30%——那一跳是换月，不是增仓
+    cont4, own4 = old(66, 4) + new(4), hist(66, 4) + new(4)
+    base4 = psy.analyze("TA0", "PTA", q, cont4, [])
+    check((base4["trend"]["chg5"], base4["trend"]["pct60"], base4["regime"]["key"], base4["capital"]["oi_chg5"], base4["capital"]["state5"])
+          == (-9.0, 8.3, "低位恐慌", 30.0, "增仓下行"),
+          f"只按主连：5 日涨跌读成 −9%（是价差）、低位恐慌；持仓读成增仓 30%（{base4['trend']['chg5']} / {base4['trend']['pct60']} / {base4['capital']['oi_chg5']}）")
+    snap4 = psy.analyze("TA0", "PTA", q, cont4, [], own_daily=own4)
+    check(snap4["roll_bars"] == 4 and snap4["capital"]["state5"] is None and snap4["capital"]["oi_chg5"] is None
+          and any("连续段仅 5 日" in x for x in snap4["capital"]["factors"]) and snap4["capital"]["vol_ratio"] == 1.0,
+          f"换月后不满 5 根：持仓不比、量能比照给：{snap4['capital']}")
+    check((snap4["trend"]["chg5"], snap4["trend"]["pct60"], snap4["capital"]["price_chg5"]) == (13.75, 50.0, 13.75),
+          f"价格还是按合约自己的：{snap4['trend']['chg5']} / {snap4['trend']['pct60']} / {snap4['capital']['price_chg5']}")
+    check(snap4["follow"] == "资金方向不明——降低频率，等持仓量表态", f"资金结论：{snap4['follow']}")
+
+    # 换月那天：行情已经是新合约，主连的日线还是老合约的（最后一根对不上）→ roll_bars = 0；价格照新合约自己的算、今天这一根接得上
+    cont0, own0 = old(70, 0), hist(70, 1) + new(1)
+    snap0 = psy.analyze("TA0", "PTA", q, cont0, [], own_daily=own0)
+    check(psy._since_roll(cont0, own0) == 0 and (snap0["price_own"], snap0["roll"], snap0["roll_bars"], snap0["live_bar"]) == (True, True, 0, True),
+          f"换月那天：{snap0['price_own']} / {snap0['roll']} / {snap0['roll_bars']} / {snap0['live_bar']}")
+    check(snap0["trend"]["chg5"] == 13.75 and snap0["capital"]["state5"] is None and snap0["capital"]["vol_ratio"] == 1.0 and snap0["oi_chg_today"] is None
+          and any("连续段仅 0 日" in x for x in snap0["capital"]["factors"]),
+          f"换月那天：价格按新合约算，持仓那一节不比：{snap0['trend']['chg5']} / {snap0['capital']['factors']}")
+
+    # 没换过月（或者换过 60 个交易日以上）：两份日线一模一样，读数和不给的时候完全相同
+    flat = [{"date": day(69 - i), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 100, "hold": 1000.0, "settle": 100.0} for i in range(70)]
+    same = psy.analyze("TA0", "PTA", dict(q, prev_settle=100.0), flat, [], own_daily=flat)
+    plain = psy.analyze("TA0", "PTA", dict(q, prev_settle=100.0), flat, [])
+    check(same["trend"] == plain["trend"] and same["capital"] == plain["capital"] and same["price_own"] is True and same["roll_bars"] == 70
+          and psy._since_roll(flat, flat) == 70, "没换过月：两份日线一样，读数一样")
+
+    # 用不上的四种：都没给、不到 25 根、比主连的日线旧、和行情不是同一个合约——都照旧按主连算
+    for name, bad in (("没给", None), ("不到 25 根", own[-24:]), ("比主连的旧", own[:-1]), ("不是行情那个合约", [dict(r, settle=100.0) for r in own])):
+        s = psy.analyze("TA0", "PTA", q, cont, [], own_daily=bad)
+        check(s["price_own"] is False and s["roll_bars"] is None and s["trend"] == base["trend"] and s["capital"] == base["capital"],
+              f"主力合约自己的日线用不上（{name}）：照旧按主连算")
+    check(psy._since_roll(cont, own[:-1]) is None and psy._since_roll(cont, []) is None, "最后一根的日期对不上：不下结论")
+
+    # 直接喂给 capital_flow：知道换月是哪一根，持仓段就从那一根起
+    rows, live, _ = psy.with_live_bar(cont4, q)
+    got = [psy.capital_flow(rows, roll_bars=4)["state5"], psy.capital_flow(rows, roll_bars=None)["state5"], psy.capital_flow(rows, roll_bars=99)["state5"]]
+    check(got == [None, "增仓下行", "增仓下行"], f"roll_bars：4 根 → 暂停；不知道 / 早就换过 → 照旧：{got}")
+
+
 def test_night_session_rules() -> None:
     """「今天」改成交易日以后，夜盘当成一个交易时段来读；顺手修掉「尾盘异动」几乎每次都触发"""
     # 节奏谱按交易日里的先后排：21 点的块排在零点以后的块前面，方向翻转才数得对

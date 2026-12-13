@@ -5454,7 +5454,19 @@ async def psych_snapshot(symbol: str, force: bool = False) -> dict:
         fund = await _variety_fundamentals(symbol)
     except Exception:
         fund = {}
-    snap = psy.analyze(symbol, name, quote, daily, minute, fund=fund)
+    # 主力合约（连续合约背后那个月份合约）自己的日线：价格的读数按它算——主连的日线在每次换月处接着两个合约的价差
+    # （2026-12-13 数过 48 个品种 220 个交易日里的 372 次换月，换月后 5 天里「5 日涨跌」和合约自己的平均差 2.3 个点，
+    # 见 psychology.analyze）。认不出主力合约、它的日线取不到，都当没有，引擎照旧按主连算
+    own, dom = None, None
+    if symbol not in INTL_SYMBOLS:
+        try:
+            dom = await _dominant_contract(symbol)
+            if dom:
+                own = await get_daily(dom)
+        except Exception:
+            own = None
+    snap = psy.analyze(symbol, name, quote, daily, minute, fund=fund, own_daily=own)
+    snap["contract"] = dom if own else None
     snap["fundamentals"] = fund
     try:
         snap["seats"] = await _seat_data(symbol)

@@ -218,4 +218,44 @@ ok("记错了能改、能删、能撤：持仓行点得开、草稿留着、刚�
 }
 ok("K 线拿不到：卡片写「算不出来：原因」、旧分析标「旧的」、品种页页头留钩子并在结论上说一声");
 
+// ---- 品种页写明价格读数的依据：按主力合约自己的日线算时，换月后 60 个交易日内说一声（再往后两份日线算出来一样）；
+//      换月那天、合约自己的日线没取到时各说各的；老快照（没有这些字段）不多说
+{
+  const S0 = require("./app/src/main/assets/sources.js"), G = require("./app/src/main/assets/guard.js"), E = require("./app/src/main/assets/engine.js");
+  const fs = require("fs"), path = require("path");
+  const DATA = JSON.parse(fs.readFileSync(path.join(__dirname, "app", "src", "main", "assets", "data.json"), "utf8"));
+  E.setData(DATA);
+  window.SzdChart = require("./app/src/main/assets/chart.js");
+  const offSession = Object.assign({}, S0, { domesticSessionActive: () => false });    // 当作休市
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const pad = n => String(n).padStart(2, "0");
+  const day = i => { const d = new Date(Date.UTC(2026, 5, 1) + i * 86400000); return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()); };
+  const daily = Array.from({ length: 150 }, (_, i) => ({ date: day(i), open: 3000 + i * 2, high: 3010 + i * 2, low: 2995 + i * 2, close: 3003 + i * 2, volume: 100000 + i * 100, hold: 800000 - i * 200, settle: 3002 + i * 2 }));
+  const quote = S0.parseHq('var hq_str_nf_MA0="甲醇连续,103000,3322.000,3368.000,3295.000,0.000,3366.000,3367.000,3366.000,0.000,3387.000,170,336,3380,0,0,0,2026-12-07,0,0,0,0,0,0,0,0,0,0,0,0,"";"', {}).MA0;
+  const snap = E.analyze("MA0", "甲醇", quote, daily, []);
+  const st = { quotes: { MA0: quote }, snaps: {}, snapErr: {}, min: {}, kFail: null, qMissing: [],
+    book: { open: [], closed: [] }, redline: null, rules: {}, stopDay: null, data: DATA, watch: ["MA0"], current: "MA0",
+    check: { dir: "long", held: 0, stop: "", lots: 1 }, alertForm: { side: "below", price: "", msg: "" }, alerts: [], closeId: null, editStopId: null, stale: null };
+  const V2 = global.window.SzdViews({ st, S: offSession, G, esc, cls: v => (v > 0 ? "up" : v < 0 ? "down" : "flat"), fmtPrice: v => String(v), pctTxt: () => "",
+    num: () => "", yuan: E.fmtYuan, fmtWan: v => String(v), pfxOf: s => s.replace(/\d+$/, ""), dirChip: () => "", symName: sym => (st.quotes[sym] && st.quotes[sym].name) || sym, verdictOf: () => null });
+  const secOf = patch => {
+    st.snaps.MA0 = { snap: Object.assign({}, snap, patch), sig: E.signalFromSnapshot("MA0", snap, null), daily: daily, ts: Date.now() };
+    const html = V2.sheet({ volatile: false });
+    assert.ok(html.includes("资金（日线）") && html.includes("日内（分钟线）"), "品种页没画出「资金（日线）」这一节");
+    return html.slice(html.indexOf("资金（日线）"), html.indexOf("日内（分钟线）"));
+  };
+  assert.deepStrictEqual([snap.price_own, snap.roll_bars], [false, null]);
+  assert.strictEqual(snap.roll, true);                                             // 这份夹具里行情的昨结和日线最后一根的结算价对不上：本来就标着换月中
+  assert.ok(!secOf({ roll: false }).includes("日线算") && !secOf({ roll: false }).includes("换月中"), "没换过月 / 老快照：不多说");
+  assert.ok(!secOf({ price_own: true, contract: "MA2703", roll_bars: 70, roll: false }).includes("日线算"), "换月 60 个交易日以后两份日线算出来一样：不多说");
+  assert.ok(secOf({ price_own: true, contract: "MA2703", roll_bars: 3, roll: false })
+    .includes('<div class="muted small">价格读数按 MA2703 自己的日线算：主连的日线 3 个交易日前换成这个合约，带着两个合约的价差。</div>'));
+  assert.ok(secOf({ price_own: true, contract: "MA2703", roll_bars: 0, roll: true })
+    .includes('<div class="warnline">换月中：价格已经按 MA2703 自己的日线算；持仓、成交这一节还是老合约的——新浪的连续合约日线要等新合约第一根日线出来才换，今天这一根没接。</div>'));
+  assert.ok(secOf({}).includes('<div class="warnline">换月中：行情和分钟线已经是新合约，日线还是老合约的——这一节的读数还是老合约的，等收盘后新合约的日线出来才换过来。</div>'));
+  assert.ok(secOf({ contract: "MA2703", roll: false }).includes('<div class="warnline">主力合约（MA2703）自己的日线没取到，价格读数按主连算。</div>'));
+  assert.ok(secOf({ contract: "<b>MA2703</b>", roll: false }).includes("主力合约（&lt;b&gt;MA2703&lt;/b&gt;）自己的日线没取到"), "合约代码也转义");
+}
+ok("品种页写明价格读数的依据：按主力合约自己的日线算（换月后 60 个交易日内）；换月那天、合约自己的日线没取到时各说各的");
+
 console.log("\n页面模板的纯函数全部通过（" + n + " 组）");

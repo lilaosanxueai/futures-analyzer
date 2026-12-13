@@ -80,8 +80,9 @@ def main() -> int:
         if "error" in inp:
             print(f"  {sym}: 输入不全（{inp['error']}），跳过")
             continue
-        snap = psy.analyze(sym, inp["name"], inp["quote"], inp["daily"], inp["minute"])
+        snap = psy.analyze(sym, inp["name"], inp["quote"], inp["daily"], inp["minute"], own_daily=inp.get("own"))
         snap["intl_anchor"] = inp["intl"]
+        snap["contract"] = inp.get("contract")
         sig = app._signal_from_snapshot(sym, snap, rp)
         diffs: list = []
         _diff(snap, js[sym]["snap"], "snap", diffs, MAX_REPORT)

@@ -77,6 +77,9 @@
     snaps: {}, snapErr: {}, snapFail: {}, busy: {},   // snaps: sym → { snap, sig, daily, ts }；snapFail: sym → 上次算失败的时刻
     min: {},                               // sym → { rows, ts }
     daily: LS.get("szd.daily", {}) || {},  // sym → { rows, ts }（落到本地，下次启动先用旧的）
+    own: {},                               // sym → { code, rows, ts }：主力合约（连续合约背后那个月份合约）自己的日线，只在这份内存里
+    dom: (LS.get("szd.dom", null) || {}).dom || {},   // sym → 主力合约的代码（认不出来是 null）；跨启动记着，半小时后重认
+    domTs: (LS.get("szd.dom", null) || {}).ts || 0,
     intl: [], intlTs: 0,
     tab: "market", current: null,
     chart: { period: (LS.get("szd.chart", null) || {}).period || "timeline" },   // 走势图的周期（跨启动记住）；缩放和平移只在这次运行里沿用
@@ -205,13 +208,17 @@
   let quoteReq = null;   // 正在路上的行情请求。并发的调用方共用它、都等它回来——
   // 不能「看到有请求在发就直接返回」：那样后面的品种会拿着还没到货的空行情往下走，误报「没有实时行情」
 
-  function refreshQuotes(force) {
-    if (quoteReq) return quoteReq;
-    // 自选 + 核心品种一次请求拉完（新浪支持批量，多十几个代码几乎不增加流量）
+  /** 行情要带着谁的：自选 + 核心品种 + 到价提醒、手里登记的单涉及的品种——不然没人盯着它们到没到价 */
+  function wantedSyms() {
     const want = st.watch.slice();
     for (const s of coreList()) if (!want.includes(s)) want.push(s);
-    // 到价提醒、手里登记的单涉及的品种也要有行情——不然没人盯着它们到没到价
     for (const s of st.alerts.map(a => a.sym).concat(st.book.open.map(p => p.sym))) if (!want.includes(s)) want.push(s);
+    return want;
+  }
+
+  function refreshQuotes(force) {
+    if (quoteReq) return quoteReq;
+    const want = wantedSyms();
     if (!want.length) return Promise.resolve();
     // 4 秒内刚拿到过行情就不重复拉；从没拿到过（启动时断网）按上一次尝试的时间节流，免得空转
     if (!force && Date.now() - (st.qTs || st.qTry) < 4000) return Promise.resolve();
@@ -287,6 +294,73 @@
     }
   }
 
+  const DOM_TTL = 30 * 60000;     // 认出来的主力合约保质期：换月一晚只发生一次
+  const DOM_RETRY = 60 * 1000;    // 认失败之后隔多久再试
+  let domReq = null;              // 正在路上的那一个（并发的调用方共用）
+  let domFailTs = 0;
+
+  /**
+   * 认主力合约：每个品种的连续合约此刻跟的是哪个月份合约（sources.pickDominant）。自选、核心品种的一次认完——
+   * 每 8 个品种一个行情请求（主连 + 往后 12 个月的月份合约，一个请求 100 来个代码），各批顺序发。
+   * 认不出来的记成 null，保质期内不再试；请求失败按上一次认出来的算，一分钟后重试。结论落到本地，下次启动半小时内不用重认
+   */
+  function refreshDominants(force) {
+    const now = Date.now();
+    if (force || now - st.domTs >= DOM_TTL) st.dom = {};     // 过期了全部重认：换月那一晚认出来的合约会变
+    const todo = wantedSyms().filter(s => st.dom[s] === undefined);
+    if (!todo.length) return Promise.resolve();
+    if (domFailTs && now - domFailTs < DOM_RETRY) return Promise.resolve();
+    if (domReq) return domReq;
+    const months = S.candidateMonths(now), groups = [];
+    todo.forEach((s, i) => { if (i % 8 === 0) groups.push([]); groups[groups.length - 1].push(s); });
+    domReq = (async () => {
+      try {
+        for (const g of groups) {
+          const codes = [];
+          for (const s of g) { codes.push(s); for (const mo of months) codes.push(pfxOf(s) + mo); }
+          const q = S.parseHq(await sinaText(S.HQ_URL + codes.map(c => "nf_" + c).join(",")));
+          for (const s of g) st.dom[s] = S.pickDominant(q, s, months);
+        }
+        st.domTs = now;
+        LS.set("szd.dom", { ts: st.domTs, dom: st.dom });
+      } catch (e) {
+        domFailTs = Date.now();
+      } finally {
+        domReq = null;
+      }
+    })();
+    return domReq;
+  }
+
+  /**
+   * 主力合约（连续合约背后那个月份合约）自己的日线，返回 { code, rows }；认不出主力合约、日线拿不到都返回 null，
+   * 引擎照旧按主连算。为什么要它：主连的日线在每次换月处接着两个合约的价差，价格的读数按合约自己的走势才算得对（engine.analyze）。
+   * 保鲜规矩和日线一样（sources.cacheStale）；认出来的主力合约换了就重取，不拿老合约的日线当新合约的用
+   */
+  async function getOwnDaily(sym, force) {
+    try {
+      await refreshDominants(force);
+      const code = st.dom[sym];
+      if (!code) return null;
+      const now = Date.now(), state = sessionOf(sym, now), mem = st.own[sym];
+      const fresh = mem && mem.code === code && mem.rows && mem.rows.length
+        && !S.cacheStale("daily", state, mem.ts, lastTradeMs(sym), now, dayBarDue(sym, state));
+      if (!force && fresh) return mem;
+      try {
+        const all = S.parseDaily(await klineText(S.DAY_PATH + code + "&type=2021_04_12"));
+        if (!all || all.length < 25) throw new Error("日线为空");
+        // 引擎最多用最近 120 根，留 150 根
+        st.own[sym] = { ts: now, code: code, rows: all.slice(-150) };
+        return st.own[sym];
+      } catch (e) {
+        if (mem && mem.code === code && mem.rows && mem.rows.length) return mem;   // 新的拿不到就先用旧的
+        return null;
+      }
+    } catch (e) {
+      return null;
+    }
+  }
+
   async function getMinute(sym, force) {
     const now = Date.now();
     const m = st.min[sym];
@@ -322,9 +396,10 @@
       await refreshQuotes();
       const quote = st.quotes[sym];
       if (!quote) throw new Error("没有实时行情，先检查网络或品种代码");
-      const results = await Promise.all([getDaily(sym, force), getMinute(sym), getIntl()]);
+      const results = await Promise.all([getDaily(sym, force), getMinute(sym), getIntl(), getOwnDaily(sym, force)]);
       const name = quote.name || st.data.prefix_cn[pfxOf(sym)] || sym;
-      const snap = E.analyze(sym, name, quote, results[0], results[1]);
+      const snap = E.analyze(sym, name, quote, results[0], results[1], results[3] ? results[3].rows : null);
+      snap.contract = results[3] ? results[3].code : null;   // 价格读数按它的日线算（snap.price_own 说明用上了没有）
       snap.intl_anchor = results[2];
       const sig = E.signalFromSnapshot(sym, snap, st.redline && st.redline.symbols);
       st.snaps[sym] = { snap: snap, sig: sig, daily: results[0], ts: Date.now() };

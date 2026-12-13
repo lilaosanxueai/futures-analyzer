@@ -375,5 +375,22 @@ const [NEW, OLD] = S.KLINE_URLS;
   });
   ok("顶栏的时段提示：23 点以后是「夜盘跨零点」（到 01:00）、01:00–02:30 是「夜盘后半段」（到 02:30），周五夜盘归下周一、周六凌晨照走；日盘和周末不变");
 
+  // ---- 认主力合约：连续合约的行情是它背后那个月份合约的原样照抄（成交量、持仓量一模一样）。三个数的比例取自 2026-12-12 凌晨的真实行情
+  //      （和 test_sessions.py 的 test_dominant_contract_tracks_continuous 是同一段行情）
+  {
+    const hq = (code, vol, oi) => `var hq_str_nf_${code}="PTA${code.slice(2)},225959,5776.000,5792.000,5690.000,0.000,5710.000,5712.000,5714.000,0.000,5964.000,44,3,${oi},${vol},郑,PTA,2026-12-11,1";\n`;
+    const months = S.candidateMonths(S.barLabelMs("2026-12-13 10:00:00"));
+    assert.deepStrictEqual([months.length, months.slice(0, 3).join(","), months.slice(-2).join(",")], [13, "2612,2701,2702", "2711,2712"]);   // 从现在这个月起，往后 12 个月
+    assert.strictEqual(S.candidateMonths(S.barLabelMs("2026-11-30 23:59:00")).slice(0, 2).join(","), "2611,2612");
+    const q = S.parseHq(hq("TA2701", 282889, 632959) + hq("TA2702", 80971, 216508) + hq("TA2703", 220255, 733731) + hq("TA0", 220255, 733731));
+    assert.strictEqual(S.pickDominant(q, "TA0", months), "TA2703");                 // 成交量最大的是 2701，连续合约跟的是 2703
+    assert.strictEqual(S.pickDominant(q, "M0", months), null);                      // 没有这个品种的行情
+    assert.strictEqual(S.pickDominant(q, "TA0", ["2612", "2701"]), null);           // 候选里没有对得上的：不猜
+    const q2 = S.parseHq(hq("TA2701", 282889, 632959) + hq("TA2703", 220255, 733731) + hq("TA0", 282889, 632959));
+    assert.strictEqual(S.pickDominant(q2, "TA0", months), "TA2701");                // 连续合约还在 2701 上：照它自己走的算
+    assert.strictEqual(S.pickDominant(S.parseHq(hq("TA2703", 220255, 733731) + hq("TA0", 0, 0)), "TA0", months), null);   // 死品种（持仓 0）
+  }
+  ok("认主力合约：连续合约的行情和哪个月份合约的成交量、持仓量一模一样，它背后就是哪个；对不上的不猜");
+
   console.log("\n行情源纯函数全部通过（" + n + " 组）");
 })().catch(e => { console.error(e); process.exit(1); });
