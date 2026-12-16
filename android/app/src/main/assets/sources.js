@@ -133,6 +133,19 @@
     }));
   }
 
+  /**
+   * 日线「今天这一根」出来的时候，新浪各个节点不是同时更新的：2026-12-16 收盘后每分钟看一次，甲醇 16:06 第一次出现，之后到 16:56
+   * 在「有 / 没有这一根」之间翻了 20 多次（纯碱 16:46 ~ 16:55、原油 16:11 ~ 16:14；出现了的那一根本身每次都一样）。
+   * 新拿到的日线比上次见过的还短（最后一根更早）→ 把上次见过、这次没有的那几根接在后面：已经见过的一根不再丢，
+   * 「日线最后一根是哪天」不会来回跳（全品种合认定它决定要不要重做）。old 没给、或者不比新的长，原样给回 rows
+   */
+  function mergeDaily(rows, old) {
+    if (!rows || !rows.length || !old || !old.length) return rows;
+    const last = rows[rows.length - 1].date;
+    if (old[old.length - 1].date <= last) return rows;
+    return rows.concat(old.filter(r => r.date > last));
+  }
+
   /** 分钟线：d/o/h/l/c/v/p → datetime/open/high/low/close/volume/position */
   function parseMinute(text) {
     const arr = parseJsonpArray(text);
@@ -273,6 +286,78 @@
       return !!q && q.position === cont.position && q.volume === cont.volume;
     });
     return hit ? pfx + hit : null;
+  }
+
+  /**
+   * 从 nowMs 所在的月份往前 4 个月、往后 12 个月：["2608", …, "2712"]。算全品种合计（持仓、成交）时取哪些月份合约的日线。
+   * 往前：读数最多看 61 根日线，窗口最前面那几天的主力合约早就不交易了，它的日线还是要有（2026-12-15 拿 48 个品种最近 60 个交易日
+   * 逐日数过：往前带 3 个月，所有读数和「全部月份」完全一样；带 2 个月，EC 的持仓总量在窗口头几天漏 17%）。第 4 个月留给春节那种
+   * 窗口跨得最宽的时候。往后：+10 ~ +12 的合约平时只占全品种持仓 0.1%，最多的品种（黄金、豆粕、玉米）占到 3~4%
+   */
+  function totalMonths(nowMs) {
+    const d = bjDate(nowMs === undefined ? Date.now() : nowMs);
+    const y = d.getFullYear(), m = d.getMonth();
+    const out = [];
+    for (let k = -4; k <= 12; k++) out.push(String((y + Math.floor((m + k) / 12)) % 100).padStart(2, "0") + String(((m + k) % 12 + 12) % 12 + 1).padStart(2, "0"));
+    return out;
+  }
+
+  /**
+   * 全品种此刻的持仓、成交量：各月份合约行情里的持仓、成交加起来。refDate = 日线里最后一根走完的日期（"2026-12-15"）——
+   * 行情日期比它早的合约不算：它们已经停止交易、进了交割，日线早就不出了，可行情里还挂着（2026-12-15 实测：低硫燃料油 2612、燃料油 2612
+   * 的日线停在 11-30，行情里还各有 3,015 / 3,060 手持仓），算进去今天的合计就比昨天走完的合计多出这一截，读成「今日增仓」。
+   * share = 持仓第二大的月份合约 ÷ 最大的那个（只有一个有持仓的合约是 null）：它大的时候主力自己的日内持仓变化里带着移仓（engine 的 second_share）。
+   * 一个有持仓的合约都没有返回 null
+   */
+  function sumMonths(quotes, pfx, months, refDate) {
+    if (!quotes) return null;
+    let pos = null, vol = null;
+    const held = [];
+    for (const mo of months || []) {
+      const q = quotes[pfx + mo];
+      if (!q || !(q.position > 0) || (refDate && String(q.date || "") < refDate)) continue;
+      pos = (pos || 0) + q.position;
+      vol = (vol || 0) + (q.volume || 0);
+      held.push(q.position);
+    }
+    held.sort((a, b) => b - a);
+    return pos === null ? null : { position: pos, volume: vol, share: held.length > 1 ? held[1] / held[0] : null };
+  }
+
+  /**
+   * 各月份合约的日线加成全品种合计：每个交易日一行 { date, hold, volume }，按日期升序，只留最后 70 个交易日。
+   * 哪个合约哪一天没有线（没人做、没成交）那天就不加——和交易所的「没成交就没有这一天的数」是一个意思。
+   * parts = 每个合约的日线（parseDaily 的结果，不要的可以不给）
+   */
+  function totalRows(parts) {
+    const by = {};
+    for (const rows of parts || []) {
+      for (const r of rows || []) {
+        const t = by[r.date] || (by[r.date] = [0, 0]);
+        t[0] += r.hold || 0;
+        t[1] += r.volume || 0;
+      }
+    }
+    return Object.keys(by).sort().slice(-70).map(date => ({ date: date, hold: by[date][0], volume: by[date][1] }));
+  }
+
+  /**
+   * 全品种合计的最后一根（ref 那一天）加全了没有。收盘后各月份合约的日线不是同时出的：主力合约有了今天这一根、别的月份还没有
+   * （上面说的摇摆里，各合约又各走各的），加起来就少那几个合约——不查的话「今日持仓」凭空多出它们的持仓，这份合计还要落到本机用一整天。
+   * 规矩：ref 的前一个交易日（prev）有线、行情日期不比 ref 早（还在交易）的合约，必须也有 ref 那一天的一根。
+   * 前一天没有线的（刚上市的远月、早就停了的）、行情日期比 ref 早的（停止交易了）、没有行情可对的，都不算它。
+   * parts = [{ mo, rows }]（各月份合约的日线，没上市的是 null）；quotes = 认主力合约那批行情。
+   * 返回没凑齐的那个合约的代码；都齐了、或者没法判（没给 prev / quotes）返回 null
+   */
+  function totalsIncomplete(parts, pfx, ref, prev, quotes) {
+    if (!ref || !prev || !quotes) return null;
+    for (const x of parts || []) {
+      const rows = x.rows || [];
+      if (!rows.length || rows.some(r => r.date === ref) || !rows.some(r => r.date === prev)) continue;
+      const q = quotes[pfx + x.mo];
+      if (q && String(q.date || "") >= ref) return pfx + x.mo;
+    }
+    return null;
   }
   /** 行情是这么久之内拿到的，才拿它下结论 */
   const QUOTE_FRESH_MS = 90000;
@@ -457,6 +542,11 @@
     OPEN_GRACE_MS: OPEN_GRACE_MS,
     candidateMonths: candidateMonths,
     pickDominant: pickDominant,
+    totalMonths: totalMonths,
+    sumMonths: sumMonths,
+    totalRows: totalRows,
+    mergeDaily: mergeDaily,
+    totalsIncomplete: totalsIncomplete,
     QUOTE_FRESH_MS: QUOTE_FRESH_MS,
     sessionStartMs: sessionStartMs,
     sessionNotOpen: sessionNotOpen,

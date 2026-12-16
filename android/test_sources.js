@@ -392,5 +392,64 @@ const [NEW, OLD] = S.KLINE_URLS;
   }
   ok("认主力合约：连续合约的行情和哪个月份合约的成交量、持仓量一模一样，它背后就是哪个；对不上的不猜");
 
+  // ---- 全品种合计：取哪些月份的日线、此刻的持仓怎么加、日线怎么加（数字取自 2026-12-15 低硫燃料油的真实行情）
+  {
+    const tm = S.totalMonths(S.barLabelMs("2026-12-15 19:00:00"));
+    assert.deepStrictEqual([tm.length, tm.slice(0, 5).join(","), tm.slice(-2).join(",")], [17, "2608,2609,2610,2611,2612", "2711,2712"]);   // 当月往前 4 个月、往后 12 个月
+    assert.strictEqual(S.totalMonths(S.barLabelMs("2027-01-05 09:00:00")).slice(0, 2).join(","), "2609,2610");   // 跨年了照样往前数
+    assert.strictEqual(S.totalMonths(S.barLabelMs("2027-02-26 21:01:00")).slice(-1)[0], "2802");
+
+    // 此刻的合计：行情日期比日线最后一根早的合约不算——低硫燃料油 2612 的日线停在 11-30、停止交易了，行情里还挂着 3,015 手
+    const hq = (code, vol, oi, date) => `var hq_str_nf_${code}="低硫燃料油${code.slice(2)},103000,3000.000,3010.000,2990.000,0.000,3001.000,3002.000,3003.000,0.000,2995.000,5,7,${oi},${vol},上海国际能源,低硫燃料油,${date},1";\n`;
+    const months = ["2612", "2701", "2702", "2703"];
+    const q = S.parseHq(hq("LU2612", 29, 3015, "2026-11-30") + hq("LU2701", 4000, 4496, "2026-12-15") + hq("LU2702", 50000, 51747, "2026-12-15")
+      + hq("LU2703", 30000, 31064, "2026-12-15") + hq("LU0", 50000, 51747, "2026-12-15"));
+    assert.deepStrictEqual([S.sumMonths(q, "LU", months, "2026-12-14"), S.sumMonths(q, "LU", months, "2026-12-15")],
+      [{ position: 87307, volume: 84000, share: 31064 / 51747 }, { position: 87307, volume: 84000, share: 31064 / 51747 }]);   // 连续合约自己（LU0）不在月份里，不会重复加
+    assert.deepStrictEqual(S.sumMonths(q, "LU", months, ""), { position: 90322, volume: 84029, share: 31064 / 51747 });   // 不给日期：全加
+    assert.strictEqual(S.sumMonths(S.parseHq(hq("LU2702", 50000, 51747, "2026-12-15")), "LU", months, "").share, null);    // 只有一个有持仓的合约
+    assert.deepStrictEqual([S.sumMonths(q, "LU", ["2612", "2704"], "2026-12-14"), S.sumMonths({}, "LU", months, ""), S.sumMonths(null, "LU", months, "")], [null, null, null]);
+
+    // 日线怎么加：每个交易日一行；哪个合约哪天没有线（没成交）那天就不加
+    const d = (date, hold, volume) => ({ date, hold, volume });
+    const a = [d("2026-12-11", 100, 10), d("2026-12-14", 110, 11)], b = [d("2026-12-14", 200, 0), d("2026-12-15", 210, 5)];
+    assert.deepStrictEqual(S.totalRows([a, b]), [d("2026-12-11", 100, 10), d("2026-12-14", 310, 11), d("2026-12-15", 210, 5)]);
+    assert.deepStrictEqual([S.totalRows([a, null, undefined]), S.totalRows([]), S.totalRows(null)], [a, [], []]);
+    const long = Array.from({ length: 80 }, (_, i) => [d("2026-" + (1000 + i), 1, 1)]);
+    assert.deepStrictEqual([S.totalRows(long).length, S.totalRows(long)[0].date, S.totalRows(long)[69].date], [70, "2026-1010", "2026-1079"]);   // 只留最后 70 个交易日
+  }
+  ok("全品种合计：取当月往前 4 个月到往后 12 个月的合约；此刻的持仓按行情加、停止交易的合约不算；日线按交易日加、只留最后 70 根");
+
+  // ---- 日线「今天这一根」出来时的摇摆：见过的一根不再丢；全品种合计的最后一根加全了才要（数字取自 2026-12-16 收盘后每分钟看一次的真实记录：甲醇 16:06 ~ 16:56 翻了 20 多次）
+  {
+    const d = (date, close, hold) => ({ date, close, hold });
+    const full = [d("2026-12-11", 2990, 960000), d("2026-12-14", 2988, 953000), d("2026-12-15", 3003, 953776), d("2026-12-16", 3056, 1038776)];
+    const old = full.slice(0, 3), back = full.slice(0, 2);           // 上一次见到了 12-15；这一次节点又只给到 12-14
+    assert.deepStrictEqual(S.mergeDaily(back, old), old);             // 接回来
+    assert.deepStrictEqual(S.mergeDaily(full, old), full);            // 新的更长：原样
+    assert.deepStrictEqual(S.mergeDaily(old, old), old);              // 一样长：原样
+    assert.deepStrictEqual(S.mergeDaily([full[0]], full), full);      // 上次比这次多三根：都接回来
+    assert.deepStrictEqual([S.mergeDaily(full, null), S.mergeDaily(null, old), S.mergeDaily([], old)], [full, null, []]);   // 没有旧的、新的没有
+
+    const REF = "2026-12-16", PREV = "2026-12-15";
+    const rows = dates => dates.map(x => d(x, 1, 10));
+    const quotes = { LU2701: { date: "2026-12-16", position: 10 }, LU2612: { date: "2026-12-14", position: 5 } };
+    const parts = [
+      { mo: "2612", rows: rows(["2026-12-11", "2026-12-14"]) },                 // 停了好几天了：前一天没有线，不算它
+      { mo: "2701", rows: rows(["2026-12-11", "2026-12-15", "2026-12-16"]) },   // 齐了
+      { mo: "2702", rows: null },                                              // 没上市
+      { mo: "2704", rows: [] },                                                // 刚上市、一根都还没有
+      { mo: "2703", rows: rows(["2026-12-11", "2026-12-15"]) },                 // 行情那批里没有它：没法判，不算它
+    ];
+    assert.strictEqual(S.totalsIncomplete(parts, "LU", REF, PREV, quotes), null);
+    const lag = [{ mo: "2701", rows: rows(["2026-12-11", "2026-12-15", "2026-12-16"]) }, { mo: "2702", rows: rows(["2026-12-11", "2026-12-15"]) }];
+    assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: "2026-12-16", position: 50 } })), "LU2702");              // 还在交易、日线还没有今天这一根
+    assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: "2026-12-16 21:05:00", position: 50 } })), "LU2702");   // 夜盘里行情日期照样不比 ref 早
+    assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: "2026-12-15", position: 50 } })), null);                  // 行情日期比 ref 早：停止交易了，不算它
+    assert.deepStrictEqual([S.totalsIncomplete(lag, "LU", REF, null, quotes), S.totalsIncomplete(lag, "LU", REF, PREV, null), S.totalsIncomplete(null, "LU", REF, PREV, quotes), S.totalsIncomplete(lag, "LU", "", PREV, quotes)],
+      [null, null, null, null]);                                                                                                                                   // 没法判的时候不下结论
+  }
+  ok("日线摇摆：见过的一根不丢；合计的最后一根——还在交易的合约都有今天这一根才要，停了的、刚上市的、没法判的不算");
+
   console.log("\n行情源纯函数全部通过（" + n + " 组）");
 })().catch(e => { console.error(e); process.exit(1); });

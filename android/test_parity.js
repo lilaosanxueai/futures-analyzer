@@ -46,6 +46,15 @@ async function main() {
   const quotes = S.parseHq(new TextDecoder("gbk").decode(hqBuf));
   const intl = S.parseIntl(new TextDecoder("gbk").decode(await get(S.HQ_URL + S.INTL_LIST, true)), data.intl_defs);
 
+  // 各月份合约此刻的行情：和 App 认主力合约那一步一样（主连 + 往后 12 个月，每 8 个品种一个请求，同一次请求里的数才比得成）
+  const cand = S.candidateMonths(Date.now());
+  const monthQuotes = {};
+  for (let i = 0; i < syms.length; i += 8) {
+    const group = syms.slice(i, i + 8), codes = [];
+    for (const s of group) { codes.push(s); for (const mo of cand) codes.push(s.replace(/\d+$/, "") + mo); }
+    Object.assign(monthQuotes, S.parseHq(new TextDecoder("gbk").decode(await get(S.HQ_URL + codes.map(c => "nf_" + c).join(","), true))));
+  }
+
   const inputs = {}, js = {};
   for (const sym of syms) {
     const quote = quotes[sym];
@@ -59,16 +68,29 @@ async function main() {
     const name = quote.name || data.prefix_cn[pfx] || sym;
     // 主力合约自己的日线：和 App 一样认（同一次行情请求里带着主连和往后 12 个月的月份合约，比成交量、持仓量）、一样只留最近 150 根
     const months = S.candidateMonths(Date.now());
-    const dom = S.pickDominant(S.parseHq(new TextDecoder("gbk").decode(await get(
-      S.HQ_URL + [sym].concat(months.map(m => pfx + m)).map(c => "nf_" + c).join(","), true))), sym, months);
+    const dom = S.pickDominant(monthQuotes, sym, months);
     const own = dom ? (S.parseDaily((await get(S.KLINE_URLS[0] + S.DAY_PATH + dom + "&type=2021_04_12", false)).toString("utf8")) || []).slice(-150) : null;
-    inputs[sym] = { name: name, quote: quote, daily: daily, minute: minute, intl: intl, own: own, contract: dom };
-    const snap = E.analyze(sym, name, quote, daily, minute, own);
+    // 全品种合计：和 App 的 buildTotals / getTotals 一样——当月往前 4 个月到往后 12 个月各取一份日线，按交易日加；
+    // 主力合约自己的日线没有最新那一根就不给；此刻的合计从上面那批行情里加
+    let tot = null;
+    const ref = String(daily[daily.length - 1].date).slice(0, 10), parts = [];
+    for (const mo of S.totalMonths(Date.now())) {
+      const rows = S.parseDaily((await get(S.KLINE_URLS[0] + S.DAY_PATH + pfx + mo + "&type=2021_04_12", false)).toString("utf8"));
+      if (rows && pfx + mo === dom && String(rows[rows.length - 1].date).slice(0, 10) !== ref) throw new Error(`${pfx}${mo} 的日线还没有 ${ref} 这一根：各月份合约的日线没出齐，过一会儿再跑`);
+      if (rows) parts.push(rows);
+    }
+    const rows = S.totalRows(parts), live = S.sumMonths(monthQuotes, pfx, months, ref);
+    if (rows.length >= 61 && rows[rows.length - 1].date === ref) {
+      tot = { rows: rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null };
+    }
+    inputs[sym] = { name: name, quote: quote, daily: daily, minute: minute, intl: intl, own: own, contract: dom, tot: tot };
+    const snap = E.analyze(sym, name, quote, daily, minute, own, tot);
     snap.intl_anchor = intl;
     snap.contract = dom;
     js[sym] = { snap: snap, signal: E.signalFromSnapshot(sym, snap, rpSymbols) };
     console.log(`${sym.padEnd(4)} ${name}  日线 ${daily.length} 根 / 分钟 ${minute.length} 根 → ${snap.regime.label}｜${snap.capital.state5 || "持仓数据不足"}｜信号 ${js[sym].signal.direction}`
-      + (snap.price_own ? `｜价格按 ${dom} 自己的日线（换月后第 ${snap.roll_bars} 根）` : "｜价格按主连"));
+      + (snap.price_own ? `｜价格按 ${dom} 自己的日线（换月后第 ${snap.roll_bars} 根）` : "｜价格按主连")
+      + (snap.capital.total ? `｜持仓按全品种合计（此刻 ${snap.position_total} 手，第二大月份是主力的 ${snap.second_share === null ? "—" : Math.round(snap.second_share * 100) + "%"}）` : "｜持仓按主连"));
   }
   // JSON 把负零写成 0，符号就丢了：外盘涨跌四舍五入成 -0 的话，JS 这头格式化是 "-0.00%"，Python 读到的是 0、成了 "+0.00%"
   //（2026-12-08 凌晨 COMEX 黄金就是这样）。先换成记号，再把它写回 -0.0，Python 的 json 读出来还是负零

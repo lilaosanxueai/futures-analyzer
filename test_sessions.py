@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import sys
+import time
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -476,6 +477,108 @@ def test_price_by_own_contract() -> None:
     check(got == [None, "增仓下行", "增仓下行"], f"roll_bars：4 根 → 暂停；不知道 / 早就换过 → 照旧：{got}")
 
 
+def test_oi_by_variety_total() -> None:
+    """持仓、成交的读数按全品种所有月份合约合计算：主连的持仓是背后那一个合约的，换月过来那天凭空多一截、新合约的持仓刚从小变大。
+    模拟一次换月：老合约持仓 100,000 每天少 1,000，新合约 20,000 每天多 1,000——主连从第 60 根起换成新合约；
+    远月从第 40 根起每天多 2,750、涨到 60,000，再每天少 4,444（今天 15,000）。和 android/test_engine.js 的同一组数字"""
+    from datetime import date, timedelta
+
+    end = date(2026, 12, 14)               # 最后一根走完的日线
+    day = lambda k: (end - timedelta(days=k)).isoformat()   # k = 离 12-14 几天
+    n = 70
+    old = lambda i: 100000.0 - 1000.0 * i
+    new = lambda i: 20000.0 + 1000.0 * i
+
+    def far(i: int) -> float:
+        if i < 40:
+            return 5000.0
+        return 5000.0 + 2750.0 * (i - 39) if i <= 60 else 60000.0 - 4444.0 * (i - 60)
+
+    def row(i: int, close: float, hold: float, volume: float = 1000) -> dict:
+        return {"date": day(n - 1 - i), "open": close, "high": close + 1, "low": close - 1, "close": close,
+                "volume": volume, "hold": hold, "settle": close}
+
+    cont = [row(i, 100.0 if i < 60 else 90.0, old(i) if i < 60 else new(i)) for i in range(n)]
+    # 全品种合计 = 老合约 + 新合约 + 远月：第 50 根 155,250、第 65 根 157,780、第 69 根 140,004
+    rows = [{"date": day(n - 1 - i), "hold": old(i) + new(i) + far(i), "volume": 3000 if i >= 65 else 1000} for i in range(n)]
+    q = {"date": "2026-12-15", "time": "10:30:00", "last": 91.8, "open": 90.0, "high": 92.0, "low": 90.0,
+         "prev_settle": 90.0, "position": new(70), "volume": 500.0, "change_pct": 2.0}
+    tot = {"rows": rows, "position": 135000.0, "volume": 15000.0, "next_share": 0.62}      # 今天盘中：30000 + 90000 + 15000；第二大月份的持仓是主力的 62%
+
+    def nums(s: dict) -> tuple:
+        c = s["capital"]
+        return (c["oi_chg5"], c["oi_trend20"], c["oi_pct"], c["vol_ratio"], c["state5"], s["oi_chg_today"], c["score"])
+
+    base = psy.analyze("RB0", "螺纹", q, cont, [])
+    check(nums(base) == (5.88, 12.5, 100.0, 1.0, "增仓上行", 1000, 60) and base["capital"]["total"] is False,
+          f"没有合计：照旧按主连——新合约自己的持仓在涨（(90000 − 85000) / 85000、100 分位）：{nums(base)}")
+    mins = [bar(f"2026-12-15 09:{1 + i:02d}:00", 100, 100.2, 99.9, 100) for i in range(40)]      # 今天日盘开盘后 40 根分钟线
+    snap = psy.analyze("RB0", "螺纹", q, cont, mins, tot=tot)
+    # 窗口 = 第 11~69 根 + 今天这一根（60 个点）。5 日持仓 (135000 − 157780) / 157780 = −14.44%；
+    # 20 日的另一个点是第 50 根 155,250 → −13.04%；不高于 135,000 的：第 11~42 根 32 个 + 今天 → 33 / 60 = 55.0%；
+    # 量：最近 5 天每天 3000、之前 1000 → 3000 / ((5 × 3000 + 55 × 1000) / 60) = 2.57
+    check(nums(snap) == (-14.44, -13.04, 55.0, 2.57, "减仓上行", -5004, -10), f"按全品种合计算：{nums(snap)}")
+    check(snap["oi_total"] is True and snap["capital"]["total"] is True and snap["position"] == 90000.0 and snap["position_total"] == 135000.0,
+          f"快照上的标记：{snap['oi_total']} / {snap['capital']['total']} / {snap['position']} / {snap['position_total']}")
+    check(snap["trend"] == base["trend"] and snap["regime"]["key"] != base["regime"]["key"],
+          f"价格的读数不受影响；行情阶段：{base['regime']['key']} → {snap['regime']['key']}")
+    ctx = psy.to_context_text(snap)
+    check("- 口径：持仓、成交的读数按全品种所有月份合约合计算" in ctx and "- 今日持仓较昨收 -5,004 手（全品种现 135,000）" in ctx,
+          "给 AI 的上下文里写明口径")
+    check(snap["cycle"]["stage"] != base["cycle"]["stage"], f"周期阶段跟着变：{base['cycle']['stage']} → {snap['cycle']['stage']}")
+    check(snap["second_share"] == 0.62 and base["second_share"] is None and "- 日内的持仓变化是主力合约自己的：主力之外最大的月份合约持仓已有它的 62%，它的增减仓里带着移仓" in ctx,
+          "第二大月份合约的持仓过主力的 35%：上下文里提醒日内的持仓变化带着移仓")
+    low = psy.to_context_text(psy.analyze("RB0", "螺纹", q, cont, mins, tot=dict(tot, next_share=0.349)))
+    check("带着移仓" not in low and "全品种持仓近日" not in low, "不到 35% 不提")
+
+    # 今天盘中的合计没给（各月份合约的行情没拿到）：今天这一根不接，今日持仓不比，其余照合计算
+    # （窗口整体往前挪一根 = 第 10~69 根：5 日比的是第 64 根 162,224，20 日的另一个点是第 49 根 152,500，分位的分子多出第 43 根和第 69 根自己）
+    nolive = psy.analyze("RB0", "螺纹", q, cont, [], tot={"rows": rows, "position": None, "volume": None})
+    check(nolive["oi_total"] is True and nolive["oi_chg_today"] is None and nolive["position_total"] is None
+          and (nolive["capital"]["oi_chg5"], nolive["capital"]["oi_pct"], nolive["capital"]["oi_trend20"]) == (-13.7, 60.0, -8.19),
+          f"没有今天盘中的合计：{nolive['oi_chg_today']} / {nolive['capital']['oi_chg5']} / {nolive['capital']['oi_pct']}")
+
+    # 换月那天（行情的昨结和主连最后一根对不上）：主连的今天这一根不接、今日持仓不比；合计不分合约，照样接、照样比
+    rollq = dict(q, prev_settle=95.0)
+    r0 = psy.analyze("RB0", "螺纹", rollq, cont, [])
+    r1 = psy.analyze("RB0", "螺纹", rollq, cont, [], tot=tot)
+    check(r0["roll"] is True and r0["oi_chg_today"] is None and r1["roll"] is True and r1["oi_total"] is True and r1["oi_chg_today"] == -5004
+          and (r1["capital"]["oi_chg5"], r1["capital"]["state5"]) == (-14.44, "减仓下行"),
+          f"换月那天：主连不比（{r0['oi_chg_today']}），合计照比（{r1['oi_chg_today']}，{r1['capital']['state5']}）")
+
+    # 合计和主力合约自己的日线一起给：口径那一行两样都写
+    own = [row(i, 90.0, new(i)) for i in range(n)]
+    both = psy.analyze("RB0", "螺纹", q, cont, [], own_daily=own, tot=tot)
+    check(both["price_own"] is True and both["roll_bars"] == 10 and both["oi_total"] is True
+          and "- 口径：价格的读数按主力合约自己的日线算（主连的日线 10 个交易日前换成现在这个合约，带着两个合约的价差）；持仓、成交按全品种所有月份合约合计" in psy.to_context_text(both),
+          "价格按合约自己、持仓成交按合计：口径一行写全")
+
+    # 用不上的四种：没给、不到 21 根、比主连的日线旧、最近 61 根里缺一天——都照旧按主连算
+    for name, bad in (("没给", None), ("不到 21 根", {"rows": rows[-20:], "position": 135000.0}),
+                      ("比主连的旧", {"rows": rows[:-1], "position": 135000.0}),
+                      ("中间缺一天", {"rows": [r for r in rows if r["date"] != day(29)], "position": 135000.0})):
+        s = psy.analyze("RB0", "螺纹", q, cont, [], tot=bad)
+        check(s["oi_total"] is False and s["capital"] == base["capital"] and s["oi_chg_today"] == 1000,
+              f"全品种合计用不上（{name}）：照旧按主连算")
+
+    # 合计里有一次超过 40% 的跳变（像是哪个月份合约的日线缺了一段）：持仓类统计暂停，说法不是「换月」；量能比照给
+    jumpy = {"rows": [dict(r, hold=300000.0) if r["date"] == day(1) else r for r in rows], "position": 135000.0, "volume": 15000.0}
+    js = psy.analyze("RB0", "螺纹", q, cont, [], tot=jumpy)
+    check(js["oi_total"] is True and js["capital"]["state5"] is None and js["capital"]["oi_chg5"] is None and js["capital"]["vol_ratio"] == 2.57
+          and any("全品种持仓近日有一次超过 40% 的跳变" in x for x in js["capital"]["factors"]),
+          f"合计里有一次跳变：持仓类统计暂停：{js['capital']['factors']}")
+
+    # 直接喂给 capital_flow：按合计算的时候 roll_bars 不起作用（合计里没有换月那一跳，不用截段）
+    series, live = psy._tot_series(tot, cont, q)
+    check(live is True and len(series) == 62 and series[-1]["live"] is True and series[-1]["hold"] == 135000.0
+          and series[0]["date"] == day(60) and series[0]["hold"] == 125000.0 and series[0]["close"] == 100.0,
+          "合计的日线：连续合约最近 61 根 + 今天这一根，持仓、成交量换成合计的，价格照旧")
+    check((psy.capital_flow(series, total=True)["oi_trend20"], psy.capital_flow(series)["oi_trend20"],
+           psy.capital_flow(series, roll_bars=3, total=True)["oi_chg5"], psy.capital_flow(series, roll_bars=3)["oi_chg5"]) == (-13.04, -13.04, -14.44, None),
+          "total = True：读数一样，roll_bars 不截段（不写 total，roll_bars = 3 就暂停）")
+    check(psy._tot_series(None, cont, q) is None and psy._tot_series(tot, cont, q) == (series, True), "_tot_series：没给 → None")
+
+
 def test_night_session_rules() -> None:
     """「今天」改成交易日以后，夜盘当成一个交易时段来读；顺手修掉「尾盘异动」几乎每次都触发"""
     # 节奏谱按交易日里的先后排：21 点的块排在零点以后的块前面，方向翻转才数得对
@@ -852,14 +955,17 @@ def test_dominant_contract_tracks_continuous() -> None:
             return _Resp(self.text)
 
     async def resolve(text: str, sym: str = "TA0"):
-        app._hq_client, app._dom_cache = (lambda: _Client(text)), {}
+        app._hq_client, app._dom_cache, app._mq_cache = (lambda: _Client(text)), {}, {}
         return await app._dominant_contract(sym), await app._dominant_contract(sym)
 
-    saved = (app._hq_client, app._dom_cache)
+    saved = (app._hq_client, app._dom_cache, app._mq_cache)
     try:
         got = asyncio.run(resolve(real + hq("TA0", 220255, 733731)))          # 连续合约照抄的是 2703
         check(got == ("TA2703", "TA2703"), f"连续合约跟的是 TA2703，不是成交量最大的 TA2701：{got}")
-        check(len(asked) == 1 and "nf_TA0" in asked[0], f"同一次请求里带上连续合约，第二次走缓存：{asked}")
+        check(len(asked) == 1 and "nf_TA0" in asked[0], f"同一次请求里带着连续合约，第二次走缓存：{asked}")
+        asked_codes = asked[0].split("list=")[1].split(",")
+        want = ["nf_TA" + mo for mo in app._total_months()] + ["nf_TA0"]
+        check(asked_codes == want, f"问的月份合约和全品种合计取日线的是同一批（当月往前 4 个月到往后 12 个月，{len(want) - 1} 个）：问了 {len(asked_codes)} 个")
         got = asyncio.run(resolve(real + hq("TA0", 282889, 632959)))          # 连续合约还在 2701 上（持仓量最大的是 2703）：照它自己走的算
         check(got[0] == "TA2701", f"连续合约跟的是 TA2701：{got}")
         got = asyncio.run(resolve(real))                                      # 没有连续合约的行情：退回持仓量最大的
@@ -870,7 +976,206 @@ def test_dominant_contract_tracks_continuous() -> None:
         check(got == (None, None), f"什么都没拿到：{got}")
         check(asyncio.run(resolve(real, "TA2703"))[0] is None and asyncio.run(resolve(real, "IF0"))[0] is None, "具体月份、金融期货不解析")
     finally:
-        app._hq_client, app._dom_cache = saved
+        app._hq_client, app._dom_cache, app._mq_cache = saved
+
+
+def test_variety_total() -> None:
+    """电脑版的全品种合计：取哪些月份的日线、怎么加、此刻的持仓怎么加、哪几种情况不给（psychology.analyze 的 tot 那一头）"""
+    import app
+    from datetime import date, datetime as _dt, timedelta
+
+    class _Clock:
+        cur = _dt(2026, 12, 15, 19, 0, 0)
+
+        @staticmethod
+        def now():
+            return _Clock.cur
+
+    saved_dt = app.datetime
+    app.datetime = _Clock
+    try:
+        got = app._total_months()
+        check(len(got) == 17 and got[:3] == ["2608", "2609", "2610"] and got[4] == "2612" and got[-2:] == ["2711", "2712"], f"12 月：当月往前 4 个月到往后 12 个月：{got[0]} … {got[-1]}")
+        _Clock.cur = _dt(2027, 1, 5, 9, 0, 0)
+        check(app._total_months()[0] == "2609" and app._total_months()[-1] == "2801", f"1 月：往前数到去年的 9 月：{app._total_months()[0]}")
+        _Clock.cur = _dt(2027, 4, 20, 9, 0, 0)
+        check(app._total_months()[0] == "2612", f"4 月：往前数到去年的 12 月：{app._total_months()[0]}")
+    finally:
+        app.datetime = saved_dt
+
+    end = date(2026, 12, 15)
+    days = [(end - timedelta(days=k)).isoformat() for k in range(74, -1, -1)]          # 75 个日期，升序，最后一个是 12-15
+    bar = lambda d, hold=10, volume=1: {"date": d, "close": 1.0, "hold": hold, "volume": volume}
+    listed = "2608 2609 2610 2611 2612 2701 2702 2703 2704 2705 2706 2707 2708 2709 2710 2711".split()   # 16 个有数；2712 没上市
+    months = {f"LU{mo}": [bar(d) for d in days] for mo in listed}
+    months["LU2712"] = []
+    months["LU2612"] = [bar(d) for d in days if d < "2026-11-30"] + [bar("2026-11-30", 3015, 29)]     # 停止交易的当月合约：日线停在 11-30
+    asked = []
+    rushed = []       # 被要求「马上重取一次」的合约
+
+    async def fake_daily(code: str, ref: str, urgent: bool = False):
+        asked.append(code)
+        if urgent:
+            rushed.append(code)
+            months[code] = [bar(d) for d in days] if code == "LU2705" else months.get(code)   # 2705 重取就拿到了；别的重取还是老样子
+        return months.get(code)
+
+    saved = (app._month_daily, app._month_quotes, app._dom_cache, app._total_cache)
+    app._month_daily, app._dom_cache, app._total_cache = fake_daily, {"LU": (0.0, "LU2702")}, {}
+
+    async def sum_of(ref: str):
+        app._total_cache = {}
+        return await app._sum_months("LU", ref)
+
+    try:
+        rows = asyncio.run(sum_of("2026-12-15"))
+        # 75 个日期只留最后 70 个：rows[0] 是 10-07。12-15 这一天 15 个合约各 10 手 = 150 手
+        check(rows is not None and len(rows) == 70 and rows[-1] == {"date": "2026-12-15", "hold": 150.0, "volume": 15.0}
+              and rows[0] == {"date": "2026-10-07", "hold": 160.0, "volume": 16.0},
+              f"各月份合约按交易日加：70 个交易日，12-15 这一天 {rows[-1] if rows else None}；没上市的 2712 不碍事")
+        check(len(asked) == 17 and asked[0] == "LU2608" and asked[-1] == "LU2712", f"17 个月份合约各取一次：{len(asked)}")
+        # 停止交易的 2612：11-29 那天 10 手（16 个合约 160 手），11-30 它最后一根 3,015 手，往后哪一天都没有线（15 个合约 150 手）
+        check(rows[53] == {"date": "2026-11-29", "hold": 160.0, "volume": 16.0} and rows[54] == {"date": "2026-11-30", "hold": 3165.0, "volume": 44.0}
+              and rows[55] == {"date": "2026-12-01", "hold": 150.0, "volume": 15.0},
+              f"哪一天没有线就不加：{rows[53]} / {rows[54]} / {rows[55]}")
+        months["LU2702"] = [bar(d) for d in days[:-1]]                    # 主力合约自己的日线还没有最新那一根
+        check(asyncio.run(sum_of("2026-12-15")) is None, "主力合约的日线还没有最新那一根：不加（别的高几个数字加起来少它一截）")
+        months["LU2702"] = [bar(d) for d in days]
+        months["LU2703"] = None                                            # 有合约的日线从来没取到过
+        check(asyncio.run(sum_of("2026-12-15")) is None, "有合约的日线取不到：不拿缺着的数当合计")
+        months["LU2703"] = [bar(d) for d in days]
+        short = {code: [bar(d) for d in days[-40:]] for code in months}
+        months_backup = dict(months)
+        months.clear()
+        months.update(short)
+        check(asyncio.run(sum_of("2026-12-15")) is None, "加起来不到 61 个交易日：不给")
+        months.clear()
+        months.update(months_backup)
+        check(asyncio.run(sum_of("2026-12-16")) is None, "最后一根不是 ref：不给")
+
+        # 「今天这一根」出来的时候各合约各走各的：还在交易、日线却没有 ref 那一根的合约 → 马上重取一次，还没有就不加（少一个月份加起来就少一截）；
+        # 行情日期比 ref 早的（停止交易了）、行情那批里没有的，不算它
+        prev = days[-2]
+        alive = {"LU2702": (50000, 51747.0, "2026-12-15"), "LU2705": (300, 31064.0, "2026-12-15"), "LU2706": (1, 7.0, "2026-12-15")}
+
+        async def sum_with(quotes):
+            app._total_cache = {}
+            return await app._sum_months("LU", "2026-12-15", prev, quotes)
+
+        months["LU2705"] = [bar(x) for x in days[:-1]]            # 2705 还在交易，缓存里的日线还没有 12-15 这一根
+        rushed.clear()
+        check(asyncio.run(sum_with(alive)) is not None and rushed == ["LU2705"], f"还在交易、日线没有今天这一根：马上重取一次，这回拿到了：{rushed}")
+        months["LU2705"] = [bar(x) for x in days]
+        months["LU2706"] = [bar(x) for x in days[:-1]]            # 2706 重取了还是没有
+        rushed.clear()
+        check(asyncio.run(sum_with(alive)) is None and rushed == ["LU2706"], f"重取了还没有：不拿缺着的数当合计：{rushed}")
+        check(asyncio.run(sum_with(dict(alive, LU2706=(1, 5.0, "2026-12-10")))) is not None, "它的行情是几天前的（停止交易了）：不算它")
+        thin = dict(alive)
+        thin.pop("LU2706")
+        check(asyncio.run(sum_with(thin)) is not None, "行情那批里没有它：没法判，不算它")
+        months["LU2706"] = [bar(x) for x in days]
+
+        async def fake_quotes(pfx: str):
+            return {"LU0": (50000, 51747.0, "2026-12-15"), "LU2612": (29, 3015.0, "2026-11-30"),
+                    "LU2701": (4000, 4496.0, "2026-12-15"), "LU2702": (50000, 51747.0, "2026-12-15")}
+
+        app._month_quotes = fake_quotes
+        daily = [bar(d) for d in days[-80:]]
+        got = asyncio.run(app._variety_total("LU0", daily))
+        check(got is not None and (got["position"], got["volume"]) == (4496.0 + 51747.0, 54000.0) and len(got["rows"]) == 70
+              and got["next_share"] == 4496.0 / 51747.0,
+              f"此刻的合计：各月份合约的持仓加起来（{got['position'] if got else None}），连续合约自己不算、停止交易的 2612 不算；第二大月份是主力的 {got['next_share'] if got else None}")
+        n0 = len(asked)
+        check(asyncio.run(app._variety_total("LU0", daily))["rows"] == got["rows"] and len(asked) == n0, "日线没出新的一根：合计不重做")
+
+        async def stale_quotes(pfx: str):
+            return {"LU2701": (1, 5.0, "2026-12-10")}
+
+        app._month_quotes = stale_quotes
+        got2 = asyncio.run(app._variety_total("LU0", daily))
+        check(got2 is not None and got2["position"] is None and got2["volume"] is None, "有行情的合约都是几天前的：此刻的合计不给")
+
+        async def no_quotes(pfx: str):
+            return {}
+
+        app._month_quotes = no_quotes
+        app._total_cache = {}
+        check(asyncio.run(app._variety_total("LU0", daily)) is None, "没有各月份合约的行情：不做新的合计（最后一根加全了没有没处对）")
+        got3 = asyncio.run(app._variety_total("LU0", [bar(d) for d in days[-80:-1]] + [bar("2026-12-16")]))
+        check(got3 is None and asyncio.run(app._variety_total("IF0", daily)) is None and asyncio.run(app._variety_total("LU2702", daily)) is None,
+              "合计比连续合约的日线旧、金融期货、具体月份：都不给")
+
+        # _month_daily 本尊：没上市的月份合约 akshare 抛 ValueError（空表上起列名）→ 记成空表、半小时内不再问；断网那一类才是「取不到」
+        real_daily, real_get_daily, real_cache = saved[0], app.get_daily, app._daily_cache
+        asked2 = []
+
+        async def fake_get_daily(code: str, max_age: float = 60.0, probe: bool = False):
+            asked2.append(code)
+            if code == "LU2712":
+                raise ValueError("Length mismatch: Expected axis has 0 elements, new values have 8 elements")
+            if code == "LU2703":
+                raise OSError("断网")
+            return [bar(d) for d in days[:-5]]
+
+        async def dead_network(code: str, max_age: float = 60.0, probe: bool = False):
+            asked2.append(code)
+            raise OSError("断网")
+
+        async def never(code: str, max_age: float = 60.0, probe: bool = False):
+            raise AssertionError("不该来取")
+
+        app._month_daily, app.get_daily, app._daily_cache = real_daily, fake_get_daily, {}
+        try:
+            got = asyncio.run(app._month_daily("LU2712", "2026-12-15"))
+            again = asyncio.run(app._month_daily("LU2712", "2026-12-15"))
+            check(got == [] and again == [] and asked2 == ["LU2712"], f"没上市的月份：空表，不再问：{got} / {asked2}")
+            check(asyncio.run(app._month_daily("LU2703", "2026-12-15")) is None, "取不到、以前也没有过：None（合计就不加）")
+            rows2 = asyncio.run(app._month_daily("LU2702", "2026-12-15"))
+            check(rows2 == [bar(d) for d in days[:-5]] and asked2[-1] == "LU2702", "取到了（日线到 12-10，比 ref 旧）")
+            # 时间戳写两小时前，别写 0：事件循环的钟是开机以来的秒数，刚开机半小时内 0 也算「刚取的」（2026-12-16 开机 12 分钟后跑，这条假失败）
+            app._daily_cache["LU2702"] = (time.monotonic() - 7200.0, rows2, 1800.0)                                     # 很久以前取的（真的 get_daily 会这样记）：要重取
+            asked2.clear()
+            app.get_daily = dead_network
+            check(asyncio.run(app._month_daily("LU2702", "2026-12-15")) == rows2 and asked2 == ["LU2702"], "过期了要重取、这回断网：给上次取到的")
+            app.get_daily = never
+            old_rows = [bar(d) for d in days if d <= "2026-11-16"]
+            app._daily_cache["LU2611"] = (time.monotonic() - 7200.0, old_rows, 1800.0)                                  # 铝 2611：日线停在 11-16，早就不交易了
+            check(asyncio.run(app._month_daily("LU2611", "2026-12-15")) == old_rows, "停了交易的合约：不再重取")
+        finally:
+            app.get_daily, app._daily_cache = real_get_daily, real_cache
+    finally:
+        app._month_daily, app._month_quotes, app._dom_cache, app._total_cache = saved
+
+
+def test_daily_bar_flicker() -> None:
+    """日线「今天这一根」出来的时候来回摇摆（2026-12-16 收盘后每分钟看一次：甲醇 16:06 第一次出现，到 16:56 在有没有之间翻了 20 多次）：
+    见过的一根不再丢（_merge_daily）；还在交易的合约都有今天这一根，合计才算加全（_lacks_ref）"""
+    import app
+
+    d = lambda date, close, hold: {"date": date, "close": close, "hold": hold}
+    full = [d("2026-12-11", 2990, 960000), d("2026-12-14", 2988, 953000), d("2026-12-15", 3003, 953776), d("2026-12-16", 3056, 1038776)]
+    old, back = full[:3], full[:2]            # 上一次见到了 12-15；这一次节点又只给到 12-14
+    check(app._merge_daily(back, old) == old, "新的比旧的短：把见过、这次没有的那一根接回来")
+    check(app._merge_daily(full, old) == full and app._merge_daily(old, old) == old, "新的更长、一样长：原样")
+    check(app._merge_daily(full[:1], full) == full, "上次比这次多三根：都接回来")
+    check(app._merge_daily(full, None) == full and app._merge_daily(None, old) is None and app._merge_daily([], old) == [], "没有旧的、新的没有")
+
+    ref, prev = "2026-12-16", "2026-12-15"
+    rows = lambda *dates: [d(x, 1, 10) for x in dates]
+    quotes = {"LU2701": (4000, 4496.0, "2026-12-16"), "LU2612": (29, 3015.0, "2026-11-30"), "LU2704": (1, 3.0, "2026-12-16 21:05:00")}
+    got = [app._lacks_ref(x, ref, prev, quotes, c) for c, x in (
+        ("LU2701", rows("2026-12-15", "2026-12-16")),      # 齐了
+        ("LU2612", rows("2026-12-11", "2026-12-14")),      # 停了好几天了：前一天没有线
+        ("LU2702", None),                                  # 没上市
+        ("LU2703", []),                                    # 刚上市、一根都还没有
+        ("LU2705", rows("2026-12-11", "2026-12-15")),      # 行情那批里没有它：没法判
+    )]
+    check(got == [False] * 5, f"有了的、早就停了的、没上市的、刚上市的、没法判的：都不算：{got}")
+    lag = rows("2026-12-11", "2026-12-15")
+    check(app._lacks_ref(lag, ref, prev, quotes, "LU2701"), "还在交易、日线没有今天这一根：算它")
+    check(not app._lacks_ref(lag, ref, prev, dict(quotes, LU2701=(1, 5.0, "2026-12-15")), "LU2701"), "行情日期比 ref 早：停止交易了，不算它")
+    check(app._lacks_ref(lag, ref, prev, dict(quotes, LU2701=(1, 5.0, "2026-12-17 01:00:00")), "LU2701"), "跨零点的凌晨：行情日期照样不比 ref 早")
+    check(not app._lacks_ref(lag, ref, prev, {}, "LU2701") and not app._lacks_ref(lag, "2026-12-16", "", quotes, "LU2701"), "行情那批是空的、没给前一天：不下结论")
 
 
 def main() -> int:

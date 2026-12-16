@@ -3680,6 +3680,17 @@ _intl_cache: dict = {"ts": 0.0, "items": [], "by_sym": {}}
 INTL_TTL = 30.0
 
 
+def _merge_daily(rows: list, old: Optional[list]) -> list:
+    """日线「今天这一根」出来的时候，新浪各个节点不是同时更新的（2026-12-16 收盘后每分钟看一次：甲醇 16:06 第一次出现，到 16:56 在有没有之间
+    翻了 20 多次，出现了的那一根本身每次都一样）。新拿到的比上次见过的还短 → 把上次见过、这次没有的那几根接在后面：已经见过的一根不再丢，
+    「日线最后一根是哪天」不会来回跳（全品种合认定它决定要不要重做）"""
+    if not rows or not old:
+        return rows
+    last = str(rows[-1].get("date"))[:10]
+    tail = [r for r in old if str(r.get("date"))[:10] > last]
+    return rows + tail if tail else rows
+
+
 async def get_daily(symbol: str, max_age: float = 60.0, probe: bool = False) -> list[dict]:
     """日线数据（带缓存：收盘后基本不变）。国际品种自动分流到外盘历史接口。
     probe=True：健康探测路径——失败不触发熔断（观测不加重故障）。"""
@@ -3704,14 +3715,15 @@ async def get_daily(symbol: str, max_age: float = 60.0, probe: bool = False) -> 
             }
             for r in df.to_dict("records")
         ]
+        records = _merge_daily(records, cached[1] if cached else None)
         _daily_cache[symbol] = (loop_now, records, DAILY_TTL_CLOSED)
         return records
 
-    # 日线一律用主连（symbol 本身）：连续合约的持仓量为全市场口径、时间连续，
-    # 资金博弈推断（增减仓×价格）依赖持仓可比性；具体月份合约的持仓是
-    # 生命周期滚仓（新主力从 0 滚到满仓），跨日比较会把换月误判成资金进出。
+    # 日线用主连（symbol 本身）：时间连续，和行情 / 分钟线是同一个合约。它的持仓量只是背后那一个合约的，不是全市场口径
+    # （2026-12-12 凌晨核过 61 个品种：连续合约的行情和持仓量最大的那个月份合约一模一样），所以持仓、成交的读数另按全品种合计算
+    # （_variety_total）。单个月份合约自己的持仓是生命周期滚仓（新主力从 0 滚到满仓），跨日比较会把换月误判成资金进出。
     df = await call_ak(ak.futures_zh_daily_sina, symbol=symbol, probe=probe)
-    records = df.to_dict("records")
+    records = _merge_daily(df.to_dict("records"), cached[1] if cached else None)
     today = datetime.now().strftime("%Y-%m-%d")
     ttl = DAILY_TTL_CLOSED if records and str(records[-1].get("date")) < today else max_age
     _daily_cache[symbol] = (loop_now, records, ttl)
@@ -3851,18 +3863,60 @@ async def _hq_quote(symbol: str) -> Optional[dict]:
 _DOM_TTL = 1800.0
 _dom_cache: dict[str, tuple[float, str]] = {}
 _CFFEX_PREFIX = {"IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"}
+_MQ_TTL = 60.0                     # 各月份合约行情的保质期：全品种此刻的持仓跟着盘面走（_variety_total）；认主力合约那份结论照旧放半小时
+_mq_cache: dict[str, tuple[float, dict]] = {}
+_total_cache: dict[str, tuple[str, float, list]] = {}    # pfx → (ref, 做的时刻, rows)，见 _variety_total
 
 
-def _candidate_months(n: int = 12) -> list[str]:
+def _total_months() -> list[str]:
+    """全品种合计（持仓、成交）取哪些月份合约的日线：当月往前 4 个月到往后 12 个月，17 个。
+    往前：读数最多看 61 根日线，窗口最前面那几天的主力合约早就不交易了，它的日线还是要有（2026-12-15 拿 48 个品种最近 60 个交易日
+    逐日数过：往前带 3 个月，所有读数和「全部月份」完全一样；带 2 个月，集运欧线的持仓总量在窗口头几天漏 17%）。第 4 个月留给春节那种
+    窗口跨得最宽的时候。往后：+10 ~ +12 的合约平时只占全品种持仓 0.1%，最多的品种（黄金、豆粕、玉米）占到 3~4%"""
     d = datetime.now()
-    y, m = d.year, d.month
+    y, m = d.year + (d.month - 5) // 12, (d.month - 5) % 12 + 1
     out = []
-    for _ in range(n):
+    for _ in range(17):
         out.append(f"{y % 100:02d}{m:02d}")
         m += 1
         if m > 12:
             m, y = 1, y + 1
     return out
+
+
+async def _month_quotes(pfx: str) -> dict:
+    """这个品种此刻各月份合约的行情：{代码: (成交量, 持仓量, 行情日期)}，当月往前 4 个月到往后 12 个月（和 _sum_months 取日线的同一个范围），
+    带着连续合约自己。60 秒内不重取。认主力合约（_dominant_contract）和全品种此刻的持仓（_variety_total）都用它。没拿到时给上一次拿到的，没有给空"""
+    loop_now = asyncio.get_event_loop().time()
+    cached = _mq_cache.get(pfx)
+    if cached and loop_now - cached[0] < _MQ_TTL:
+        return cached[1]
+    # 范围要和 _sum_months 取日线的一致。原来这里只问当月到往后 11 个月：日线加的是 17 个合约，此刻的持仓却少 +12 那一个
+    # （2026-12-16 收盘后拿新浪原始行情独立加了一遍：电脑版比安卓版少的正好是 2712 合约的持仓——甲醇 36 手、纯碱 143 手；远月活跃的品种差得更多）
+    codes = [f"{pfx}{mo}" for mo in _total_months()] + [f"{pfx}0"]
+    # 原始 URL（逗号不可 URL 编码，params 方式会被新浪拒）
+    url = "https://hq.sinajs.cn/list=" + ",".join(f"nf_{c}" for c in codes)
+    try:
+        r = await _hq_client().get(url, headers={"Referer": "https://finance.sina.com.cn"})
+        txt = r.content.decode("gbk", errors="replace")
+    except Exception:
+        return cached[1] if cached else {}
+    rows: dict = {}
+    for line in txt.strip().split("\n"):
+        mm = re.search(r'hq_str_nf_(\w+)="([^"]*)"', line)
+        if not mm or not mm.group(2):
+            continue
+        f = mm.group(2).split(",")
+        if len(f) < 15:
+            continue
+        try:
+            rows[mm.group(1)] = (float(f[14]), float(f[13]), str(f[17]) if len(f) > 17 else "")   # 成交量、持仓量、行情日期
+        except ValueError:
+            continue
+    if rows:
+        _mq_cache[pfx] = (loop_now, rows)
+        return rows
+    return cached[1] if cached else {}
 
 
 async def _dominant_contract(symbol: str) -> Optional[str]:
@@ -3880,36 +3934,137 @@ async def _dominant_contract(symbol: str) -> Optional[str]:
     # 按这个认；认不出来（刚换月、缺字段）退回持仓量最大的那个。
     # 以前按成交量挑：换月那几周成交量最大的常常还是快到期的近月（当晚 61 个里有 7 个：焦煤 / 玻璃 / PTA / LPG / 工业硅 / 烧碱 / 菜油），
     # 席位上的增减是移仓不是方向，和页面其余的部分也不是同一个合约
-    codes = [f"{pfx}{mo}" for mo in _candidate_months()] + [f"{pfx}0"]
-    # 原始 URL（逗号不可 URL 编码，params 方式会被新浪拒）
-    url = "https://hq.sinajs.cn/list=" + ",".join(f"nf_{c}" for c in codes)
-    try:
-        r = await _hq_client().get(url, headers={"Referer": "https://finance.sina.com.cn"})
-        txt = r.content.decode("gbk", errors="replace")
-    except Exception:
+    rows = await _month_quotes(pfx)
+    if not rows:
         return cached[1] if cached else None
-    rows: dict[str, tuple[float, float]] = {}
-    for line in txt.strip().split("\n"):
-        mm = re.search(r'hq_str_nf_(\w+)="([^"]*)"', line)
-        if not mm or not mm.group(2):
-            continue
-        f = mm.group(2).split(",")
-        if len(f) < 15:
-            continue
-        try:
-            rows[mm.group(1)] = (float(f[14]), float(f[13]))   # 成交量、持仓量
-        except ValueError:
-            continue
-    cont = rows.pop(f"{pfx}0", None)
+    cont = rows.get(f"{pfx}0")
+    months = {code: vo for code, vo in rows.items() if code != f"{pfx}0"}
     best = None
     if cont and cont[1] > 0:
-        best = next((code for code, vo in rows.items() if vo == cont), None)
-    if best is None and rows:
-        best = max(rows, key=lambda code: rows[code][1])
+        best = next((code for code, vo in months.items() if vo[:2] == cont[:2]), None)
+    if best is None and months:
+        best = max(months, key=lambda code: months[code][1])
     if best:
         _dom_cache[pfx] = (loop_now, best)
         return best
     return cached[1] if cached else None
+
+
+async def _month_daily(code: str, ref: str, urgent: bool = False) -> Optional[list]:
+    """某个月份合约自己的日线（全品种合计要用）。走完的那一根出来之后不会再变：它有 ref（连续合约日线最后一根的日期）那一天的一根，
+    就一直是新的、不重取；没有的那种（刚上市没几天的远月、停止交易的当月合约）半小时重取一次。最后一根已经是一个月以前的，
+    当它停了交易（进了交割），不再重取。这次取不到、以前取到过：给旧的；从来没有过：None。
+    urgent：_sum_months 查出这个合约还在交易、日线却没有 ref 那一根——多半是刚出、这里缓存里还是旧的，绕过缓存马上重取一次
+    （底层 get_daily 一分钟内不重复发）"""
+    loop_now = asyncio.get_event_loop().time()
+    cached = _daily_cache.get(code)
+    rows = cached[1] if cached else None
+    last = str(rows[-1].get("date"))[:10] if rows else ""
+    if cached and not urgent and (loop_now - cached[0] < cached[2] or last >= ref):
+        return rows
+    try:
+        expired = (datetime.now() - datetime.strptime(last, "%Y-%m-%d")).days > 25
+    except ValueError:
+        expired = False
+    if rows and expired:
+        return rows
+    try:
+        return await get_daily(code, max_age=60.0 if urgent else 1800.0)
+    except ValueError:
+        # 这个月份没有线（没上市的月份合约：豆一只有单月、铝还没挂出 2712）：新浪答的是 (null)，akshare 在空表上起列名时报这个错。
+        # 它不是「取不到」——取不到是超时、断网那一类（下面那一支，给旧的、没有就 None，_sum_months 就不加合计）。
+        # 记成空表，半小时内不再问（2026-12-15 复核时 48 个品种里 34 个栽在这里）
+        _daily_cache[code] = (loop_now, [], 1800.0)
+        return []
+    except Exception:
+        return rows
+
+
+def _lacks_ref(rows: Optional[list], ref: str, prev: str, quotes: dict, code: str) -> bool:
+    """这个合约 ref 那一天的一根还没有，可它应该有：前一个交易日（prev）有线、行情日期不比 ref 早（还在交易）。
+    前一天没有线的（早就停了、刚上市的）、行情那批里没有的、行情日期比 ref 早的（停止交易了）都不算"""
+    if not rows:
+        return False
+    dates = {str(r.get("date"))[:10] for r in rows[-80:]}
+    if ref in dates or prev not in dates:
+        return False
+    q = quotes.get(code)
+    return bool(q) and str(q[2])[:10] >= ref
+
+
+async def _sum_months(pfx: str, ref: str, prev: Optional[str] = None, quotes: Optional[dict] = None) -> Optional[list]:
+    """各月份合约的日线加成全品种合计：[{date, hold, volume}]，升序，最近 70 个交易日。哪个合约哪一天没有线那天就不加。
+    加不成返回 None：有合约的日线从来没人取到过（少一个月份就少一截，不拿缺着的数当合计）；主力合约自己的日线还没有 ref 那一根
+    （收盘后各月份合约的日线不是同时出的，它都没有，别的高几个数字加起来少它一截）；加起来不到 61 个交易日；最后一根不是 ref。
+    prev / quotes 给了的话再多一条：前一个交易日有线、还在交易的合约都必须有 ref 那一天的一根（_lacks_ref）——「今天这一根」出来的时候
+    来回摇摆（_merge_daily），各合约又各走各的，哪个月份少了，加起来就少它那一截"""
+    dom = _dom_cache.get(pfx)
+    dom = dom[1] if dom else None
+    totals: dict = {}
+    for code in [f"{pfx}{mo}" for mo in _total_months()]:
+        rows = await _month_daily(code, ref)
+        if rows is None:
+            return None
+        if prev is not None and quotes is not None and _lacks_ref(rows, ref, prev, quotes, code):
+            # 还在交易、日线还没有 ref 那一根：多半是刚出、缓存里还是旧的——马上重取一次看；还没有就不加
+            rows = await _month_daily(code, ref, True)
+            if rows is None or _lacks_ref(rows, ref, prev, quotes, code):
+                return None
+        for r in rows[-80:]:
+            d = str(r.get("date") or "")[:10]
+            if d > ref:
+                continue
+            t = totals.setdefault(d, [0.0, 0.0])
+            t[0] += _num(r.get("hold")) or 0
+            t[1] += _num(r.get("volume")) or 0
+        if code == dom and (not rows or str(rows[-1].get("date"))[:10] != ref):
+            return None
+    dates = sorted(totals)
+    if len(dates) < 61 or dates[-1] != ref:
+        return None
+    return [{"date": d, "hold": totals[d][0], "volume": totals[d][1]} for d in dates[-70:]]
+
+
+async def _variety_total(symbol: str, daily: list) -> Optional[dict]:
+    """全品种合计（给 psychology.analyze 的 tot）：rows = 这个品种所有月份合约的持仓、成交量按交易日加起来（_sum_months），
+    position / volume = 此刻各月份合约行情里的持仓、成交加起来。为什么：主连的持仓只是背后那一个合约的，换月过来那天凭空多一截，
+    「持仓分位」换月后天天是 100（psychology.analyze）。
+    行情日期比日线最后一根早的合约不算：它们已经停止交易、进了交割，日线早就不出了，可行情里还挂着（2026-12-15 的低硫燃料油 2612、
+    燃料油 2612：日线停在 11-30，行情里各挂着 3,015 / 3,060 手），算进去今天的合计就比昨天多出这一截。
+    rows 只在日线出了新的一根的时候重做（ref 变了），平时半小时内不重算。哪一步没成返回 None，引擎照旧按主连算"""
+    m = re.fullmatch(r"([A-Za-z]{1,2})0", symbol or "")
+    base = [r for r in daily if not r.get("live") and _num(r.get("close")) is not None]
+    if not m or not base or m.group(1).upper() in _CFFEX_PREFIX:
+        return None
+    pfx = m.group(1).upper()
+    ref = str(base[-1].get("date") or "")[:10]
+    loop_now = asyncio.get_event_loop().time()
+    cached = _total_cache.get(pfx)
+    if cached and cached[0] == ref and loop_now - cached[1] < 1800.0:
+        rows = cached[2]
+    else:
+        mq = await _month_quotes(pfx)
+        if not mq:
+            return None          # 没有各月份合约的行情：合计的最后一根加全了没有没处对，不做一个可能少一截的
+        prev = str(base[-2].get("date") or "")[:10] if len(base) > 1 else None
+        rows = await _sum_months(pfx, ref, prev, mq)
+        if rows is None:
+            return None
+        _total_cache[pfx] = (ref, loop_now, rows)
+    position = volume = share = None
+    pos = vol = 0.0
+    held: list = []
+    for code, (v, h, d) in (await _month_quotes(pfx)).items():
+        if code != f"{pfx}0" and h > 0 and str(d)[:10] >= ref:
+            pos += h
+            vol += v
+            held.append(h)
+    if pos > 0:
+        position, volume = pos, vol
+        held.sort(reverse=True)
+        if len(held) > 1:
+            share = held[1] / held[0]      # 持仓第二大的月份合约 ÷ 最大的那个：它大的时候主力自己的日内持仓变化里带着移仓
+    return {"rows": rows, "position": position, "volume": volume, "next_share": share}
 
 
 def _parse_hf(fields: list) -> dict:
@@ -5457,15 +5612,23 @@ async def psych_snapshot(symbol: str, force: bool = False) -> dict:
     # 主力合约（连续合约背后那个月份合约）自己的日线：价格的读数按它算——主连的日线在每次换月处接着两个合约的价差
     # （2026-12-13 数过 48 个品种 220 个交易日里的 372 次换月，换月后 5 天里「5 日涨跌」和合约自己的平均差 2.3 个点，
     # 见 psychology.analyze）。认不出主力合约、它的日线取不到，都当没有，引擎照旧按主连算
-    own, dom = None, None
+    own, dom, tot = None, None, None
     if symbol not in INTL_SYMBOLS:
         try:
             dom = await _dominant_contract(symbol)
             if dom:
                 own = await get_daily(dom)
+                # 它的日线比主连的还短一截（收盘后「今天这一根」出来的时候来回摇摆：主连那根是接回来的，它的还没拿到）：马上再取一次看
+                if own and daily and str(own[-1].get("date"))[:10] < str(daily[-1].get("date"))[:10]:
+                    own = await get_daily(dom, max_age=60.0)
         except Exception:
             own = None
-    snap = psy.analyze(symbol, name, quote, daily, minute, fund=fund, own_daily=own)
+        # 全品种合计（所有月份合约的持仓、成交加起来）：持仓、成交的读数按它算（_variety_total）；取不到当没有
+        try:
+            tot = await _variety_total(symbol, daily)
+        except Exception:
+            tot = None
+    snap = psy.analyze(symbol, name, quote, daily, minute, fund=fund, own_daily=own, tot=tot)
     snap["contract"] = dom if own else None
     snap["fundamentals"] = fund
     try:

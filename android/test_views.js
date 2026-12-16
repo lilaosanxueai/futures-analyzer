@@ -241,21 +241,54 @@ ok("K 线拿不到：卡片写「算不出来：原因」、旧分析标「旧�
   const secOf = patch => {
     st.snaps.MA0 = { snap: Object.assign({}, snap, patch), sig: E.signalFromSnapshot("MA0", snap, null), daily: daily, ts: Date.now() };
     const html = V2.sheet({ volatile: false });
-    assert.ok(html.includes("资金（日线）") && html.includes("日内（分钟线）"), "品种页没画出「资金（日线）」这一节");
+    assert.ok(html.includes("资金（日线）") && html.includes("日内（分钟线）") && html.includes("四方立场"), "品种页没画出「资金（日线）」「日内（分钟线）」这两节");
     return html.slice(html.indexOf("资金（日线）"), html.indexOf("日内（分钟线）"));
   };
+  const intraOf = patch => {
+    st.snaps.MA0 = { snap: Object.assign({}, snap, patch), sig: E.signalFromSnapshot("MA0", snap, null), daily: daily, ts: Date.now() };
+    const html = V2.sheet({ volatile: false });
+    return html.slice(html.indexOf("日内（分钟线）"), html.indexOf("四方立场"));
+  };
+  const totalCap = extra => Object.assign({}, snap.capital, { total: true }, extra || {});
   assert.deepStrictEqual([snap.price_own, snap.roll_bars], [false, null]);
   assert.strictEqual(snap.roll, true);                                             // 这份夹具里行情的昨结和日线最后一根的结算价对不上：本来就标着换月中
-  assert.ok(!secOf({ roll: false }).includes("日线算") && !secOf({ roll: false }).includes("换月中"), "没换过月 / 老快照：不多说");
+
+  // 按全品种合计算（capital.total）：价格照旧说一声（换月后 60 个交易日内），后面跟上「持仓、成交按全品种所有月份合约合计」，不是警告
+  assert.ok(secOf({ capital: totalCap(), price_own: true, contract: "MA2703", roll_bars: 3, roll: false })
+    .includes('<div class="muted small">价格读数按 MA2703 自己的日线算：主连的日线 3 个交易日前换成这个合约，带着两个合约的价差。持仓、成交按全品种所有月份合约合计。</div>'));
+  assert.ok(secOf({ capital: totalCap(), price_own: true, contract: "MA2703", roll_bars: 70, roll: false })
+    .includes('<div class="muted small">持仓、成交按全品种所有月份合约合计。</div>'), "换月 60 个交易日以后只说持仓的口径");
+  assert.ok(secOf({ capital: totalCap(), price_own: true, contract: "MA2703", roll_bars: 0, roll: true })
+    .includes('<div class="muted small">价格读数按 MA2703 自己的日线算：主连的日线 0 个交易日前换成这个合约，带着两个合约的价差。持仓、成交按全品种所有月份合约合计。</div>'),
+    "换月那天合计不分合约：不再是警告");
+  assert.ok(secOf({ capital: totalCap(), contract: "MA2703", roll: false })
+    .includes('<div class="warnline">主力合约（MA2703）自己的日线没取到，价格读数按主连算。持仓、成交按全品种所有月份合约合计。</div>'));
+  assert.ok(secOf({ capital: totalCap({ state5: null }), price_own: true, contract: "MA2703", roll_bars: 3, roll: false, oi_chg_today: 1234, position_total: 1234567 })
+    .includes('<span class="k">5 日状态</span><span>数据不足</span>') && secOf({ capital: totalCap(), price_own: true, contract: "MA2703", roll_bars: 3, roll: false, oi_chg_today: 1234, position_total: 1234567 })
+    .includes("今日持仓</span><span>+ 手（全品种现 1,234,567）</span>"), "按合计算：刚换月也不再「暂不比」；今日持仓写全品种此刻的持仓");
+  assert.ok(secOf({ capital: totalCap(), oi_chg_today: null }).includes("今日持仓</span><span>此刻的合计没拿到，不比"), "此刻的合计没拿到：今日持仓不比");
+  // 日内那一行是主力合约自己的：主力之外另有一个大月份合约（second_share 过 35%）时说一声
+  assert.ok(intraOf({ second_share: 0.5 }).includes("主力之外最大的月份合约，持仓已有主力的 50%——日内这一行的持仓变化是主力合约自己的，带着移仓。"));
+  assert.ok(!intraOf({ second_share: 0.349 }).includes("带着移仓") && !intraOf({}).includes("带着移仓"), "不到 35% / 不知道：不多说");
+
+  // 没凑齐全品种的合计（按主连算）：各说各的
+  assert.ok(!secOf({ roll: false }).includes("日线算") && !secOf({ roll: false }).includes("换月中"), "老快照：不多说价格、不提换月");
+  assert.ok(secOf({ roll: false }).includes('<div class="muted small">全品种的持仓、成交没凑齐，这一节按主连算。</div>'));
   assert.ok(!secOf({ price_own: true, contract: "MA2703", roll_bars: 70, roll: false }).includes("日线算"), "换月 60 个交易日以后两份日线算出来一样：不多说");
   assert.ok(secOf({ price_own: true, contract: "MA2703", roll_bars: 3, roll: false })
-    .includes('<div class="muted small">价格读数按 MA2703 自己的日线算：主连的日线 3 个交易日前换成这个合约，带着两个合约的价差。</div>'));
+    .includes('<div class="muted small">价格读数按 MA2703 自己的日线算：主连的日线 3 个交易日前换成这个合约，带着两个合约的价差。全品种的持仓、成交没凑齐，这一节按主连算。</div>'));
   assert.ok(secOf({ price_own: true, contract: "MA2703", roll_bars: 0, roll: true })
-    .includes('<div class="warnline">换月中：价格已经按 MA2703 自己的日线算；持仓、成交这一节还是老合约的——新浪的连续合约日线要等新合约第一根日线出来才换，今天这一根没接。</div>'));
+    .includes('<div class="warnline">换月中：价格已经按 MA2703 自己的日线算；全品种的持仓、成交没凑齐，这一节还是老合约的——今天这一根没接。</div>'));
   assert.ok(secOf({}).includes('<div class="warnline">换月中：行情和分钟线已经是新合约，日线还是老合约的——这一节的读数还是老合约的，等收盘后新合约的日线出来才换过来。</div>'));
-  assert.ok(secOf({ contract: "MA2703", roll: false }).includes('<div class="warnline">主力合约（MA2703）自己的日线没取到，价格读数按主连算。</div>'));
+  assert.ok(secOf({ contract: "MA2703", roll: false })
+    .includes('<div class="warnline">主力合约（MA2703）自己的日线没取到，价格读数按主连算。全品种的持仓、成交也没凑齐，这一节都按主连算。</div>'));
   assert.ok(secOf({ contract: "<b>MA2703</b>", roll: false }).includes("主力合约（&lt;b&gt;MA2703&lt;/b&gt;）自己的日线没取到"), "合约代码也转义");
+  // 行情卡上的「换月中，暂不比」：按合计算的时候不出现
+  st.snaps.MA0 = { snap: Object.assign({}, snap, { capital: totalCap({ state5: null }), price_own: true, contract: "MA2703", roll_bars: 3, roll: false }), sig: E.signalFromSnapshot("MA0", snap, null), daily: daily, ts: Date.now() };
+  assert.ok(V2.marketList().includes("资金 数据不足"), "行情卡：按合计算、算不出来是「数据不足」");
+  st.snaps.MA0.snap = Object.assign({}, st.snaps.MA0.snap, { capital: Object.assign({}, snap.capital, { state5: null }), price_own: true, contract: "MA2703", roll_bars: 3, roll: false });
+  assert.ok(V2.marketList().includes("资金 换月中，暂不比"), "行情卡：按主连算、刚换月是「换月中，暂不比」");
 }
-ok("品种页写明价格读数的依据：按主力合约自己的日线算（换月后 60 个交易日内）；换月那天、合约自己的日线没取到时各说各的");
+ok("品种页写明读数的依据：持仓、成交按全品种所有月份合约合计（换月那天不再是警告）；没凑齐全品种的、合约自己的日线没取到时各说各的；主力之外另有一个大合约时提醒日内的持仓变化带着移仓");
 
 console.log("\n页面模板的纯函数全部通过（" + n + " 组）");

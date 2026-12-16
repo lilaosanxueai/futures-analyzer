@@ -360,4 +360,73 @@ ok("日线只到昨收：交易日里照行情另起一根（同一个合约才�
 }
 ok("价格读数按主力合约自己的日线算：换月后 60 日分位 / 20 日涨跌不再带着两个合约的价差；持仓段从换月那一根起算（换月后 5 天不比，量能比照给）；用不上时照旧按主连");
 
-console.log("引擎「今天」的口径全部通过（12 组）");
+// ---- 持仓、成交的读数按全品种所有月份合约合计算：主连的持仓是背后那一个合约的。和 test_sessions.py 的 test_oi_by_variety_total 是同一组数字。
+//      模拟一次换月：老合约持仓 100,000 每天少 1,000，新合约 20,000 每天多 1,000——主连从第 60 根起换成新合约；
+//      远月从第 40 根起每天多 2,750、涨到 60,000，再每天少 4,444（今天 15,000）
+{
+  const end = Date.parse("2026-12-14T00:00:00Z");
+  const day = k => new Date(end - k * 86400000).toISOString().slice(0, 10);          // k = 离 12-14 几天
+  const n = 70;
+  const old = i => 100000 - 1000 * i, neu = i => 20000 + 1000 * i;
+  const far = i => (i < 40 ? 5000 : i <= 60 ? 5000 + 2750 * (i - 39) : 60000 - 4444 * (i - 60));
+  const row = (i, close, hold, volume = 1000) => ({ date: day(n - 1 - i), open: close, high: close + 1, low: close - 1, close, volume, hold, settle: close });
+  const cont = Array.from({ length: n }, (_, i) => row(i, i < 60 ? 100 : 90, i < 60 ? old(i) : neu(i)));
+  const rows = Array.from({ length: n }, (_, i) => ({ date: day(n - 1 - i), hold: old(i) + neu(i) + far(i), volume: i >= 65 ? 3000 : 1000 }));
+  const q = { date: "2026-12-15", time: "10:30:00", last: 91.8, open: 90, high: 92, low: 90, prev_settle: 90, position: neu(70), volume: 500, change_pct: 2 };
+  const tot = { rows, position: 135000, volume: 15000, next_share: 0.62 };            // 今天盘中：30000 + 90000 + 15000；第二大月份的持仓是主力的 62%
+  const nums = s => { const c = s.capital; return [c.oi_chg5, c.oi_trend20, c.oi_pct, c.vol_ratio, c.state5, s.oi_chg_today, c.score]; };
+
+  const base = E.analyze("RB0", "螺纹", q, cont, []);
+  assert.deepStrictEqual([nums(base), base.capital.total], [[5.88, 12.5, 100, 1, "增仓上行", 1000, 60], false]);   // 没有合计：新合约自己的持仓在涨
+  const mins = run("2026-12-15 09:01", 40, 100, 100.2, 99.9, 100);                         // 今天日盘开盘后 40 根分钟线
+  const snap = E.analyze("RB0", "螺纹", q, cont, mins, null, tot);
+  assert.deepStrictEqual(nums(snap), [-14.44, -13.04, 55, 2.57, "减仓上行", -5004, -10]);      // 窗口 = 第 11~69 根 + 今天这一根
+  assert.deepStrictEqual([snap.oi_total, snap.capital.total, snap.position, snap.position_total], [true, true, 90000, 135000]);
+  assert.deepStrictEqual(snap.trend, base.trend);
+  assert.notStrictEqual(snap.regime.key, base.regime.key);
+  const ctx = E.toContextText(snap);
+  assert.ok(ctx.includes("- 口径：持仓、成交的读数按全品种所有月份合约合计算") && ctx.includes("- 今日持仓较昨收 -5,004 手（全品种现 135,000）"));
+  assert.notStrictEqual(snap.cycle.stage, base.cycle.stage);
+  assert.deepStrictEqual([snap.second_share, base.second_share], [0.62, null]);
+  assert.ok(ctx.includes("- 日内的持仓变化是主力合约自己的：主力之外最大的月份合约持仓已有它的 62%，它的增减仓里带着移仓"));
+  const low = E.toContextText(E.analyze("RB0", "螺纹", q, cont, mins, null, Object.assign({}, tot, { next_share: 0.349 })));
+  assert.ok(!low.includes("带着移仓"));                                                // 不到 35% 不提
+
+  // 今天盘中的合计没给：今天这一根不接，今日持仓不比，其余照合计算（窗口 = 第 10~69 根）
+  const nolive = E.analyze("RB0", "螺纹", q, cont, [], null, { rows, position: null, volume: null });
+  assert.deepStrictEqual([nolive.oi_total, nolive.oi_chg_today, nolive.position_total, nolive.capital.oi_chg5, nolive.capital.oi_pct, nolive.capital.oi_trend20],
+    [true, null, null, -13.7, 60, -8.19]);
+
+  // 换月那天：主连的今天这一根不接、今日持仓不比；合计不分合约，照样接、照样比
+  const rollq = Object.assign({}, q, { prev_settle: 95 });
+  const r0 = E.analyze("RB0", "螺纹", rollq, cont, []), r1 = E.analyze("RB0", "螺纹", rollq, cont, [], null, tot);
+  assert.deepStrictEqual([r0.roll, r0.oi_chg_today, r1.roll, r1.oi_total, r1.oi_chg_today, r1.capital.oi_chg5, r1.capital.state5], [true, null, true, true, -5004, -14.44, "减仓下行"]);
+
+  // 合计和主力合约自己的日线一起给：口径那一行两样都写
+  const own = Array.from({ length: n }, (_, i) => row(i, 90, neu(i)));
+  const both = E.analyze("RB0", "螺纹", q, cont, [], own, tot);
+  assert.deepStrictEqual([both.price_own, both.roll_bars, both.oi_total], [true, 10, true]);
+  assert.ok(E.toContextText(both).includes("- 口径：价格的读数按主力合约自己的日线算（主连的日线 10 个交易日前换成现在这个合约，带着两个合约的价差）；持仓、成交按全品种所有月份合约合计"));
+
+  // 用不上的四种：没给、不到 21 根、比主连的旧、最近 61 根里缺一天——都照旧按主连算
+  for (const bad of [null, { rows: rows.slice(-20), position: 135000 }, { rows: rows.slice(0, -1), position: 135000 },
+    { rows: rows.filter(r => r.date !== day(29)), position: 135000 }]) {
+    const s = E.analyze("RB0", "螺纹", q, cont, [], null, bad);
+    assert.deepStrictEqual([s.oi_total, s.capital, s.oi_chg_today], [false, base.capital, 1000]);
+  }
+
+  // 合计里有一次超过 40% 的跳变：持仓类统计暂停，说法不是「换月」；量能比照给
+  const js = E.analyze("RB0", "螺纹", q, cont, [], null, { rows: rows.map(r => (r.date === day(1) ? Object.assign({}, r, { hold: 300000 }) : r)), position: 135000, volume: 15000 });
+  assert.deepStrictEqual([js.oi_total, js.capital.state5, js.capital.oi_chg5, js.capital.vol_ratio, js.capital.factors.some(x => x.includes("全品种持仓近日有一次超过 40% 的跳变"))],
+    [true, null, null, 2.57, true]);
+
+  // 直接喂给 capitalFlow：按合计算的时候 rollBars 不起作用
+  const pair = E.totalSeries(tot, cont, q), series = pair[0];
+  assert.deepStrictEqual([pair[1], series.length, series[61].live, series[61].hold, series[0].date, series[0].hold, series[0].close], [true, 62, true, 135000, day(60), 125000, 100]);
+  assert.deepStrictEqual([E.capitalFlow(series, null, null, true).oi_trend20, E.capitalFlow(series).oi_trend20,
+    E.capitalFlow(series, null, 3, true).oi_chg5, E.capitalFlow(series, null, 3).oi_chg5], [-13.04, -13.04, -14.44, null]);
+  assert.strictEqual(E.totalSeries(null, cont, q), null);
+}
+ok("持仓、成交按全品种所有月份合约合计算：5 日 / 20 日持仓、持仓分位、量能比、今日持仓都跟着换；用不上时照旧按主连");
+
+console.log("引擎「今天」的口径全部通过（13 组）");

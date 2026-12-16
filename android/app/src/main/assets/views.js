@@ -203,8 +203,9 @@
       active: S.domesticSessionActive(pfxOf(sym), st.data.night_close),
     }));
 
-    /** 5 日持仓是不是因为刚换月不比：主连的日线换成现在这个合约还不满 5 根（engine.analyze 的 roll_bars），6 个点里还有老合约的 */
-    const oiPaused = s => s.roll_bars !== null && s.roll_bars !== undefined && s.roll_bars < 5;
+    /** 5 日持仓是不是因为刚换月不比：主连的日线换成现在这个合约还不满 5 根（engine.analyze 的 roll_bars），6 个点里还有老合约的。
+     *  持仓按全品种合计算的时候（capital.total）没有这一跳，不暂停 */
+    const oiPaused = s => !s.capital.total && s.roll_bars !== null && s.roll_bars !== undefined && s.roll_bars < 5;
 
     /**
      * 行情卡上会变的字段。整卡渲染和 app.js 的原地更新共用这一份：刷新时只改这些文字，不重建卡片
@@ -330,7 +331,8 @@
       const rec = st.redline && st.redline.signal_record;
       let html = redlineStrip();
       if (rec && rec.n) {
-        html += `<div class="note">引擎在电脑版的实测命中率：${rec.hit_rate}%（${rec.n} 次里中 ${rec.hits} 次，95% 区间 ${rec.lo}–${rec.hi}%）。它只是资金方向的读数，不是预测；手机版没有席位和库存两票。</div>`;
+        // 这份成绩是 2026-12-15 之前测的，那时持仓按主连算；现在持仓按全品种合计算，资金方向的读数换了一半左右，它不代表现在的引擎
+        html += `<div class="note">引擎在电脑版的实测命中率：${rec.hit_rate}%（${rec.n} 次里中 ${rec.hits} 次，95% 区间 ${rec.lo}–${rec.hi}%）。它只是资金方向的读数，不是预测；手机版没有席位和库存两票。这份成绩是改口径（2026-12-15，持仓改按全品种合计算）之前测的，不代表现在的引擎。</div>`;
       } else {
         html += `<div class="note">这是资金方向的读数，不是预测；手机版没有席位和库存两票。</div>`;
       }
@@ -755,20 +757,40 @@
 
       // 资金
       const cap = s.capital, t = s.trend;
-      // 价格读数的依据：按主力合约（连续合约背后那个月份合约）自己的日线算——主连的日线在每次换月处接着两个合约的价差。
-      // 只在换月后 60 个交易日内说出来（再往后两份日线算出来一样）；主连的日线还没换成新合约的那一天（s.roll）持仓、成交那一节还是老合约的
+      // 这一节读数的依据：
+      //  · 持仓、成交按全品种所有月份合约合计（capital.total）——主连的持仓只是背后那一个合约的，换月过来那天凭空多一截、
+      //    新合约的持仓刚从小变大，持仓分位换月后天天是 100。全品种的没凑齐（哪个合约的日线没取到、收盘后还没出齐）就按主连算，说出来
+      //  · 价格按主力合约（连续合约背后那个月份合约）自己的日线算——只在换月后 60 个交易日内说出来（再往后两份日线算出来一样）。
+      //    合计用不上、主连的日线还没换成新合约的那一天（s.roll），按主连算的那部分读数还是老合约的
       const contract = esc(s.contract || "新合约");
-      const basis = s.roll
-        ? (s.price_own
-          ? `换月中：价格已经按 ${contract} 自己的日线算；持仓、成交这一节还是老合约的——新浪的连续合约日线要等新合约第一根日线出来才换，今天这一根没接。`
-          : "换月中：行情和分钟线已经是新合约，日线还是老合约的——这一节的读数还是老合约的，等收盘后新合约的日线出来才换过来。")
-        : s.price_own
-          ? (s.roll_bars !== null && s.roll_bars !== undefined && s.roll_bars <= 60
-            ? `价格读数按 ${contract} 自己的日线算：主连的日线 ${s.roll_bars} 个交易日前换成这个合约，带着两个合约的价差。`
-            : "")
-          : (s.contract ? `主力合约（${esc(s.contract)}）自己的日线没取到，价格读数按主连算。` : "");
+      const priceNote = s.price_own
+        ? (s.roll_bars !== null && s.roll_bars !== undefined && s.roll_bars <= 60
+          ? `价格读数按 ${contract} 自己的日线算：主连的日线 ${s.roll_bars} 个交易日前换成这个合约，带着两个合约的价差。`
+          : "")
+        : (s.contract ? `主力合约（${esc(s.contract)}）自己的日线没取到，价格读数按主连算。` : "");
+      const totalNote = cap.total ? "持仓、成交按全品种所有月份合约合计。" : "";
+      let basis, warn;
+      if (cap.total) {
+        basis = priceNote + totalNote;
+        warn = !s.price_own && !!priceNote;
+      } else if (s.roll) {
+        basis = s.price_own
+          ? `换月中：价格已经按 ${contract} 自己的日线算；全品种的持仓、成交没凑齐，这一节还是老合约的——今天这一根没接。`
+          : "换月中：行情和分钟线已经是新合约，日线还是老合约的——这一节的读数还是老合约的，等收盘后新合约的日线出来才换过来。";
+        warn = true;
+      } else if (s.price_own) {
+        basis = priceNote + "全品种的持仓、成交没凑齐，这一节按主连算。";
+        warn = false;
+      } else if (s.contract) {
+        basis = priceNote + "全品种的持仓、成交也没凑齐，这一节都按主连算。";
+        warn = true;
+      } else {
+        basis = "全品种的持仓、成交没凑齐，这一节按主连算。";
+        warn = false;
+      }
+      const oiNowTxt = cap.total ? "全品种现 " + esc(Number(s.position_total || 0).toLocaleString("en-US")) : "现 " + esc(Number(s.position || 0).toLocaleString("en-US"));
       html += `<div class="sec"><h4>资金（日线）${s.live_bar ? '<span class="tag">含今天盘中</span>' : ""}</h4>
-        ${basis ? (s.roll || !s.price_own ? `<div class="warnline">${basis}</div>` : `<div class="muted small">${basis}</div>`) : ""}
+        ${basis ? (warn ? `<div class="warnline">${basis}</div>` : `<div class="muted small">${basis}</div>`) : ""}
         <div class="kv">
           <span class="k">5 日状态</span><span>${esc(cap.state5 || (oiPaused(s) ? "换月中，暂不比" : "数据不足"))}</span>
           <span class="k">资金评分</span><span>${cap.score > 0 ? "+" : ""}${cap.score}（${esc(cap.bias)}）</span>
@@ -777,12 +799,13 @@
           <span class="k">20 日持仓</span><span>${cap.oi_trend20 === null ? "—" : esc(num(cap.oi_trend20)) + "%"}</span>
           <span class="k">量能</span><span>${cap.vol_ratio === null ? "—" : esc(num(cap.vol_ratio)) + "× 60日均量"}</span>
           <span class="k">持仓分位</span><span>${cap.oi_pct === undefined ? "—" : esc(num(cap.oi_pct)) + "%（近 60 日）"}</span>
-          <span class="k">今日持仓</span><span>${s.oi_chg_today === null ? "换月或数据不足，不比" : (s.oi_chg_today > 0 ? "+" : "") + esc(num(s.oi_chg_today)) + " 手（现 " + esc(Number(s.position || 0).toLocaleString("en-US")) + "）"}</span>
+          <span class="k">今日持仓</span><span>${s.oi_chg_today === null ? (cap.total ? "此刻的合计没拿到，不比" : "换月或数据不足，不比")
+            : (s.oi_chg_today > 0 ? "+" : "") + esc(num(s.oi_chg_today)) + " 手（" + oiNowTxt + "）"}</span>
         </div>
         ${cap.factors.length ? `<ul class="plain">${cap.factors.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
       </div>`;
 
-      // 日内
+      // 日内。分钟线只有主力合约自己的：主力之外另有一个大月份合约的时候（second_share 过 35%），它的持仓变化里带着移仓
       const it = s.intraday;
       html += `<div class="sec"><h4>日内（分钟线）</h4>
         <div class="kv">
@@ -792,6 +815,9 @@
           <span class="k">15 分钟持仓</span><span>${it.pos_chg15 === null ? "—" : (it.pos_chg15 > 0 ? "+" : "") + esc(num(it.pos_chg15)) + " 手（" + esc(it.state || "—") + "）"}</span>
           <span class="k">量能</span><span>${it.vol_ratio === null ? "—" : esc(num(it.vol_ratio)) + "× 日内均量"} · 连续 ${Math.abs(it.streak || 0)} 根${it.streak >= 0 ? "阳" : "阴"}线</span>
         </div>
+        ${s.second_share !== null && s.second_share !== undefined && s.second_share >= 0.35
+          ? `<div class="muted small">主力之外最大的月份合约，持仓已有主力的 ${Math.round(s.second_share * 100)}%——日内这一行的持仓变化是主力合约自己的，带着移仓。</div>`
+          : ""}
         ${it.rhythm && it.rhythm.label ? `<div class="muted small">${esc(it.rhythm.label)}</div>` : ""}
         ${it.pattern ? `<div class="warnline"><b>${esc(it.pattern.tag)}</b>：${esc(it.pattern.evidence)}<div class="muted small">→ ${esc(it.pattern.action)}</div></div>` : ""}
       </div>`;

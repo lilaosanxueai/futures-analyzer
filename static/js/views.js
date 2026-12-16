@@ -74,7 +74,8 @@
     const oi = s.oi_chg_today != null
       ? "，持仓较昨收 " + (s.oi_chg_today > 0 ? "+" : "") + fmtNum(s.oi_chg_today, 0)
       : "";
-    $("#psychInfo").textContent = (s.name || "") + " · 持仓 " + fmtNum(s.position, 0) + oi + " · " + (s.time || "");
+    // 持仓、成交按全品种合计算的时候（s.oi_total），页头的持仓也是全品种此刻的合计
+    $("#psychInfo").textContent = (s.name || "") + (s.oi_total ? " · 全品种持仓 " + fmtNum(s.position_total, 0) : " · 持仓 " + fmtNum(s.position, 0)) + oi + " · " + (s.time || "");
   }
 
   function partyCard(key, title, p, isRetail) {
@@ -272,14 +273,19 @@ ${(() => {
         <div class="card">
           <div class="card-head"><h2>资金博弈证据（价 × 量 × 持仓）</h2></div>
           <div class="kv-list">
-            ${s.roll ? '<div class="kv"><span class="k">换月中</span><span class="v">' + (s.price_own
-              ? "价格读数已经按 " + esc(s.contract || "新合约") + " 自己的日线算；持仓、成交还是老合约的——新浪的连续合约日线要等新合约第一根日线出来才换，今天这一根没接"
-              : "行情和分钟线已经是新合约，日线还是老合约的——60 日分位、资金状态还是老合约的，等收盘后新合约的日线出来才换过来") + "</span></div>" : ""}
-            <div class="kv"><span class="k">日线八状态</span><span class="v">${esc(cap.state5 || (rolledRecently && s.roll_bars < 5 ? "换月中，暂不比" : "数据不足"))}</span></div>
+            <div class="kv"><span class="k">持仓口径</span><span class="v">${cap.total
+              ? "全品种所有月份合约合计" + (s.position_total != null ? "（此刻 " + fmtNum(s.position_total, 0) + " 手）" : "")
+              : (s.roll ? "换月中，按主连" : "全品种的持仓、成交没凑齐，按主连")}</span></div>
+            ${s.roll ? '<div class="kv"><span class="k">换月中</span><span class="v">' + (cap.total
+              ? "主连的日线还是老合约的；价格读数按 " + esc(s.contract || "新合约") + " 自己的日线算、持仓成交按全品种合计——这一栏不受影响"
+              : s.price_own
+                ? "价格读数已经按 " + esc(s.contract || "新合约") + " 自己的日线算；持仓、成交还是老合约的——新浪的连续合约日线要等新合约第一根日线出来才换，今天这一根没接"
+                : "行情和分钟线已经是新合约，日线还是老合约的——60 日分位、资金状态还是老合约的，等收盘后新合约的日线出来才换过来") + "</span></div>" : ""}
+            <div class="kv"><span class="k">日线八状态</span><span class="v">${esc(cap.state5 || (!cap.total && rolledRecently && s.roll_bars < 5 ? "换月中，暂不比" : "数据不足"))}</span></div>
             <div class="kv"><span class="k">5日价/持仓</span><span class="v">${fmtPct(cap.price_chg5)} / ${fmtPct(cap.oi_chg5)}</span></div>
             <div class="kv"><span class="k">20日持仓趋势</span><span class="v">${fmtPct(cap.oi_trend20)}${cap.oi_pct != null ? "（拥挤度 " + cap.oi_pct + "% 分位" + (cap.oi_pct >= 80 ? "，拥挤" : "") + "）" : ""}</span></div>
             <div class="kv"><span class="k">量能（vs 60日均量）</span><span class="v">${cap.vol_ratio == null ? "--" : cap.vol_ratio + "×"}（资金评分 ${cap.score > 0 ? "+" : ""}${cap.score}，${esc(cap.bias)}）</span></div>
-            <div class="kv"><span class="k">日内八状态</span><span class="v">${esc(intra.state || "数据不足")}${intra.pos_chg15 != null ? "（15分持仓 " + (intra.pos_chg15 > 0 ? "+" : "") + fmtNum(intra.pos_chg15, 0) + "）" : ""}</span></div>
+            <div class="kv"><span class="k">日内八状态</span><span class="v">${esc(intra.state || "数据不足")}${intra.pos_chg15 != null ? "（15分持仓 " + (intra.pos_chg15 > 0 ? "+" : "") + fmtNum(intra.pos_chg15, 0) + "）" : ""}${s.second_share != null && s.second_share >= 0.35 ? "——日内这个持仓变化是主力合约自己的，主力之外最大的月份合约持仓已是它的 " + Math.round(s.second_share * 100) + "%，带着移仓" : ""}</span></div>
             <div class="kv"><span class="k">日内区间分位</span><span class="v">${intra.pos_pct == null ? "--" : intra.pos_pct + "%"}（${fmtNum(intra.day_low)} ~ ${fmtNum(intra.day_high)}）</span></div>
             <div class="kv"><span class="k">日内动能</span><span class="v">5分 ${fmtPct(intra.chg5m)} / 15分 ${fmtPct(intra.chg15m)}${intra.streak ? "，连续 " + Math.abs(intra.streak) + " 根" + (intra.streak > 0 ? "阳" : "阴") + "线" : ""}</span></div>
             ${factors}
@@ -1978,7 +1984,11 @@ ${(() => {
           '<td class="r">' + dirChip(it.direction, it.confidence) + accBadge(it) + "</td>" +
           '<td class="r muted small" style="max-width:46%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(ev) + '">' + esc(ev) + "</td></tr>";
       }).join("");
-      el.innerHTML = '<table class="table" style="font-size:12px"><thead><tr><th>品种</th><th class="r">信号</th><th class="r">核心证据</th></tr></thead><tbody>' + rows + "</tbody></table>";
+      // 2026-12-15 起引擎的资金读数换了口径（价格按主力合约自己的日线、持仓成交按全品种合计）；之前攒下的历史命中是旧口径的信号测的
+      const accNote = items.some((it) => it.sym_acc || it.calibrated != null)
+        ? '<div class="muted small" style="padding:4px 2px">🎯 / ⚠️ 的历史命中是 2026-12-15 之前攒的（那时持仓按主连算）；之后引擎的资金读数换了口径，这份成绩不代表现在的信号。</div>'
+        : "";
+      el.innerHTML = '<table class="table" style="font-size:12px"><thead><tr><th>品种</th><th class="r">信号</th><th class="r">核心证据</th></tr></thead><tbody>' + rows + "</tbody></table>" + accNote;
       $$("#signalCardBody tr[data-sym]").forEach((tr) => {
         tr.addEventListener("click", () => FA.openPsych(tr.getAttribute("data-sym")));
       });

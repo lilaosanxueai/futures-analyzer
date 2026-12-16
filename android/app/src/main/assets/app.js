@@ -78,8 +78,10 @@
     min: {},                               // sym → { rows, ts }
     daily: LS.get("szd.daily", {}) || {},  // sym → { rows, ts }（落到本地，下次启动先用旧的）
     own: {},                               // sym → { code, rows, ts }：主力合约（连续合约背后那个月份合约）自己的日线，只在这份内存里
-    dom: (LS.get("szd.dom", null) || {}).dom || {},   // sym → 主力合约的代码（认不出来是 null）；跨启动记着，半小时后重认
+    dom: (LS.get("szd.dom", null) || {}).dom || {},   // sym → 主力合约的代码（认不出来是 null）；跨启动记着，休市时半小时后重认
     domTs: (LS.get("szd.dom", null) || {}).ts || 0,
+    domQ: {},                               // sym → 认主力合约那一次请求带回的行情（主连 + 各月份合约）；全品种此刻的持仓从这里加。只在这份内存里
+    tot: LS.get("szd.tot", {}) || {},       // sym → { ref, rows, ts }：全品种合计的日线（各月份合约按交易日加起来）；ref = 做它的时候日线最后一根的日期
     intl: [], intlTs: 0,
     tab: "market", current: null,
     chart: { period: (LS.get("szd.chart", null) || {}).period || "timeline" },   // 走势图的周期（跨启动记住）；缩放和平移只在这次运行里沿用
@@ -279,7 +281,8 @@
     const mem = st.daily[sym];
     if (mem && mem.rows && mem.rows.length && !force && !S.cacheStale("daily", state, mem.ts, lastTradeMs(sym), now, dayBarDue(sym, state))) return mem.rows;
     try {
-      const rows = S.parseDaily(await klineText(S.DAY_PATH + sym + "&type=2021_04_12"));
+      // 已经见过的一根不再丢：收盘后「今天这一根」出来的时候新浪各节点不是同时更新的，这一次拿到的可能比上一次还短（sources.mergeDaily）
+      const rows = S.mergeDaily(S.parseDaily(await klineText(S.DAY_PATH + sym + "&type=2021_04_12")), mem && mem.rows);
       if (!rows || rows.length < 30) throw new Error("日线为空");
       // 引擎最多用最近 120 根；留到 1000 根（约四年）是为了周K / 月线画得开
       st.daily[sym] = { ts: now, rows: rows.slice(-1000) };
@@ -294,7 +297,8 @@
     }
   }
 
-  const DOM_TTL = 30 * 60000;     // 认出来的主力合约保质期：换月一晚只发生一次
+  const DOM_TTL = 30 * 60000;     // 休市时认出来的主力合约保质期：换月一晚只发生一次
+  const DOM_TTL_LIVE = 2 * 60000; // 有品种在交易时 2 分钟换一批：全品种此刻的持仓、成交也从这批行情里加（getTotals），和后台补算的节奏一样
   const DOM_RETRY = 60 * 1000;    // 认失败之后隔多久再试
   let domReq = null;              // 正在路上的那一个（并发的调用方共用）
   let domFailTs = 0;
@@ -302,13 +306,17 @@
   /**
    * 认主力合约：每个品种的连续合约此刻跟的是哪个月份合约（sources.pickDominant）。自选、核心品种的一次认完——
    * 每 8 个品种一个行情请求（主连 + 往后 12 个月的月份合约，一个请求 100 来个代码），各批顺序发。
-   * 认不出来的记成 null，保质期内不再试；请求失败按上一次认出来的算，一分钟后重试。结论落到本地，下次启动半小时内不用重认
+   * 认不出来的记成 null，保质期内不再试；请求失败按上一次认出来的算，一分钟后重试。结论落到本地，下次启动半小时内不用重认。
+   * 这批行情一并留给 getTotals（st.domQ）：全品种此刻的持仓就是各月份合约行情里的持仓加起来，所以盘面在动的时候 2 分钟换一批
    */
   function refreshDominants(force) {
     const now = Date.now();
-    if (force || now - st.domTs >= DOM_TTL) st.dom = {};     // 过期了全部重认：换月那一晚认出来的合约会变
-    const todo = wantedSyms().filter(s => st.dom[s] === undefined);
-    if (!todo.length) return Promise.resolve();
+    const ttl = wantedSyms().some(s => sessionOf(s, now) !== null) ? DOM_TTL_LIVE : DOM_TTL;
+    const expired = force || now - st.domTs >= ttl;      // 过期了全部重认：换月那一晚认出来的合约会变
+    // 认出来的结论跨启动记着（szd.dom），可那批行情只在这份内存里（st.domQ）：刚启动时结论还没过期，也得把行情再拉一批，
+    // 不然全品种此刻的持仓没处加（2026-12-15 在内置浏览器里刷新页面，「今日持仓」写着「此刻的合计没拿到」）
+    const todo = wantedSyms().filter(s => expired || st.dom[s] === undefined || !st.domQ[s]);
+    if (!todo.length) return Promise.resolve();          // 认的新结论到了才覆盖旧的：请求失败的时候沿用上一次认出来的
     if (domFailTs && now - domFailTs < DOM_RETRY) return Promise.resolve();
     if (domReq) return domReq;
     const months = S.candidateMonths(now), groups = [];
@@ -319,7 +327,7 @@
           const codes = [];
           for (const s of g) { codes.push(s); for (const mo of months) codes.push(pfxOf(s) + mo); }
           const q = S.parseHq(await sinaText(S.HQ_URL + codes.map(c => "nf_" + c).join(",")));
-          for (const s of g) st.dom[s] = S.pickDominant(q, s, months);
+          for (const s of g) { st.dom[s] = S.pickDominant(q, s, months); st.domQ[s] = q; }
         }
         st.domTs = now;
         LS.set("szd.dom", { ts: st.domTs, dom: st.dom });
@@ -342,20 +350,81 @@
       await refreshDominants(force);
       const code = st.dom[sym];
       if (!code) return null;
-      const now = Date.now(), state = sessionOf(sym, now), mem = st.own[sym];
-      const fresh = mem && mem.code === code && mem.rows && mem.rows.length
+      const now = Date.now(), state = sessionOf(sym, now), mem = st.own[sym], cont = st.daily[sym] && st.daily[sym].rows;
+      // 它的日线比主连的还短一截（收盘后「今天这一根」出来的时候来回摇摆：主连那根是接回来的，它的还没拿到）→ 不算新鲜，再取一次
+      const lagging = !!(mem && mem.rows && mem.rows.length && cont && cont.length && mem.rows[mem.rows.length - 1].date < cont[cont.length - 1].date);
+      const fresh = mem && mem.code === code && mem.rows && mem.rows.length && !lagging
         && !S.cacheStale("daily", state, mem.ts, lastTradeMs(sym), now, dayBarDue(sym, state));
       if (!force && fresh) return mem;
       try {
         const all = S.parseDaily(await klineText(S.DAY_PATH + code + "&type=2021_04_12"));
         if (!all || all.length < 25) throw new Error("日线为空");
-        // 引擎最多用最近 120 根，留 150 根
-        st.own[sym] = { ts: now, code: code, rows: all.slice(-150) };
+        // 已经见过的一根不再丢（sources.mergeDaily），只接着同一个合约的；引擎最多用最近 120 根，留 150 根
+        st.own[sym] = { ts: now, code: code, rows: S.mergeDaily(all, mem.code === code ? mem.rows : null).slice(-150) };
         return st.own[sym];
       } catch (e) {
         if (mem && mem.code === code && mem.rows && mem.rows.length) return mem;   // 新的拿不到就先用旧的
         return null;
       }
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * 全品种合计的日线：这个品种所有月份合约（当月往前 4 个月到往后 12 个月，sources.totalMonths）的日线按交易日加起来。
+   * 17 个合约各取一次日线（新浪的接口带压缩，一个合约网上传 2~6 KB），3 个一批顺序发。哪个合约没取到就算做不成（少一个月份，加起来就少一截，
+   * 不拿缺着的数当合计用）；接口答了话、只是这个月份没有线（没上市）的，跳过。
+   * 做不成返回 null：①加起来不到 61 个交易日；②最后一根不是 ref；③还有在交易的合约日线没有 ref 那一根——
+   * 收盘后各月份合约的日线不是同时出的（「今天这一根」出来的时候还来回摇摆，见 sources.mergeDaily），主力合约自己的先看，
+   * 别的合约最后一起看（sources.totalsIncomplete）：少一个月份，加起来就少一截。有合约没取到（抛出去，getTotals 接住）也一样。都等下一次重算再试
+   */
+  async function buildTotals(sym, ref, daily) {
+    const pfx = pfxOf(sym), months = S.totalMonths(Date.now()), parts = [];
+    for (let i = 0; i < months.length; i += 3) {
+      // 接口答的是「(null)」= 这个月份没有线（没上市），跳过；答了别的看不懂的、没答上话的，都算没取到
+      const got = await Promise.all(months.slice(i, i + 3).map(mo => klineText(S.DAY_PATH + pfx + mo + "&type=2021_04_12").then(text => {
+        const rows = String(text).indexOf("(null)") >= 0 ? null : S.parseDaily(text);
+        if (!rows && String(text).indexOf("(null)") < 0) throw new Error("月份合约 " + pfx + mo + " 的日线看不懂");
+        return { mo: mo, rows: rows };
+      })));
+      for (const x of got) if (x.rows) parts.push(x.rows);
+      const domPart = got.find(x => x.rows && pfx + x.mo === st.dom[sym]);
+      if (domPart && String(domPart.rows[domPart.rows.length - 1].date).slice(0, 10) !== ref) return null;
+    }
+    const rows = S.totalRows(parts);
+    if (rows.length < 61 || rows[rows.length - 1].date !== ref) return null;
+    // ref 的前一个交易日：连续合约日线里 ref 那一根的前一根
+    const i = daily.findIndex(r => String(r.date).slice(0, 10) === ref);
+    if (S.totalsIncomplete(parts, pfx, ref, i > 0 ? String(daily[i - 1].date).slice(0, 10) : null, st.domQ[sym])) return null;
+    st.tot[sym] = { ts: Date.now(), ref: ref, rows: rows };
+    // 只把自选品种的落到本地（和日线一样）：看过一眼就移出自选的品种，别让它一直占着 localStorage
+    const keep = {};
+    for (const s of st.watch) if (st.tot[s]) keep[s] = st.tot[s];
+    LS.set("szd.tot", keep);
+    return st.tot[sym];
+  }
+
+  /**
+   * 全品种合计（给引擎的 tot）：rows = 各月份合约按交易日加起来的持仓、成交（每个交易日一行），position / volume = 此刻各月份合约的
+   * 持仓、成交加起来（认主力合约那批行情里的，sources.sumMonths）。为什么：主连的持仓只是背后那一个合约的，换月过来那天凭空多一截，
+   * 「持仓分位」换月后天天是 100（psychology.analyze 的 tot）。
+   * rows 只在日线出了新的一根的时候重做（ref 变了）；平时一直新鲜。今天盘中的合计要看认主力合约那批行情在不在，不在就不给
+   * （今天这一根不接）。哪儿都没成返回 null，引擎照旧按主连算。永远不抛
+   */
+  async function getTotals(sym, force, dailyReq) {
+    try {
+      const daily = await (dailyReq || getDaily(sym, force));
+      if (!daily || !daily.length) return null;
+      const ref = String(daily[daily.length - 1].date).slice(0, 10);
+      await refreshDominants(force);
+      const mem = st.tot[sym];
+      // 已经做过的直接用；要做新的得有认主力合约那批行情——合计的最后一根加全了没有，要拿它对各月份合约还在不在交易
+      const fresh = mem && mem.ref === ref && mem.rows && mem.rows.length >= 61;
+      const built = fresh ? mem : st.domQ[sym] ? await buildTotals(sym, ref, daily) : null;
+      if (!built) return null;
+      const live = st.domQ[sym] ? S.sumMonths(st.domQ[sym], pfxOf(sym), S.candidateMonths(Date.now()), ref) : null;
+      return { rows: built.rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null };
     } catch (e) {
       return null;
     }
@@ -396,9 +465,10 @@
       await refreshQuotes();
       const quote = st.quotes[sym];
       if (!quote) throw new Error("没有实时行情，先检查网络或品种代码");
-      const results = await Promise.all([getDaily(sym, force), getMinute(sym), getIntl(), getOwnDaily(sym, force)]);
+      const dailyReq = getDaily(sym, force);          // 日线只拉一次：快照和全品种合计（看它最后一根的日期）共用
+      const results = await Promise.all([dailyReq, getMinute(sym), getIntl(), getOwnDaily(sym, force), getTotals(sym, force, dailyReq)]);
       const name = quote.name || st.data.prefix_cn[pfxOf(sym)] || sym;
-      const snap = E.analyze(sym, name, quote, results[0], results[1], results[3] ? results[3].rows : null);
+      const snap = E.analyze(sym, name, quote, results[0], results[1], results[3] ? results[3].rows : null, results[4]);
       snap.contract = results[3] ? results[3].code : null;   // 价格读数按它的日线算（snap.price_own 说明用上了没有）
       snap.intl_anchor = results[2];
       const sig = E.signalFromSnapshot(sym, snap, st.redline && st.redline.symbols);
