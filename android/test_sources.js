@@ -405,9 +405,11 @@ const [NEW, OLD] = S.KLINE_URLS;
     const q = S.parseHq(hq("LU2612", 29, 3015, "2026-11-30") + hq("LU2701", 4000, 4496, "2026-12-15") + hq("LU2702", 50000, 51747, "2026-12-15")
       + hq("LU2703", 30000, 31064, "2026-12-15") + hq("LU0", 50000, 51747, "2026-12-15"));
     assert.deepStrictEqual([S.sumMonths(q, "LU", months, "2026-12-14"), S.sumMonths(q, "LU", months, "2026-12-15")],
-      [{ position: 87307, volume: 84000, share: 31064 / 51747 }, { position: 87307, volume: 84000, share: 31064 / 51747 }]);   // 连续合约自己（LU0）不在月份里，不会重复加
-    assert.deepStrictEqual(S.sumMonths(q, "LU", months, ""), { position: 90322, volume: 84029, share: 31064 / 51747 });   // 不给日期：全加
-    assert.strictEqual(S.sumMonths(S.parseHq(hq("LU2702", 50000, 51747, "2026-12-15")), "LU", months, "").share, null);    // 只有一个有持仓的合约
+      [{ position: 87307, volume: 84000, share: 31064 / 51747, second: "LU2703" }, { position: 87307, volume: 84000, share: 31064 / 51747, second: "LU2703" }]);   // 连续合约自己（LU0）不在月份里，不会重复加；次主力是 2703
+    assert.deepStrictEqual(S.sumMonths(q, "LU", months, ""), { position: 90322, volume: 84029, share: 31064 / 51747, second: "LU2703" });   // 不给日期：全加
+    const one = S.sumMonths(S.parseHq(hq("LU2702", 50000, 51747, "2026-12-15")), "LU", months, "");
+    assert.deepStrictEqual([one.share, one.second], [null, null]);    // 只有一个有持仓的合约：没有次主力
+    assert.strictEqual(S.sumMonths(S.parseHq(hq("LU2702", 50000, 51747, "2026-12-15") + hq("LU2703", 51747, 31064, "2026-12-15")), "LU", months, "").second, "LU2703");   // 持仓一样多：代码大的算次主力，和电脑版一个样
     assert.deepStrictEqual([S.sumMonths(q, "LU", ["2612", "2704"], "2026-12-14"), S.sumMonths({}, "LU", months, ""), S.sumMonths(null, "LU", months, "")], [null, null, null]);
 
     // 日线怎么加：每个交易日一行；哪个合约哪天没有线（没成交）那天就不加

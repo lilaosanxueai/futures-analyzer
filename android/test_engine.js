@@ -429,4 +429,30 @@ ok("价格读数按主力合约自己的日线算：换月后 60 日分位 / 20 
 }
 ok("持仓、成交按全品种所有月份合约合计算：5 日 / 20 日持仓、持仓分位、量能比、今日持仓都跟着换；用不上时照旧按主连");
 
-console.log("引擎「今天」的口径全部通过（13 组）");
+// ---- 日内的持仓变化按「主力 + 次主力」两个合约算（数字和 test_sessions.py 的 test_intraday_oi_pair 一致）
+{
+  const t0 = S.barLabelMs("2026-12-15 09:01:00");
+  const rows = Array.from({ length: 40 }, (_, i) => ({ datetime: label(t0 + i * 60000), open: 100, high: 100.2, low: 99.9,
+    close: i < 25 ? 100 : 101.5, volume: 10, position: 194000 - 300 * i }));          // 主力每分钟少 300；后 15 根价格从 100 涨到 101.5
+  const flat = Array.from({ length: 70 }, (_, i) => ({ date: new Date(Date.parse("2026-12-14T00:00:00Z") - (69 - i) * 86400000).toISOString().slice(0, 10),
+    open: 100, high: 100.2, low: 99.9, close: 100, volume: 10, hold: 194000, settle: 100 }));
+  const second = (from, to, pos) => Array.from({ length: to - from }, (_, k) => ({ datetime: rows[from + k].datetime, position: pos(from + k) }));
+  const q = { date: "2026-12-15", time: "09:40:00", last: 101.5, open: 100, high: 101.5, low: 99.9, prev_settle: 100, position: 182300, volume: 400, change_pct: 1.5 };
+  const tot = { next_code: "RB2705", next_share: 0.4 };                             // 没给 rows：合计用不上，只拿它说次主力是谁
+  const of = s => [s.intraday.pos_chg15, s.intraday.pos_chg30, s.intraday.state, s.intra_pair, s.second_code];
+  const solo = E.analyze("RB0", "螺纹", q, flat, rows, null, tot);
+  assert.deepStrictEqual(of(solo), [-4500, -9000, "减仓上行", false, null]);          // 只看主力：15 分钟少 4,500
+  const up = second(0, 40, i => 50000 + 400 * i);
+  const pair = E.analyze("RB0", "螺纹", q, flat, rows, null, tot, up);
+  assert.deepStrictEqual(of(pair), [1500, 3000, "增仓上行", true, "RB2705"]);         // 次主力每分钟多 400：两个一起 15 分钟多 1,500——换月里的样子
+  assert.deepStrictEqual(of(E.analyze("RB0", "螺纹", q, flat, rows, null, null, up.slice(0, 10).concat(up.slice(39)))), [7500, 3000, "增仓上行", true, null]);   // 中间缺线：沿用上一根
+  assert.deepStrictEqual(of(E.analyze("RB0", "螺纹", q, flat, rows, null, null, second(20, 40, i => 50000 + 400 * i))), [1500, -1400, "增仓上行", true, null]);   // 一开头缺线：拿第一根往前补
+  assert.deepStrictEqual([of(E.analyze("RB0", "螺纹", q, flat, rows, null, null, [])), of(E.analyze("RB0", "螺纹", q, flat, rows, null, tot, second(0, 40, () => 12345)))],
+    [[-4500, -9000, "减仓上行", false, null], [-4500, -9000, "减仓上行", true, "RB2705"]]);                                        // 没给线；次主力持仓没变
+  assert.ok(E.toContextText(pair).includes("- 日内的持仓变化是主力和次主力 RB2705 两个合约加起来的（它的持仓已有主力的 40%）：两者之间的移仓抵掉了，别的月份合约没算"));
+  assert.ok(E.toContextText(solo).includes("- 日内的持仓变化是主力合约自己的：主力之外最大的月份合约持仓已有它的 40%，它的增减仓里带着移仓"));
+  assert.ok(!E.toContextText(E.analyze("RB0", "螺纹", q, flat, rows, null, { next_code: "RB2705", next_share: 0.3 }, up)).includes("日内的持仓变化是主力合约自己的"));
+}
+ok("日内的持仓变化按主力 + 次主力两个合约算：换月里主力减、次主力增，不再读成「减仓」；缺线沿用、开头补齐；没给线照旧");
+
+console.log("引擎「今天」的口径全部通过（14 组）");

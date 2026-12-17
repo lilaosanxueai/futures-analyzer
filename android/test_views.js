@@ -267,7 +267,10 @@ ok("K 线拿不到：卡片写「算不出来：原因」、旧分析标「旧�
     .includes('<span class="k">5 日状态</span><span>数据不足</span>') && secOf({ capital: totalCap(), price_own: true, contract: "MA2703", roll_bars: 3, roll: false, oi_chg_today: 1234, position_total: 1234567 })
     .includes("今日持仓</span><span>+ 手（全品种现 1,234,567）</span>"), "按合计算：刚换月也不再「暂不比」；今日持仓写全品种此刻的持仓");
   assert.ok(secOf({ capital: totalCap(), oi_chg_today: null }).includes("今日持仓</span><span>此刻的合计没拿到，不比"), "此刻的合计没拿到：今日持仓不比");
-  // 日内那一行是主力合约自己的：主力之外另有一个大月份合约（second_share 过 35%）时说一声
+  // 日内那一行：两个合约一起算的（intra_pair）说是谁；没算上次主力、可它的持仓已有主力的 35%（换月里）：还是老说法
+  assert.ok(intraOf({ second_share: 0.36, intra_pair: true, second_code: "MA2705" }).includes("15 分钟持仓是主力和次主力 MA2705 两个合约的持仓加起来的（次主力的持仓已有主力的 36%）：两者之间的移仓抵掉了，别的月份合约没算。"));
+  assert.ok(!intraOf({ second_share: 0.36, intra_pair: true, second_code: "MA2705" }).includes("带着移仓"), "一起算了就不说「带着移仓」");
+  assert.ok(intraOf({ second_share: null, intra_pair: true, second_code: "MA2705" }).includes("15 分钟持仓是主力和次主力 MA2705 两个合约的持仓加起来的：两者之间的移仓抵掉了，别的月份合约没算。"), "不知道占比：也说是谁");
   assert.ok(intraOf({ second_share: 0.5 }).includes("主力之外最大的月份合约，持仓已有主力的 50%——日内这一行的持仓变化是主力合约自己的，带着移仓。"));
   assert.ok(!intraOf({ second_share: 0.349 }).includes("带着移仓") && !intraOf({}).includes("带着移仓"), "不到 35% / 不知道：不多说");
 

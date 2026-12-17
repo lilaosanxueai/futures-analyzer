@@ -467,8 +467,28 @@
     return [out, false];
   }
 
-  function intradayFlow(minute, quote) {
+  /** 每一根分钟线上「主力 + 次主力」两个合约的持仓（没给 minute2 就是主力自己的）。次主力哪一分钟没有线，就沿用它上一根的持仓
+   *  （没有成交持仓不会变）；一开头就没有的，拿它第一根的持仓往前补，不然它第一根出现的时候持仓凭空多一截 */
+  function minuteOi(rows, minute2) {
+    if (!minute2 || !minute2.length) return rows.map(r => f(r.position));
+    const by2 = {};
+    for (const r of minute2) if (r.datetime !== undefined && r.datetime !== null) by2[String(r.datetime)] = f(r.position);
+    const extra = [];
+    let last2 = null, seen = false;
+    for (const r of rows) {
+      const v = by2[String(r.datetime)];
+      if (v !== undefined && v !== null) { last2 = v; seen = true; }
+      extra.push(seen ? last2 : null);
+    }
+    const first = extra.find(x => x !== null) || 0;
+    return rows.map((r, i) => { const p = f(r.position); return p === null ? null : p + (extra[i] === null ? first : extra[i]); });
+  }
+
+  function intradayFlow(minute, quote, minute2) {
     // 日内量价仓结构（博弈的即时战场）：区间分位/短时动能/日内八状态/量能比。quote = 实时行情，有就把它的最高最低并进当日区间
+    // minute2 = 持仓第二大的那个月份合约的分钟线（只用到时间和持仓）：给了的话，持仓的变化按「主力 + 它」两个合约加起来算（minuteOi）。
+    // 为什么：换月的时候主力往次主力移仓，只看主力自己的 15 分钟持仓会把移仓读成「减仓」——2026-12-17 拿 48 个品种最近 8 节逐分钟数过，
+    // 换月里的品种 25%~38% 的时刻方向和两个合约一起算的不一样（PVC 38%、铅 38%、锌 36%、焦煤 36%），离换月远的不到 4%
     const out = {
       day_high: null, day_low: null, pos_pct: null, vwap: null, vwap_dev: null,
       chg5m: null, chg15m: null, chg30m: null, pos_chg15: null, pos_chg30: null,
@@ -505,9 +525,10 @@
     out.chg15m = chg(16);
     out.chg30m = chg(31);
 
-    const posNow = f(rows[n - 1].position);
-    const p15 = n >= 16 ? f(rows[n - 16].position) : null;
-    const p30 = n >= 31 ? f(rows[n - 31].position) : null;
+    const pos = minuteOi(rows, minute2);
+    const posNow = pos[n - 1];
+    const p15 = n >= 16 ? pos[n - 16] : null;
+    const p30 = n >= 31 ? pos[n - 31] : null;
     if (posNow !== null && p15 !== null) out.pos_chg15 = pyRound(posNow - p15);
     if (posNow !== null && p30 !== null) out.pos_chg30 = pyRound(posNow - p30);
 
@@ -968,8 +989,10 @@
    * 换月过来那天凭空多一截，新合约的持仓刚从小变大，「持仓分位」在换月后天天是 100；2026-12-15 数过 48 个品种最近 220 个交易日，
    * 换月后 1~5 个交易日「5 日持仓」和合计平均差 34 个点、48% 增减方向相反，换月前后以外的日子也有 30% 的「5 日状态」不一样
    * （12-11 的豆粕持仓分位 100，合计是 23；棉花 20 日持仓 +129%，合计是 +3.6%）
+   * minute2：持仓第二大的那个月份合约的分钟线（数据层照 tot.next_code 去取；它的持仓不到主力的 15% 时不用取）。给了的话，日内的
+   * 15 分钟持仓、日内八状态按「主力 + 它」两个合约算（intradayFlow），快照带 intra_pair / second_code
    */
-  function analyze(symbol, name, quote, daily, minute, ownDaily, tot) {
+  function analyze(symbol, name, quote, daily, minute, ownDaily, tot, minute2) {
     // 日线只到昨收：交易日里把行情照成「今天这一根」接在后面，行情阶段、资金状态跟着盘面走（换月那天不接，见 withLiveBar）
     const liveRes = withLiveBar(daily, quote);
     daily = liveRes[0];
@@ -987,7 +1010,7 @@
       cap = capitalFlow(daily);
     }
     cap.total = !!totRes;
-    const intra = intradayFlow(minute, quote);
+    const intra = intradayFlow(minute, quote, minute2 === undefined ? null : minute2);
     const regimeKey = regime(ts, cap);
     const play = D.playbooks[regimeKey];
 
@@ -1067,6 +1090,8 @@
       // 主力之外最大的那个月份合约，此刻的持仓是主力的几成（调用方算好放在 tot.next_share，和 psychology 那头同一个名字；null = 不知道）。
       // 日内的持仓变化还是主力合约自己的（分钟线只有它一个合约的），这个数大的时候它的增减仓里带着移仓
       second_share: tot ? f(tot.next_share) : null,
+      intra_pair: !!(minute2 && minute2.length),   // 日内的持仓变化是「主力 + 次主力」两个合约一起算的
+      second_code: minute2 && minute2.length && tot ? (tot.next_code === undefined ? null : tot.next_code) : null,
       volume: f(quote.volume),
       time: quote.time || "",
       regime: { key: regimeKey, label: play.label, desc: play.desc },
@@ -1120,7 +1145,10 @@
         `- 日内结构：区间 ${pyStr(intra.day_low)}~${pyStr(intra.day_high)}（${pyStr(intra.pos_pct)}% 分位），` +
         `VWAP ${pyStr(intra.vwap)}（偏离 ${sgn(intra.vwap_dev || 0, 2)}%）；15分 ${sgn(intra.chg15m || 0, 2)}%，` +
         `持仓15分 ${sgn(intra.pos_chg15 || 0, 0)}（${intra.state || "数据不足"}）；量能 ${pyStr(intra.vol_ratio || 0)}× 日内均量`);
-      if (s.second_share !== null && s.second_share !== undefined && s.second_share >= 0.35) {
+      if (s.intra_pair && s.second_code) {
+        const how = s.second_share !== null && s.second_share !== undefined ? `（它的持仓已有主力的 ${fx(s.second_share * 100, 0)}%）` : "";
+        lines.push(`- 日内的持仓变化是主力和次主力 ${s.second_code} 两个合约加起来的${how}：两者之间的移仓抵掉了，别的月份合约没算`);
+      } else if (s.second_share !== null && s.second_share !== undefined && s.second_share >= 0.35) {
         lines.push(`- 日内的持仓变化是主力合约自己的：主力之外最大的月份合约持仓已有它的 ${fx(s.second_share * 100, 0)}%，它的增减仓里带着移仓`);
       }
     }

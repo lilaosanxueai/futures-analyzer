@@ -1083,8 +1083,8 @@ def test_variety_total() -> None:
         daily = [bar(d) for d in days[-80:]]
         got = asyncio.run(app._variety_total("LU0", daily))
         check(got is not None and (got["position"], got["volume"]) == (4496.0 + 51747.0, 54000.0) and len(got["rows"]) == 70
-              and got["next_share"] == 4496.0 / 51747.0,
-              f"此刻的合计：各月份合约的持仓加起来（{got['position'] if got else None}），连续合约自己不算、停止交易的 2612 不算；第二大月份是主力的 {got['next_share'] if got else None}")
+              and got["next_share"] == 4496.0 / 51747.0 and got["next_code"] == "LU2701",
+              f"此刻的合计：各月份合约的持仓加起来（{got['position'] if got else None}），连续合约自己不算、停止交易的 2612 不算；第二大月份 {got['next_code'] if got else None} 是主力的 {got['next_share'] if got else None}")
         n0 = len(asked)
         check(asyncio.run(app._variety_total("LU0", daily))["rows"] == got["rows"] and len(asked) == n0, "日线没出新的一根：合计不重做")
 
@@ -1145,6 +1145,48 @@ def test_variety_total() -> None:
             app.get_daily, app._daily_cache = real_get_daily, real_cache
     finally:
         app._month_daily, app._month_quotes, app._dom_cache, app._total_cache = saved
+
+
+def test_intraday_oi_pair() -> None:
+    """日内的持仓变化按「主力 + 次主力」两个合约算：换月里主力每分钟少 300、次主力每分钟多 400，只看主力是「减仓上行」，
+    两个一起是「增仓上行」。和 android/test_engine.js 的同一组数字"""
+    from datetime import date, timedelta
+
+    end = date(2026, 12, 14)
+    rows = [bar(f"2026-12-15 09:{1 + i:02d}:00", 100.0, 100.2, 99.9, 100.0 if i < 25 else 101.5, 10, 194000.0 - 300.0 * i) for i in range(40)]
+    flat = [{"date": (end - timedelta(days=69 - i)).isoformat(), "open": 100.0, "high": 100.2, "low": 99.9, "close": 100.0,
+             "volume": 10, "hold": 194000.0, "settle": 100.0} for i in range(70)]
+
+    def second(a: int, b: int, pos) -> list:
+        return [{"datetime": rows[a + k]["datetime"], "position": float(pos(a + k))} for k in range(b - a)]
+
+    q = {"date": "2026-12-15", "time": "09:40:00", "last": 101.5, "open": 100.0, "high": 101.5, "low": 99.9,
+         "prev_settle": 100.0, "position": 182300.0, "volume": 400.0, "change_pct": 1.5}
+    tot = {"next_code": "RB2705", "next_share": 0.4}       # 没给 rows：合计用不上，只拿它说次主力是谁
+
+    def of(s: dict) -> tuple:
+        i = s["intraday"]
+        return (i["pos_chg15"], i["pos_chg30"], i["state"], s["intra_pair"], s["second_code"])
+
+    solo = psy.analyze("RB0", "螺纹", q, flat, rows, tot=tot)
+    check(of(solo) == (-4500, -9000, "减仓上行", False, None), f"只看主力：15 分钟少 4,500：{of(solo)}")
+    up = second(0, 40, lambda i: 50000 + 400 * i)
+    pair = psy.analyze("RB0", "螺纹", q, flat, rows, tot=tot, minute2=up)
+    check(of(pair) == (1500, 3000, "增仓上行", True, "RB2705"), f"次主力每分钟多 400：两个一起 15 分钟多 1,500——换月里的样子：{of(pair)}")
+    gap = psy.analyze("RB0", "螺纹", q, flat, rows, minute2=up[:10] + up[39:])
+    check(of(gap) == (7500, 3000, "增仓上行", True, None), f"中间缺线：沿用上一根：{of(gap)}")
+    late = psy.analyze("RB0", "螺纹", q, flat, rows, minute2=second(20, 40, lambda i: 50000 + 400 * i))
+    check(of(late) == (1500, -1400, "增仓上行", True, None), f"一开头缺线：拿第一根往前补：{of(late)}")
+    none = psy.analyze("RB0", "螺纹", q, flat, rows, minute2=[])
+    still = psy.analyze("RB0", "螺纹", q, flat, rows, tot=tot, minute2=second(0, 40, lambda i: 12345))
+    check(of(none) == (-4500, -9000, "减仓上行", False, None) and of(still) == (-4500, -9000, "减仓上行", True, "RB2705"),
+          f"没给线；次主力持仓没变：{of(none)} / {of(still)}")
+    text = psy.to_context_text
+    check("- 日内的持仓变化是主力和次主力 RB2705 两个合约加起来的（它的持仓已有主力的 40%）：两者之间的移仓抵掉了，别的月份合约没算" in text(pair),
+          "给教练的快照文字：两个合约一起算的说法")
+    check("- 日内的持仓变化是主力合约自己的：主力之外最大的月份合约持仓已有它的 40%，它的增减仓里带着移仓" in text(solo), "没给次主力的线：还是老说法")
+    check("日内的持仓变化是主力合约自己的" not in text(psy.analyze("RB0", "螺纹", q, flat, rows, tot={"next_code": "RB2705", "next_share": 0.3}, minute2=up)),
+          "一起算了就不再说「主力合约自己的」")
 
 
 def test_daily_bar_flicker() -> None:

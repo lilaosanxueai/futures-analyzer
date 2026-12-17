@@ -673,9 +673,33 @@ def _tot_series(tot, daily: list, quote) -> Optional[tuple[list, bool]]:
     return out, live
 
 
-def intraday_flow(minute: list[dict], quote: Optional[dict] = None) -> dict:
+def _minute_oi(rows: list[dict], minute2: Optional[list]) -> list:
+    """每一根分钟线上「主力 + 次主力」两个合约的持仓（没给 minute2 就是主力自己的）。次主力哪一分钟没有线，就沿用它上一根的持仓
+    （没有成交持仓不会变）；一开头就没有的，拿它第一根的持仓往前补，不然它第一根出现的时候持仓凭空多一截"""
+    if not minute2:
+        return [_f(r.get("position")) for r in rows]
+    by2 = {str(r.get("datetime") or ""): _f(r.get("position")) for r in minute2}
+    extra: list = []
+    last2, seen = None, False
+    for r in rows:
+        v = by2.get(str(r.get("datetime") or ""))
+        if v is not None:
+            last2, seen = v, True
+        extra.append(last2 if seen else None)
+    first = next((x for x in extra if x is not None), 0.0)
+    out = []
+    for r, x in zip(rows, extra):
+        p = _f(r.get("position"))
+        out.append(None if p is None else p + (x if x is not None else first))
+    return out
+
+
+def intraday_flow(minute: list[dict], quote: Optional[dict] = None, minute2: Optional[list] = None) -> dict:
     """日内量价仓结构（博弈的即时战场）：区间分位/短时动能/日内八状态/量能比。
-    quote = 这个品种的实时行情（带日期、时间、最高、最低），有就把它的最高最低并进当日区间；没有只按分钟线算"""
+    quote = 这个品种的实时行情（带日期、时间、最高、最低），有就把它的最高最低并进当日区间；没有只按分钟线算。
+    minute2 = 持仓第二大的那个月份合约的分钟线（只用到时间和持仓）：给了的话，持仓的变化按「主力 + 它」两个合约加起来算（_minute_oi）。
+    为什么：换月的时候主力往次主力移仓，只看主力自己的 15 分钟持仓会把移仓读成「减仓」——2026-12-17 拿 48 个品种最近 8 节逐分钟数过，
+    换月里的品种 25%~38% 的时刻方向和两个合约一起算的不一样（PVC 38%、铅 38%、锌 36%、焦煤 36%），离换月远的不到 4%"""
     out = {
         "day_high": None, "day_low": None, "pos_pct": None, "vwap": None, "vwap_dev": None,
         "chg5m": None, "chg15m": None, "chg30m": None, "pos_chg15": None, "pos_chg30": None,
@@ -716,9 +740,10 @@ def intraday_flow(minute: list[dict], quote: Optional[dict] = None) -> dict:
 
     out["chg5m"], out["chg15m"], out["chg30m"] = _chg(6), _chg(16), _chg(31)
 
-    pos_now = _f(rows[-1].get("position"))
-    p15 = _f(rows[-16].get("position")) if len(rows) >= 16 else None
-    p30 = _f(rows[-31].get("position")) if len(rows) >= 31 else None
+    pos = _minute_oi(rows, minute2)
+    pos_now = pos[-1]
+    p15 = pos[-16] if len(rows) >= 16 else None
+    p30 = pos[-31] if len(rows) >= 31 else None
     if pos_now is not None and p15 is not None:
         out["pos_chg15"] = round(pos_now - p15)
     if pos_now is not None and p30 is not None:
@@ -1240,7 +1265,7 @@ def _warnings(regime_key: str, ts: dict, cap: dict, intra: dict) -> list[str]:
 # ---------------------------------------------------------------- 主入口
 
 def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund: Optional[dict] = None,
-            own_daily: Optional[list] = None, tot: Optional[dict] = None) -> dict:
+            own_daily: Optional[list] = None, tot: Optional[dict] = None, minute2: Optional[list] = None) -> dict:
     """四方心理博弈全景快照（纯计算）。
     own_daily：主力合约（连续合约背后那个月份合约）自己的日线。给了且用得上，价格的读数——5 日 / 20 日涨跌、60 日分位和区间、
     20 日均线、大势偏向——按它算。新浪的连续合约每次换月都把两个合约的价差接进日线里：2026-12-13 数过 48 个品种最近 220 个交易日里的
@@ -1252,7 +1277,9 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
     换月过来那天凭空多一截，新合约的持仓刚从小变大，「持仓分位」在换月后天天是 100；2026-12-15 数过同样这 10,560 个品种·日，
     换月后 1~5 个交易日「5 日持仓」和合计平均差 34 个点、48% 增减方向相反，换月前后以外的日子也有 30% 的「5 日状态」不一样
     （12-11 的豆粕持仓分位 100，合计是 23；棉花 20 日持仓 +129%，合计是 +3.6%）。
-    两样都没有、或都用不上，照旧按连续合约算；只知道换月是哪一根的时候持仓只在那之后比（capital_flow 的 roll_bars）"""
+    两样都没有、或都用不上，照旧按连续合约算；只知道换月是哪一根的时候持仓只在那之后比（capital_flow 的 roll_bars）。
+    minute2：持仓第二大的那个月份合约的分钟线（数据层照 tot["next_code"] 去取；它的持仓不到主力的 15% 时不用取）。给了的话，日内的
+    15 分钟持仓、日内八状态按「主力 + 它」两个合约算（intraday_flow），快照带 intra_pair / second_code"""
     # 日线只到昨收：交易日里把行情照成「今天这一根」接在后面，行情阶段、资金状态跟着盘面走（换月那天不接，见 with_live_bar）
     daily, live, rolled = with_live_bar(daily, quote)
     own = _own_series(own_daily, daily, quote)
@@ -1266,7 +1293,7 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
     else:
         cap = capital_flow(daily)
     cap["total"] = tot_res is not None
-    intra = intraday_flow(minute, quote)
+    intra = intraday_flow(minute, quote, minute2)
     regime_key = _regime(ts, cap)
     play = PLAYBOOKS[regime_key]
 
@@ -1342,6 +1369,8 @@ def analyze(symbol: str, name: str, quote: dict, daily: list, minute: list, fund
         # 主力之外最大的那个月份合约，此刻的持仓是主力的几成（调用方从各月份合约的行情里算，放在 tot["next_share"]；None = 不知道）。
         # 日内的持仓变化还是主力合约自己的（分钟线只有它一个合约的），这个数大的时候它的增减仓里带着移仓
         "second_share": _f(tot.get("next_share")) if tot else None,
+        "intra_pair": bool(minute2),                 # 日内的持仓变化是「主力 + 次主力」两个合约一起算的
+        "second_code": (tot or {}).get("next_code") if minute2 else None,
         "volume": _f(quote.get("volume")),
         "time": quote.get("time", ""),
         "regime": {"key": regime_key, "label": play["label"], "desc": play["desc"]},
@@ -1403,7 +1432,10 @@ def to_context_text(snap: dict) -> str:
             f"（{intra.get('state') or '数据不足'}）；量能 {intra.get('vol_ratio') or 0}× 日内均量"
         )
         sh = s.get("second_share")
-        if sh is not None and sh >= 0.35:
+        if s.get("intra_pair") and s.get("second_code"):
+            how = f"（它的持仓已有主力的 {sh * 100:.0f}%）" if sh is not None else ""
+            lines.append(f"- 日内的持仓变化是主力和次主力 {s['second_code']} 两个合约加起来的{how}：两者之间的移仓抵掉了，别的月份合约没算")
+        elif sh is not None and sh >= 0.35:
             lines.append(f"- 日内的持仓变化是主力合约自己的：主力之外最大的月份合约持仓已有它的 {sh * 100:.0f}%，它的增减仓里带着移仓")
     oi_t = s.get("oi_chg_today")
     if oi_t is not None:

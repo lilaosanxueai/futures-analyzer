@@ -307,6 +307,7 @@
    * 行情日期比它早的合约不算：它们已经停止交易、进了交割，日线早就不出了，可行情里还挂着（2026-12-15 实测：低硫燃料油 2612、燃料油 2612
    * 的日线停在 11-30，行情里还各有 3,015 / 3,060 手持仓），算进去今天的合计就比昨天走完的合计多出这一截，读成「今日增仓」。
    * share = 持仓第二大的月份合约 ÷ 最大的那个（只有一个有持仓的合约是 null）：它大的时候主力自己的日内持仓变化里带着移仓（engine 的 second_share）。
+   * second = 持仓第二大的那个月份合约的代码（null 同上）：日内八状态、15 分钟持仓按「主力 + 它」两个合约算，app.getMinute2 照它去取分钟线。
    * 一个有持仓的合约都没有返回 null
    */
   function sumMonths(quotes, pfx, months, refDate) {
@@ -318,10 +319,11 @@
       if (!q || !(q.position > 0) || (refDate && String(q.date || "") < refDate)) continue;
       pos = (pos || 0) + q.position;
       vol = (vol || 0) + (q.volume || 0);
-      held.push(q.position);
+      held.push({ position: q.position, code: pfx + mo });
     }
-    held.sort((a, b) => b - a);
-    return pos === null ? null : { position: pos, volume: vol, share: held.length > 1 ? held[1] / held[0] : null };
+    held.sort((a, b) => b.position - a.position || (b.code < a.code ? -1 : b.code > a.code ? 1 : 0));   // 持仓一样多时代码大的在前，和电脑版一个样
+    return pos === null ? null : { position: pos, volume: vol, share: held.length > 1 ? held[1].position / held[0].position : null,
+      second: held.length > 1 ? held[1].code : null };
   }
 
   /**

@@ -72,7 +72,7 @@ async function main() {
     const own = dom ? (S.parseDaily((await get(S.KLINE_URLS[0] + S.DAY_PATH + dom + "&type=2021_04_12", false)).toString("utf8")) || []).slice(-150) : null;
     // 全品种合计：和 App 的 buildTotals / getTotals 一样——当月往前 4 个月到往后 12 个月各取一份日线，按交易日加；
     // 主力合约自己的日线没有最新那一根就不给；此刻的合计从上面那批行情里加
-    let tot = null;
+    let tot = null, minute2 = null;
     const ref = String(daily[daily.length - 1].date).slice(0, 10), parts = [];
     for (const mo of S.totalMonths(Date.now())) {
       const rows = S.parseDaily((await get(S.KLINE_URLS[0] + S.DAY_PATH + pfx + mo + "&type=2021_04_12", false)).toString("utf8"));
@@ -81,10 +81,12 @@ async function main() {
     }
     const rows = S.totalRows(parts), live = S.sumMonths(monthQuotes, pfx, months, ref);
     if (rows.length >= 61 && rows[rows.length - 1].date === ref) {
-      tot = { rows: rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null };
+      tot = { rows: rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null, next_code: live ? live.second : null };
+      // 次主力合约的分钟线：和 App 的 getMinute2 一样，次主力的持仓不到主力的 15% 不取
+      if (tot.next_code && tot.next_share >= 0.15) minute2 = S.parseMinute((await get(S.KLINE_URLS[0] + S.MIN_PATH + tot.next_code + "&type=1", false)).toString("utf8")) || null;
     }
-    inputs[sym] = { name: name, quote: quote, daily: daily, minute: minute, intl: intl, own: own, contract: dom, tot: tot };
-    const snap = E.analyze(sym, name, quote, daily, minute, own, tot);
+    inputs[sym] = { name: name, quote: quote, daily: daily, minute: minute, intl: intl, own: own, contract: dom, tot: tot, minute2: minute2 };
+    const snap = E.analyze(sym, name, quote, daily, minute, own, tot, minute2);
     snap.intl_anchor = intl;
     snap.contract = dom;
     js[sym] = { snap: snap, signal: E.signalFromSnapshot(sym, snap, rpSymbols) };

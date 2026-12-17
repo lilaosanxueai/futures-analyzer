@@ -805,7 +805,8 @@
         ${cap.factors.length ? `<ul class="plain">${cap.factors.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
       </div>`;
 
-      // 日内。分钟线只有主力合约自己的：主力之外另有一个大月份合约的时候（second_share 过 35%），它的持仓变化里带着移仓
+      // 日内。15 分钟持仓、八状态按「主力 + 持仓第二大的月份合约」两个合约算（intra_pair；次主力的持仓不到主力的 15% 时只看主力合约自己的，差不了多少）。
+      // 两个一起算的时候说一声是谁；没算上它、可它的持仓已有主力的 35%（换月里）：还是老说法，这一行带着移仓
       const it = s.intraday;
       html += `<div class="sec"><h4>日内（分钟线）</h4>
         <div class="kv">
@@ -815,9 +816,11 @@
           <span class="k">15 分钟持仓</span><span>${it.pos_chg15 === null ? "—" : (it.pos_chg15 > 0 ? "+" : "") + esc(num(it.pos_chg15)) + " 手（" + esc(it.state || "—") + "）"}</span>
           <span class="k">量能</span><span>${it.vol_ratio === null ? "—" : esc(num(it.vol_ratio)) + "× 日内均量"} · 连续 ${Math.abs(it.streak || 0)} 根${it.streak >= 0 ? "阳" : "阴"}线</span>
         </div>
-        ${s.second_share !== null && s.second_share !== undefined && s.second_share >= 0.35
-          ? `<div class="muted small">主力之外最大的月份合约，持仓已有主力的 ${Math.round(s.second_share * 100)}%——日内这一行的持仓变化是主力合约自己的，带着移仓。</div>`
-          : ""}
+        ${s.intra_pair && s.second_code
+          ? `<div class="muted small">15 分钟持仓是主力和次主力 ${esc(s.second_code)} 两个合约的持仓加起来的${s.second_share !== null && s.second_share !== undefined ? "（次主力的持仓已有主力的 " + Math.round(s.second_share * 100) + "%）" : ""}：两者之间的移仓抵掉了，别的月份合约没算。</div>`
+          : s.second_share !== null && s.second_share !== undefined && s.second_share >= 0.35
+            ? `<div class="muted small">主力之外最大的月份合约，持仓已有主力的 ${Math.round(s.second_share * 100)}%——日内这一行的持仓变化是主力合约自己的，带着移仓。</div>`
+            : ""}
         ${it.rhythm && it.rhythm.label ? `<div class="muted small">${esc(it.rhythm.label)}</div>` : ""}
         ${it.pattern ? `<div class="warnline"><b>${esc(it.pattern.tag)}</b>：${esc(it.pattern.evidence)}<div class="muted small">→ ${esc(it.pattern.action)}</div></div>` : ""}
       </div>`;

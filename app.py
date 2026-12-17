@@ -3864,6 +3864,7 @@ _DOM_TTL = 1800.0
 _dom_cache: dict[str, tuple[float, str]] = {}
 _CFFEX_PREFIX = {"IF", "IH", "IC", "IM", "T", "TF", "TS", "TL"}
 _MQ_TTL = 60.0                     # 各月份合约行情的保质期：全品种此刻的持仓跟着盘面走（_variety_total）；认主力合约那份结论照旧放半小时
+_SECOND_MIN_SHARE = 0.15           # 持仓第二大的月份合约，持仓不到主力的这么多就不看它：日内八状态只看主力合约自己的也差不了多少（psych_snapshot）
 _mq_cache: dict[str, tuple[float, dict]] = {}
 _total_cache: dict[str, tuple[str, float, list]] = {}    # pfx → (ref, 做的时刻, rows)，见 _variety_total
 
@@ -4051,20 +4052,21 @@ async def _variety_total(symbol: str, daily: list) -> Optional[dict]:
         if rows is None:
             return None
         _total_cache[pfx] = (ref, loop_now, rows)
-    position = volume = share = None
+    position = volume = share = second = None
     pos = vol = 0.0
     held: list = []
     for code, (v, h, d) in (await _month_quotes(pfx)).items():
         if code != f"{pfx}0" and h > 0 and str(d)[:10] >= ref:
             pos += h
             vol += v
-            held.append(h)
+            held.append((h, code))
     if pos > 0:
         position, volume = pos, vol
         held.sort(reverse=True)
         if len(held) > 1:
-            share = held[1] / held[0]      # 持仓第二大的月份合约 ÷ 最大的那个：它大的时候主力自己的日内持仓变化里带着移仓
-    return {"rows": rows, "position": position, "volume": volume, "next_share": share}
+            share = held[1][0] / held[0][0]      # 持仓第二大的月份合约 ÷ 最大的那个：它大的时候主力自己的日内持仓变化里带着移仓
+            second = held[1][1]                  # 它自己是谁：日内八状态、15 分钟持仓按「主力 + 它」两个合约算（psych_snapshot）
+    return {"rows": rows, "position": position, "volume": volume, "next_share": share, "next_code": second}
 
 
 def _parse_hf(fields: list) -> dict:
@@ -5628,7 +5630,15 @@ async def psych_snapshot(symbol: str, force: bool = False) -> dict:
             tot = await _variety_total(symbol, daily)
         except Exception:
             tot = None
-    snap = psy.analyze(symbol, name, quote, daily, minute, fund=fund, own_daily=own, tot=tot)
+    # 持仓第二大的那个月份合约的分钟线：日内的八状态、15 分钟持仓按「主力 + 它」两个合约算（psychology.analyze 的 minute2）——
+    # 换月的时候主力往次主力移仓，只看主力自己的会把移仓读成「减仓」。取不到当没有，引擎照旧只看主力合约自己的
+    minute2 = None
+    if minute and tot and tot.get("next_code") and (tot.get("next_share") or 0) >= _SECOND_MIN_SHARE:
+        try:
+            minute2 = await get_minute(tot["next_code"], "1")
+        except Exception:
+            minute2 = None
+    snap = psy.analyze(symbol, name, quote, daily, minute, fund=fund, own_daily=own, tot=tot, minute2=minute2)
     snap["contract"] = dom if own else None
     snap["fundamentals"] = fund
     try:

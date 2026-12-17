@@ -76,6 +76,7 @@
     kFail: null,                        // K 线最近一次拿不到 { ts, why }｜null（拿到了就清掉）：旧的分析、补不成的补查，都靠它说出来
     snaps: {}, snapErr: {}, snapFail: {}, busy: {},   // snaps: sym → { snap, sig, daily, ts }；snapFail: sym → 上次算失败的时刻
     min: {},                               // sym → { rows, ts }
+    min2: {},                              // sym → { code, rows, ts }：持仓第二大的那个月份合约的分钟线（日内八状态、15 分钟持仓按「主力 + 它」两个合约算）；只在这份内存里
     daily: LS.get("szd.daily", {}) || {},  // sym → { rows, ts }（落到本地，下次启动先用旧的）
     own: {},                               // sym → { code, rows, ts }：主力合约（连续合约背后那个月份合约）自己的日线，只在这份内存里
     dom: (LS.get("szd.dom", null) || {}).dom || {},   // sym → 主力合约的代码（认不出来是 null）；跨启动记着，休市时半小时后重认
@@ -424,7 +425,7 @@
       const built = fresh ? mem : st.domQ[sym] ? await buildTotals(sym, ref, daily) : null;
       if (!built) return null;
       const live = st.domQ[sym] ? S.sumMonths(st.domQ[sym], pfxOf(sym), S.candidateMonths(Date.now()), ref) : null;
-      return { rows: built.rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null };
+      return { rows: built.rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null, next_code: live ? live.second : null };
     } catch (e) {
       return null;
     }
@@ -439,6 +440,30 @@
     if (!rows) throw new Error("分钟线解析失败");
     st.min[sym] = { ts: now, rows: rows };
     return rows;
+  }
+
+  const SECOND_MIN_SHARE = 0.15;     // 持仓第二大的月份合约，持仓不到主力的这么多就不看它：只看主力合约自己的也差不了多少（2026-12-17 回放：15%~35% 的品种 4% 的时刻八状态不一样，不到 15% 的没数）
+
+  /**
+   * 持仓第二大的那个月份合约的分钟线（engine.analyze 的 minute2）：日内的八状态、15 分钟持仓按「主力 + 它」两个合约算——
+   * 换月的时候主力往次主力移仓，只看主力自己的 15 分钟持仓会把移仓读成「减仓」（2026-12-17 拿 48 个品种最近 8 节逐分钟数过：换月里的品种
+   * 25%~38% 的时刻方向和两个合约一起算的不一样，离换月远的不到 4%）。
+   * tot = getTotals 给的（next_code 是谁、next_share 有多大）；不到 SECOND_MIN_SHARE 不取，省一份分钟线。保鲜规矩和分钟线一样，换了合约就重取。
+   * 拿不到返回 null，引擎照旧只看主力合约自己的；永远不抛
+   */
+  async function getMinute2(sym, tot, force) {
+    const code = tot && tot.next_code;
+    if (!code || !(tot.next_share >= SECOND_MIN_SHARE)) return null;
+    try {
+      const now = Date.now(), state = sessionOf(sym, now), m = st.min2[sym];
+      if (!force && m && m.code === code && m.rows && !S.cacheStale("minute", state, m.ts, lastTradeMs(sym), now)) return m.rows;
+      const rows = S.parseMinute(await klineText(S.MIN_PATH + code + "&type=1"));
+      if (!rows) throw new Error("分钟线解析失败");
+      st.min2[sym] = { ts: now, code: code, rows: rows };
+      return rows;
+    } catch (e) {
+      return null;
+    }
   }
 
   let intlReq = null;   // 正在路上的外盘请求。启动、后台补算都是几个品种同时算，主循环也要——并发的共用这一个，别各拉一遍（2026-12-07 实测启动时同一个请求发了 3 次）
@@ -468,7 +493,7 @@
       const dailyReq = getDaily(sym, force);          // 日线只拉一次：快照和全品种合计（看它最后一根的日期）共用
       const results = await Promise.all([dailyReq, getMinute(sym), getIntl(), getOwnDaily(sym, force), getTotals(sym, force, dailyReq)]);
       const name = quote.name || st.data.prefix_cn[pfxOf(sym)] || sym;
-      const snap = E.analyze(sym, name, quote, results[0], results[1], results[3] ? results[3].rows : null, results[4]);
+      const snap = E.analyze(sym, name, quote, results[0], results[1], results[3] ? results[3].rows : null, results[4], await getMinute2(sym, results[4], force));
       snap.contract = results[3] ? results[3].code : null;   // 价格读数按它的日线算（snap.price_own 说明用上了没有）
       snap.intl_anchor = results[2];
       const sig = E.signalFromSnapshot(sym, snap, st.redline && st.redline.symbols);
