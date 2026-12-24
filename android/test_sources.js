@@ -453,5 +453,34 @@ const [NEW, OLD] = S.KLINE_URLS;
   }
   ok("日线摇摆：见过的一根不丢；合计的最后一根——还在交易的合约都有今天这一根才要，停了的、刚上市的、没法判的不算");
 
+  // ---- 收盘后「今天这一根」出来了、全品种合计还没到齐：接着用上一版合计，日线（和主力合约自己的）截到它的最后一根（sources.holdDaily）
+  {
+    const days = [];
+    for (let d = new Date(Date.UTC(2026, 11, 21)); days.length < 130; d.setUTCDate(d.getUTCDate() - 1)) {   // 130 个交易日，最后一个是周一 12-21
+      const wd = d.getUTCDay();
+      if (wd !== 0 && wd !== 6) days.unshift(d.toISOString().slice(0, 10));
+    }
+    const bar = date => ({ date, open: 1, high: 1, low: 1, close: 1, hold: 1, volume: 1 });
+    const daily = days.map(bar), own = days.map(bar), REF = days[days.length - 2];        // 上一版合计的最后一根：周五 12-18
+    const close = { date: "2026-12-21", time: "15:00:00" };
+    const held = S.holdDaily("MA", "closed", close, daily, own, REF, "2026-12-21");
+    assert.deepStrictEqual([held.daily.length, held.daily[held.daily.length - 1].date, held.own.length, held.own === held.daily], [129, "2026-12-18", 129, false]);
+    assert.deepStrictEqual(S.holdDaily("MA", "closing", close, daily, own, REF, "2026-12-21").daily.length, 129);        // 刚收市那 5 分钟里也一样
+    assert.strictEqual(S.holdDaily("MA", "closed", close, daily, own.slice(-20), REF, "2026-12-21").own, null);        // 主力合约自己的日线截完不到 25 根：不给
+    assert.deepStrictEqual([
+      S.holdDaily("MA", "live", close, daily, own, REF, "2026-12-21"),                                    // 还在交易：没有走完的「今天这一根」可藏
+      S.holdDaily("MA", "live", { date: "2026-12-21", time: "21:30:00" }, daily, own, REF, "2026-12-22"),   // 夜盘开下来了：行情照成夜盘这一根接在后面，不藏
+      S.holdDaily("MA", "closed", { date: "2026-12-21", time: "23:00:03" }, daily, own, REF, "2026-12-22"), // 夜盘收了、还没过半夜：日历日还是当天，可行情属于下一个交易日，要藏的不是它那一根
+      S.holdDaily("MA", "closed", { date: "2026-12-22", time: "08:50:00" }, daily, own, REF, "2026-12-22"), // 隔了一夜才打开：要藏的那一根不是行情所在交易日的
+      S.holdDaily("MA", "closed", close, daily.slice(1).concat([bar("2026-12-22"), bar("2026-12-23")]), own, REF, "2026-12-21"),   // 好几天没开 App：多出来好几根，得重做合计
+      S.holdDaily("MA", "closed", close, daily.slice(0, -1), own, REF, "2026-12-21"),                      // 日线最后一根就是上一版合计的最后一根：没什么可藏
+      S.holdDaily("MA", "closed", close, daily.slice(-60), own.slice(-60), REF, "2026-12-21"),            // 截完不够 61 根
+      S.holdDaily("MA", "closed", close, daily, own, null, "2026-12-21"), S.holdDaily("MA", "closed", close, daily, own, "", "2026-12-21"),   // 没说藏到哪一天
+      S.holdDaily("MA", "closed", close, daily, own, REF, null), S.holdDaily("MA", "closed", close, daily, own, REF, ""),               // 没给行情所在的交易日：不藏（别退回按日历日比）
+      S.holdDaily("MA", "closed", close, null, own, REF, "2026-12-21"), S.holdDaily("MA", "closed", null, daily, own, REF, "2026-12-21"),
+    ], [null, null, null, null, null, null, null, null, null, null, null, null, null]);
+  }
+  ok("合计没到齐时接着用上一版：日线、主力合约自己的日线截到上一版合计的最后一根；还在交易、夜盘的行情（开着、刚收）、隔夜、多出好几根、不够长、没给交易日、没给：都不藏");
+
   console.log("\n行情源纯函数全部通过（" + n + " 组）");
 })().catch(e => { console.error(e); process.exit(1); });

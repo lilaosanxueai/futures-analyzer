@@ -203,7 +203,7 @@ ${(() => {
             rows.push('<div class="kv"><span class="k">⚠ 价仓背离</span><span class="v" style="color:var(--up)">今日跌 ' + fmtPct(chg) + ' 但席位净变化为正——或为散户踩踏，警惕诱空洗盘</span></div>');
           }
         }
-        return '<div class="card" id="seatCard"><div class="card-head"><h2>🏛 主力席位 <span class="muted small">前 20 会员持仓 · 主力账户的脚印</span></h2></div>' +
+        return '<div class="card" id="seatCard"><div class="card-head"><h2>🏛 主力席位 <span class="muted small">前 20 会员持仓 · 只看不投票（2026-12 拿 46 个品种 5,464 个品种·日回测，没有可测的预测力）</span></h2></div>' +
           '<div class="kv-list" style="padding:8px 14px">' + rows.join("") + "</div></div>";
       })()}
 ${(() => {

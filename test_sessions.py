@@ -1069,6 +1069,10 @@ def test_variety_total() -> None:
         months["LU2706"] = [bar(x) for x in days[:-1]]            # 2706 重取了还是没有
         rushed.clear()
         check(asyncio.run(sum_with(alive)) is None and rushed == ["LU2706"], f"重取了还没有：不拿缺着的数当合计：{rushed}")
+        months["LU2705"] = [bar(x) for x in days[:-1]]            # 两个都缺：每个都催一遍——以前碰到第一个缺的就回头，排在它后面的合约永远轮不到重取
+        rushed.clear()
+        check(asyncio.run(sum_with(alive)) is None and rushed == ["LU2705", "LU2706"], f"缺着的合约每个都催一遍（2705 催到了、2706 没有）：{rushed}")
+        months["LU2705"] = [bar(x) for x in days]
         check(asyncio.run(sum_with(dict(alive, LU2706=(1, 5.0, "2026-12-10")))) is not None, "它的行情是几天前的（停止交易了）：不算它")
         thin = dict(alive)
         thin.pop("LU2706")
@@ -1218,6 +1222,269 @@ def test_daily_bar_flicker() -> None:
     check(not app._lacks_ref(lag, ref, prev, dict(quotes, LU2701=(1, 5.0, "2026-12-15")), "LU2701"), "行情日期比 ref 早：停止交易了，不算它")
     check(app._lacks_ref(lag, ref, prev, dict(quotes, LU2701=(1, 5.0, "2026-12-17 01:00:00")), "LU2701"), "跨零点的凌晨：行情日期照样不比 ref 早")
     check(not app._lacks_ref(lag, ref, prev, {}, "LU2701") and not app._lacks_ref(lag, "2026-12-16", "", quotes, "LU2701"), "行情那批是空的、没给前一天：不下结论")
+
+
+def test_refetch_really_fetches() -> None:
+    """「马上重取一次」要真的发请求：只把网络层换掉（app.call_ak），get_daily 走真缓存。
+    2026-12-21 才发现：收盘后存进去的保鲜期是 30 分钟，以前拿 max_age=60 去调 get_daily——它认的是存进去的那个——一个请求都没发，
+    拿回来的还是旧的那一份；各月份合约只能等自己的保鲜期到了才更新，这半小时里全品种合计做不成、读数掉回主连的口径。
+    以前的单测把 get_daily 整个换成假函数，没过真缓存层，没看出来"""
+    import app
+    import pandas as pd
+
+    df = lambda *ds: pd.DataFrame([{"date": d, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "hold": 10.0, "volume": 5.0} for d in ds])
+    serving, calls = {"today": False}, []
+
+    async def fake_call_ak(fn, **kw):
+        calls.append(kw.get("symbol"))
+        return df("2026-12-15", "2026-12-18", *(["2026-12-21"] if serving["today"] else []))
+
+    saved = (app.call_ak, dict(app._daily_cache), dict(app._urgent_at))
+    app.call_ak, app._daily_cache, app._urgent_at = fake_call_ak, {}, {}
+    ref, prev, code = "2026-12-21", "2026-12-18", "MA2705"
+    alive = {code: (300, 31064.0, "2026-12-21")}
+
+    async def run():
+        await app.get_daily(code, max_age=1800.0)                 # 收盘后取过一次：那时今天这一根还没出
+        now = asyncio.get_event_loop().time()
+        app._daily_cache[code] = (now - 120.0, app._daily_cache[code][1], app._daily_cache[code][2])
+        serving["today"] = True                                     # 新浪这边今天这一根出来了
+        n0 = len(calls)
+        plain = await app._month_daily(code, ref)
+        check(plain[-1]["date"] == "2026-12-18" and len(calls) == n0, "平时取：保鲜期内不重取，还是旧的那份")
+        check(app._lacks_ref(plain, ref, prev, alive, code), "它还缺着今天这一根")
+        rushed = await app._month_daily(code, ref, True)
+        check(rushed[-1]["date"] == "2026-12-21" and len(calls) == n0 + 1, f"紧急重取：真发出去 1 个请求，拿到今天这一根（发出去 {len(calls) - n0} 个）")
+        again = await app._month_daily(code, ref, True)
+        check(again[-1]["date"] == "2026-12-21" and len(calls) == n0 + 1, "一分钟内再催：不重复发")
+        check(not app._lacks_ref(again, ref, prev, alive, code), "不缺了")
+        # 新浪那一头又把它收回去（各节点不同步）：缓存里见过的一根不丢，不用再催
+        serving["today"] = False
+        app._urgent_at.clear()
+        n1 = len(calls)
+        kept = await app._month_daily(code, ref, True)
+        check(kept[-1]["date"] == "2026-12-21" and len(calls) == n1 + 1, "新浪没给了、重取之后：见过的一根还在（_merge_daily）")
+        # 缓存里那一根还没出、新浪也还没给：催了发出去请求，拿回来的还没有
+        app._daily_cache[code] = (now - 120.0, [r for r in plain], 1800.0)
+        app._urgent_at.clear()
+        n2 = len(calls)
+        still = await app._month_daily(code, ref, True)
+        check(still[-1]["date"] == "2026-12-18" and len(calls) == n2 + 1 and app._lacks_ref(still, ref, prev, alive, code),
+              "新浪还没给：催了发出去 1 个请求，拿回来的还没有今天这一根——合计照旧不做")
+
+    try:
+        asyncio.run(run())
+    finally:
+        app.call_ak, app._daily_cache, app._urgent_at = saved
+
+
+def test_hold_today_bar() -> None:
+    """收盘后「今天这一根」出来了、各月份合约的日线还没到齐：当它还没出来（_hold_today_bar）——日线只取到上一版合计的最后一根，
+    合计用那一版，行情照成今天这一根接在后面（和盘中一个算法）。不这么做的话读数掉回主连的口径（持仓分位、5 日持仓、资金状态全变），
+    等各月份合约到齐了再跳回来"""
+    import app
+    from datetime import date, timedelta
+
+    end = date(2026, 12, 21)
+    days, cur = [], end                                                  # 往回数 130 个交易日（跳过周六周日），升序，最后一个是 12-21
+    while len(days) < 130:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.reverse()
+    bar = lambda d, hold: {"date": d, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "hold": hold, "volume": 5.0, "settle": 99.5}
+    daily = [bar(d, 1000 - 5 * i) for i, d in enumerate(days)]                             # 主连的持仓在减
+    own = [bar(d, 700 - i) for i, d in enumerate(days)]
+    prev_rows = [{"date": d, "hold": 20000 + 40 * i, "volume": 150.0} for i, d in enumerate(days[:-1])]   # 全品种的持仓在增
+    close_quote = {"date": "2026-12-21", "time": "15:00:00", "last": 100.0, "prev_settle": 99.5, "position": 25200.0, "volume": 0.0}
+    night_quote = dict(close_quote, time="21:30:00")                                       # 夜盘开下来了：行情的交易日是 12-22
+
+    async def never(pfx, ref, prev=None, quotes=None):
+        raise AssertionError("上一版合计还在保鲜期内，不该重做")
+
+    async def rebuild(pfx, ref, prev=None, quotes=None):
+        asked.append(ref)
+        return prev_rows
+
+    async def fake_quotes(pfx: str):
+        return {"LU2702": (5000, 25200.0, "2026-12-21")}
+
+    asked = []
+    saved = (app._total_cache, app._sum_months, app._month_quotes)
+    app._sum_months, app._month_quotes = never, fake_quotes
+    try:
+        app._total_cache = {}
+        check(asyncio.run(app._hold_today_bar("LU0", close_quote, daily, own)) == (daily, own, None), "刚启动、没有上一版合计：原样")
+        app._total_cache = {"LU": ("2026-12-18", time.monotonic() - 10.0, prev_rows)}
+        check(asyncio.run(app._hold_today_bar("LU0", night_quote, daily, own)) == (daily, own, None), "行情已经是别的交易日了（夜盘开下来了）：不管")
+        check(asyncio.run(app._hold_today_bar("LU0", close_quote, daily[:-1], own)) == (daily[:-1], own, None), "日线没有比上一版合计更新的一根：不是这个毛病")
+        cut, own_cut, tot = asyncio.run(app._hold_today_bar("LU0", close_quote, daily, own))
+        check(cut == daily[:-1] and own_cut == own[:-1] and tot["rows"] == prev_rows and (tot["position"], tot["volume"]) == (25200.0, 5000.0),
+              f"日线、主力合约自己的日线都只取到上一版合计的最后一根（{cut[-1]['date']}），合计用那一版，此刻的持仓照今天的行情加：{tot['position'] if tot else None}")
+        app._sum_months = rebuild
+        app._total_cache = {"LU": ("2026-12-18", time.monotonic() - 7200.0, prev_rows)}
+        cut2, _, tot2 = asyncio.run(app._hold_today_bar("LU0", close_quote, daily, own))
+        check(cut2 == daily[:-1] and tot2["rows"] == prev_rows and asked == ["2026-12-18"], f"上一版合计过了保鲜期：按它那一根重做一遍（不是按今天的）：{asked}")
+        new = psy.analyze("LU0", "低硫燃料油", close_quote, cut, [], own_daily=own_cut, tot=tot)
+        old = psy.analyze("LU0", "低硫燃料油", close_quote, daily, [])                         # 以前的做法：合计做不成 → 按主连算
+        pre = psy.analyze("LU0", "低硫燃料油", dict(close_quote, time="14:59:00"), daily[:-1], [], own_daily=own[:-1], tot=tot)
+        check(new["capital"]["total"] and not old["capital"]["total"], "新做法还按全品种合计算；以前掉回主连的持仓")
+        check("增仓" in new["capital"]["state5"] and "减仓" in old["capital"]["state5"],
+              f"同一根收盘：新做法 {new['capital']['state5']}（全品种在增仓），以前 {old['capital']['state5']}（只有一个合约的持仓在减）")
+        check(new["capital"] == pre["capital"] and new["regime"] == pre["regime"] and new["trend"] == pre["trend"],
+              "和收盘前最后一刻（今天这一根还没出来）的读数一模一样：收盘后不跳")
+    finally:
+        app._total_cache, app._sum_months, app._month_quotes = saved
+
+
+def test_signal_sync_with_phone() -> None:
+    """电脑版的方向研判和手机版（engine.signalFromSnapshot）是同一套票：资金、阶段、外盘、陷阱。
+    2026-12-18 凌晨拿 16 个品种逐项对账，数据层、引擎两边一致，差的就两样：
+      · 席位那一票——手机版没这个数据源从来不投；电脑版投着，16 个品种里 4 个方向被它翻转。回测没有可测的预测力，拿掉了；
+      · 外盘那一票——电脑版读 snap["intl_anchor"]，可没有谁往快照上挂，从来没投过。现在 psych_snapshot 挂了。
+    顺带：名称用行情里的品种名（和手机版一个样），不再等目录接口；长期证据里的「5日持仓」读的字段从来没有过，删了"""
+    import app
+
+    base = {"name": "豆粕", "capital": {"state5": "减仓下行"}, "regime": {"key": "区间震荡", "label": "区间震荡（方向不明）"},
+            "trend": {"pct60": 50, "chg20": 0}, "parties": {"retail": {"trap_risk": 30}}, "fundamentals": {}, "seats": {}}
+    a = app._signal_from_snapshot("M0", base, None)
+    seats = {"net_chg": -12847, "bias": "空头席位增仓占优", "long_total": 1.0, "short_total": 2.0}
+    b = app._signal_from_snapshot("M0", dict(base, seats=seats), None)
+    check(a == b and b["direction"] == "watch" and b["confidence"] == 0, f"席位净变化再大也不投票（2026-12-18 对账那天的豆粕：手机版观望 0、电脑版做空 76）：{b['direction']}{b['confidence']} {b['evidence']}")
+    c = app._signal_from_snapshot("M0", dict(base, trend={"pct60": 50, "chg20": 0, "oi_chg5d": 12.5}), None)
+    check(c["timeframes"]["long"]["evidence"] == "供需数据不足", "长期证据里不再有读不到的「5日持仓」")
+    f = app._signal_from_snapshot("M0", dict(base, fundamentals={"inv_chg2w_pct": 44.7, "basis": -346, "basis_pct": -10.8}), None)
+    check(f["timeframes"]["long"]["evidence"] == "仓单两周+44.7%；基差-346（-10.8%）", f"仓单、基差只留文字（手机版没这个数据，写「供需数据不足」）：{f['timeframes']['long']['evidence']}")
+    g = app._signal_from_snapshot("AU0", dict(base, intl_anchor=[{"name": "美元指数", "chg_pct": -0.39}, {"name": "COMEX 黄金", "chg_pct": 1.63}]), None)
+    check("COMEX 黄金 +1.63%" in g["evidence"], f"快照上挂了外盘锚，黄金就投外盘这一票：{g['evidence']}")
+
+    # psych_snapshot 的接线：只把取数的函数换成假的
+    from datetime import date, timedelta
+    end = date(2026, 12, 18)
+    days, cur = [], end
+    while len(days) < 130:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.reverse()
+    daily = [{"date": d, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "hold": 1000.0 + 10 * i, "volume": 100.0, "settle": 100.0} for i, d in enumerate(days)]
+    quote = {"symbol": "AU0", "name": "黄金", "last": 796.5, "position": 170562.0, "volume": 120000.0, "date": "2026-12-18", "time": "02:30:00", "prev_settle": 790.0}
+    intl_calls = []
+
+    async def fake_quote(s):
+        return dict(quote, name="螺纹钢") if s == "RB0" else dict(quote)
+
+    async def fake_daily(code, max_age=60.0, probe=False, force=False):
+        return daily
+
+    async def fake_minute(code, period="1"):
+        return []
+
+    async def fake_fund(s):
+        return {}
+
+    async def fake_dom(s):
+        return None
+
+    async def fake_total(s, d):
+        return None
+
+    async def fake_seats(s):
+        return dict(seats)
+
+    async def fake_intl(force=False):
+        intl_calls.append(1)
+        return [{"name": "COMEX 黄金", "chg_pct": 1.63}]
+
+    async def no_directory(**kw):
+        raise AssertionError("算快照不该再等目录接口")
+
+    names = ("fetch_quote", "get_daily", "get_minute", "_variety_fundamentals", "_dominant_contract", "_variety_total", "_seat_data", "fetch_intl", "get_directory")
+    saved = {n: getattr(app, n) for n in names}
+    cache = dict(app._psych_cache)
+    for n, fn in (("fetch_quote", fake_quote), ("get_daily", fake_daily), ("get_minute", fake_minute), ("_variety_fundamentals", fake_fund),
+                  ("_dominant_contract", fake_dom), ("_variety_total", fake_total), ("_seat_data", fake_seats), ("fetch_intl", fake_intl), ("get_directory", no_directory)):
+        setattr(app, n, fn)
+    app._total_cache = {}
+    try:
+        for sym in ("AU0", "RB0"):
+            app._psych_cache.pop(sym, None)
+        snap = asyncio.run(app.psych_snapshot("AU0", force=True))
+        sig = app._signal_from_snapshot("AU0", snap, None)
+        check(snap["name"] == "黄金" and snap["intl_anchor"] == [{"name": "COMEX 黄金", "chg_pct": 1.63}] and len(intl_calls) == 1,
+              f"黄金：名称用行情里的品种名，快照上挂了外盘锚：{snap['name']} / {snap.get('intl_anchor')}")
+        check("COMEX 黄金 +1.63%" in sig["evidence"] and not any("席位" in x for x in sig["evidence"]), f"走完 psych_snapshot 的方向研判：{sig['evidence']}")
+        snap2 = asyncio.run(app.psych_snapshot("RB0", force=True))
+        check(snap2["name"] == "螺纹钢", f"螺纹钢的快照叫螺纹钢：{snap2['name']}")
+        check("intl_anchor" not in snap2 and len(intl_calls) == 1, f"用不上外盘的品种不取外盘（外盘一共取了 {len(intl_calls)} 次）")
+    finally:
+        for n, fn in saved.items():
+            setattr(app, n, fn)
+        app._psych_cache.clear()
+        app._psych_cache.update(cache)
+
+
+def test_ipv4_first() -> None:
+    """连新浪优先走 IPv4。这台机器上新浪行情的 IPv6 路由时好时坏（2026-12-21 晚实测：只走 IPv6 四次里两次超时，只走 IPv4 每次 0.2 秒；
+    开机后头几分钟一份快照算了 45~130 秒，各月份合约的行情拿不到，读数掉回主连的口径）"""
+    import socket
+    import app
+
+    fams = [a[0] for a in socket.getaddrinfo("localhost", 80, type=socket.SOCK_STREAM)]
+    both = socket.AF_INET in fams and socket.AF_INET6 in fams
+    check((fams.index(socket.AF_INET) < fams.index(socket.AF_INET6)) if both else True,
+          f"IPv4、IPv6 都解析得出来的时候 IPv4 排在前面（localhost：{[f.name for f in fams]}）")
+    check(socket.getaddrinfo is app._getaddrinfo_ipv4_first and app._getaddrinfo_ipv4_first("127.0.0.1", 80, type=socket.SOCK_STREAM)[0][4][0] == "127.0.0.1",
+          "app 一导入就把系统的 getaddrinfo 换成了 IPv4 优先的那个，只有 IPv4 的地址照常解析")
+    pool = app._hq_client()._transport._pool
+    check(pool._local_address == "0.0.0.0", "新浪行情的客户端本地地址绑 0.0.0.0（httpx 底下不按解析顺序来，绑它才是真的只走 IPv4）")
+
+
+def test_replay_oi_by_total() -> None:
+    """逐笔回放的「5 日资金状态」里的持仓按全品种合计算（_daily_bars_for(totals=True)，只有合计取得到的那些天）。
+    2026-12-21 拿 9 月以来的 106 笔成交数过：35 笔（33%）的 5 日资金状态不一样，全是增减方向反过来的。闸门回测、模拟回测要整段同一个口径，还按主连"""
+    import app
+    import re
+    from datetime import date, timedelta
+
+    end = date(2026, 12, 21)
+    days, cur = [], end
+    while len(days) < 130:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.reverse()
+    bar = lambda d, close, hold: {"date": d, "open": close, "high": close + 5, "low": close - 5, "close": close, "hold": hold, "volume": 100.0}
+    daily = [bar(d, 3000.0 + i, 100000.0 - 400.0 * i) for i, d in enumerate(days)]                 # 主连的持仓在减
+    tot_rows = [{"date": d, "hold": 500000.0 + 3000.0 * i, "volume": 1.0} for i, d in enumerate(days) if i >= 60]   # 合计只有最近 70 根、在增
+
+    async def fake_daily(code, max_age=60.0, probe=False, force=False):
+        return daily
+
+    async def fake_total(sym, rows):
+        return {"rows": tot_rows, "position": None, "volume": None, "next_share": None, "next_code": None}
+
+    async def broken(sym, rows):
+        raise OSError("断网")
+
+    saved = (app.get_daily, app._variety_total)
+    app.get_daily, app._variety_total = fake_daily, fake_total
+    try:
+        plain = asyncio.run(app._daily_bars_for("MA0"))
+        mixed = asyncio.run(app._daily_bars_for("MA0", totals=True))
+        check(plain[-1]["oi"] == 100000.0 - 400.0 * 129 and mixed[-1]["oi"] == 500000.0 + 3000.0 * 129, "默认还是主连的持仓；要合计的就换成合计的")
+        check(mixed[60]["oi"] == 500000.0 + 3000.0 * 60 and mixed[59]["oi"] == 100000.0 - 400.0 * 59 and len(mixed) == len(plain)
+              and [b["close"] for b in mixed] == [b["close"] for b in plain], "合计取得到的那 70 根换，更早的还是主连的；根数、收盘价不动")
+        app._variety_total = broken
+        check(asyncio.run(app._daily_bars_for("MA0", totals=True)) == plain, "合计取不到：原样")
+        app._variety_total = fake_total
+        at = lambda hm: int(datetime.combine(date.fromisoformat(days[-3]), datetime.strptime(hm, "%H:%M").time()).timestamp() * 1000)
+        trade = {"ts": at("10:30"), "closed_ts": at("14:00"), "entry": daily[-3]["close"], "exit": daily[-3]["close"] + 3, "direction": "long", "symbol": "MA0"}
+        old, _ = app._replay_tag(trade, plain)
+        new, _ = app._replay_tag(trade, mixed)
+        check("5日减仓" in old and "5日增仓" in new, f"同一笔成交：按主连是减仓、按全品种合计是在增仓——{re.search('5日.+? 当日', old).group(0) if old else ''} 对 {re.search('5日.+? 当日', new).group(0) if new else ''}")
+    finally:
+        app.get_daily, app._variety_total = saved
 
 
 def main() -> int:

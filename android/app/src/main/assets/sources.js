@@ -259,6 +259,26 @@
     return RETRY[state || "closed"][hadSnap ? 0 : 1];
   }
 
+  /**
+   * 收盘后「今天这一根」出来了、全品种合计还没到齐（getTotals 给的 tot 带 hold_ref = 上一版合计的最后一根是哪天）：把这一根先当没出来——
+   * 日线、主力合约自己的日线只取到 hold_ref，合计接着用上一版，行情照成今天这一根接在后面（engine.withLiveBar，和盘中一个算法）。
+   * 不这么做的话读数会掉回主连的口径——持仓分位、5 日持仓、资金状态全换成只有一个合约的——等各月份合约的日线到齐了再跳回来
+   * （那一根出来之后还要摇摆近一个小时，见 mergeDaily）。
+   * 只在「藏起来的正好是行情所在交易日这一根（quoteDay）、而且这一节已经收了」的时候这么做（dayBarDue）：日线比上一版合计多出好几根的
+   * （好几天没开 App）、行情是夜盘的（开下来了、收了都一样——夜盘的行情属于下一个交易日，要藏的不是它那一根）、藏不了（截完不够 61 根）的，
+   * 都返回 null，调用方照旧（合计也不给，按主连算）。quoteDay 得是行情所在的交易日（engine.tradingDayOf），不是行情里的日历日：
+   * 甲醇 23:00 收市、半夜之前行情的日历日还是当天，按日历日比会把今天这一根藏起来、把夜盘的行情接在上一根后面，中间少一节
+   */
+  function holdDaily(prefix, state, quote, daily, ownRows, holdRef, quoteDay) {
+    if (!holdRef || !quoteDay || !daily || !daily.length || !quote || !quote.date) return null;
+    const day = r => String(r.date).slice(0, 10), today = String(quoteDay);
+    if (!daily.every(r => day(r) <= holdRef || day(r) === today)) return null;
+    const cut = daily.filter(r => day(r) <= holdRef);
+    if (cut.length === daily.length || cut.length < 61 || !dayBarDue(prefix, state, quote, cut)) return null;
+    const own = ownRows && ownRows.length ? ownRows.filter(r => day(r) <= holdRef) : null;
+    return { daily: cut, own: own && own.length >= 25 ? own : null };
+  }
+
   /** 刚开盘这几分钟不下「没开盘」的结论：行情慢半拍很正常 */
   const OPEN_GRACE_MS = 5 * 60000;
 
@@ -541,6 +561,7 @@
     dayBarDue: dayBarDue,
     cacheStale: cacheStale,
     retryWait: retryWait,
+    holdDaily: holdDaily,
     OPEN_GRACE_MS: OPEN_GRACE_MS,
     candidateMonths: candidateMonths,
     pickDominant: pickDominant,

@@ -372,6 +372,16 @@
     }
   }
 
+  /** 某个月份合约的日线原文：断了一下就再取一次。17 个合约里只要有一个没取到，整份合计就做不成、这一节掉回主连的口径
+   *  （2026-12-21 收盘后在内置浏览器里开着页面，新浪掐断过一次连接，甲醇就写上了「没凑齐」） */
+  async function monthText(code) {
+    try {
+      return await klineText(S.DAY_PATH + code + "&type=2021_04_12");
+    } catch (e) {
+      return klineText(S.DAY_PATH + code + "&type=2021_04_12");
+    }
+  }
+
   /**
    * 全品种合计的日线：这个品种所有月份合约（当月往前 4 个月到往后 12 个月，sources.totalMonths）的日线按交易日加起来。
    * 17 个合约各取一次日线（新浪的接口带压缩，一个合约网上传 2~6 KB），3 个一批顺序发。哪个合约没取到就算做不成（少一个月份，加起来就少一截，
@@ -384,7 +394,7 @@
     const pfx = pfxOf(sym), months = S.totalMonths(Date.now()), parts = [];
     for (let i = 0; i < months.length; i += 3) {
       // 接口答的是「(null)」= 这个月份没有线（没上市），跳过；答了别的看不懂的、没答上话的，都算没取到
-      const got = await Promise.all(months.slice(i, i + 3).map(mo => klineText(S.DAY_PATH + pfx + mo + "&type=2021_04_12").then(text => {
+      const got = await Promise.all(months.slice(i, i + 3).map(mo => monthText(pfx + mo).then(text => {
         const rows = String(text).indexOf("(null)") >= 0 ? null : S.parseDaily(text);
         if (!rows && String(text).indexOf("(null)") < 0) throw new Error("月份合约 " + pfx + mo + " 的日线看不懂");
         return { mo: mo, rows: rows };
@@ -421,11 +431,23 @@
       await refreshDominants(force);
       const mem = st.tot[sym];
       // 已经做过的直接用；要做新的得有认主力合约那批行情——合计的最后一根加全了没有，要拿它对各月份合约还在不在交易
-      const fresh = mem && mem.ref === ref && mem.rows && mem.rows.length >= 61;
-      const built = fresh ? mem : st.domQ[sym] ? await buildTotals(sym, ref, daily) : null;
+      const fresh = !!(mem && mem.ref === ref && mem.rows && mem.rows.length >= 61);
+      let built = null, threw = false;
+      if (fresh) built = mem;
+      else if (st.domQ[sym]) {
+        try { built = await buildTotals(sym, ref, daily); } catch (e) { threw = true; }   // 有合约没取到
+      }
+      let holdRef = null;
+      if (!built && mem && mem.rows && mem.rows.length >= 61 && mem.ref < ref) {
+        // 日线出了新的一根、各月份合约的还没到齐：当它还没出来——合计接着用上一版，ensureSnap 把日线截到那一根（sources.holdDaily）。
+        // 不然这一节掉回主连的口径，等齐了再跳回来
+        built = mem;
+        holdRef = mem.ref;
+      }
       if (!built) return null;
-      const live = st.domQ[sym] ? S.sumMonths(st.domQ[sym], pfxOf(sym), S.candidateMonths(Date.now()), ref) : null;
-      return { rows: built.rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null, next_code: live ? live.second : null };
+      const live = st.domQ[sym] ? S.sumMonths(st.domQ[sym], pfxOf(sym), S.candidateMonths(Date.now()), built.ref) : null;
+      return { rows: built.rows, position: live ? live.position : null, volume: live ? live.volume : null, next_share: live ? live.share : null,
+        next_code: live ? live.second : null, hold_ref: holdRef, retry: threw || !!holdRef };
     } catch (e) {
       return null;
     }
@@ -481,10 +503,18 @@
     return intlReq;
   }
 
+  const HOLD_RETRY_MS = 5 * 60000;    // 合计接着用上一版、或者这次没取成的那几种快照隔多久再试一次（和电脑版收市后 5 分钟一个节奏）
+
+  /** 一份快照是不是该重做了。合计接着用上一版 / 这次没取成的（retryAt）到点就重做——不设这一条，收市后它按「盘面不变了」的半小时才算过期 */
+  function snapStale(kind, sym, c, state, now) {
+    if (c && c.retryAt && now >= c.retryAt) return true;
+    return S.cacheStale(kind, state, c && c.ts, lastTradeMs(sym), now, dayBarDue(sym, state));
+  }
+
   /** 某品种的完整快照 + 信号（过期才重算；并发请求合并） */
   function ensureSnap(sym, force) {
     const c = st.snaps[sym], now = Date.now(), state = sessionOf(sym, now);
-    if (c && !force && !S.cacheStale("snap", state, c.ts, lastTradeMs(sym), now, dayBarDue(sym, state))) return Promise.resolve(c);
+    if (c && !force && !snapStale("snap", sym, c, state, now)) return Promise.resolve(c);
     if (st.busy[sym]) return st.busy[sym];
     st.busy[sym] = (async () => {
       await refreshQuotes();
@@ -493,11 +523,20 @@
       const dailyReq = getDaily(sym, force);          // 日线只拉一次：快照和全品种合计（看它最后一根的日期）共用
       const results = await Promise.all([dailyReq, getMinute(sym), getIntl(), getOwnDaily(sym, force), getTotals(sym, force, dailyReq)]);
       const name = quote.name || st.data.prefix_cn[pfxOf(sym)] || sym;
-      const snap = E.analyze(sym, name, quote, results[0], results[1], results[3] ? results[3].rows : null, results[4], await getMinute2(sym, results[4], force));
+      // 今天这一根出来了、各月份合约的还没到齐：日线（和主力合约自己的）只取到上一版合计的最后一根，行情照成今天这一根接在后面
+      //（sources.holdDaily）。截下来的那份给引擎和日 K 图；缓存的日线不动，所以各月份合约到齐之前它一直算「今天这一根还没出来」。
+      // 藏不了的（这一节还在交易、行情是夜盘的——它属于下一个交易日）：合计也不给，照旧按主连算——上一版的合计配带着今天这一根的日线，
+      //是两个口径拼在一起
+      let daily = results[0], ownRows = results[3] ? results[3].rows : null, tot = results[4];
+      const held = S.holdDaily(pfxOf(sym), state, quote, daily, ownRows, tot && tot.hold_ref,
+        quote.date && quote.time ? E.tradingDayOf(String(quote.date) + " " + String(quote.time)) : null);
+      if (held) { daily = held.daily; ownRows = held.own; } else if (tot && tot.hold_ref) tot = null;
+      const snap = E.analyze(sym, name, quote, daily, results[1], ownRows, tot, await getMinute2(sym, tot, force));
       snap.contract = results[3] ? results[3].code : null;   // 价格读数按它的日线算（snap.price_own 说明用上了没有）
       snap.intl_anchor = results[2];
       const sig = E.signalFromSnapshot(sym, snap, st.redline && st.redline.symbols);
-      st.snaps[sym] = { snap: snap, sig: sig, daily: results[0], ts: Date.now() };
+      st.snaps[sym] = { snap: snap, sig: sig, daily: daily, ts: Date.now(), held: !!held,
+        retryAt: results[4] && results[4].retry ? Date.now() + HOLD_RETRY_MS : 0 };
       delete st.snapErr[sym];
       delete st.snapFail[sym];
       return st.snaps[sym];
@@ -534,7 +573,7 @@
     const stale = st.watch.filter(s => {
       const state = sessionOf(s, now);
       return !st.busy[s] && !queued[s] && !(st.snapFail[s] && now - st.snapFail[s] < failWait(s)) &&
-        S.cacheStale("snapBg", state, st.snaps[s] && st.snaps[s].ts, lastTradeMs(s), now, dayBarDue(s, state));
+        snapStale("snapBg", s, st.snaps[s], state, now);
     });
     if (!stale.length) return;
     for (const s of stale) queued[s] = true;
@@ -2094,7 +2133,7 @@
       // 正在看的这个品种：过期就重算；刚失败过的隔 15 秒再试（人还盯着这页，比后台的勤一点）
       const now = Date.now(), state = sessionOf(st.current, now);
       const failedRecently = st.snapFail[st.current] && now - st.snapFail[st.current] < 15000;
-      if (!failedRecently && S.cacheStale("snap", state, c && c.ts, lastTradeMs(st.current), now, dayBarDue(st.current, state))) ensureSnap(st.current).then(renderSheet).catch(e => { noteFail(st.current, e); renderSheet(); });
+      if (!failedRecently && snapStale("snap", st.current, c, state, now)) ensureSnap(st.current).then(renderSheet).catch(e => { noteFail(st.current, e); renderSheet(); });
       else renderSheet();
     }
   }

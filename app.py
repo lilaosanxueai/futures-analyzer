@@ -34,6 +34,22 @@ from pydantic import BaseModel
 import psychology as psy
 import spotbasis
 
+import socket as _socket
+
+# 连新浪优先走 IPv4、IPv6 兜底。这台机器上新浪行情的 IPv6 路由时好时坏（2026-12-21 晚实测：只走 IPv6 四次里两次读超时，只走 IPv4 每次 0.2 秒；
+# 开机后头几分钟 httpx 连着三次连不上——一份快照算了 45~130 秒，各月份合约的行情拿不到，读数掉回主连的口径）。系统默认把 IPv6 排在前面，
+# 它一坏，每个新连接都先白等一个超时才换 IPv4。requests、urllib、asyncio、httpx 都是从 socket.getaddrinfo 拿地址、挨个试的，所以只改这里就都管用；
+# 只有 IPv6 的网络（解析不出 IPv4 地址）不受影响
+_getaddrinfo_system = _socket.getaddrinfo
+
+
+def _getaddrinfo_ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+    res = _getaddrinfo_system(host, port, family, type, proto, flags)
+    return sorted(res, key=lambda a: 0 if a[0] == _socket.AF_INET else 1)
+
+
+_socket.getaddrinfo = _getaddrinfo_ipv4_first
+
 try:  # 生意社基差表里的中文商品名 → 品种代码，用的是 akshare 自带的那张对照表
     from akshare.futures.symbol_var import chinese_to_english
 except Exception:  # akshare 改了内部路径时：认不出名字 → 整张表都跳过 → 基差拿不到，但不影响别的
@@ -3691,13 +3707,14 @@ def _merge_daily(rows: list, old: Optional[list]) -> list:
     return rows + tail if tail else rows
 
 
-async def get_daily(symbol: str, max_age: float = 60.0, probe: bool = False) -> list[dict]:
+async def get_daily(symbol: str, max_age: float = 60.0, probe: bool = False, force: bool = False) -> list[dict]:
     """日线数据（带缓存：收盘后基本不变）。国际品种自动分流到外盘历史接口。
-    probe=True：健康探测路径——失败不触发熔断（观测不加重故障）。"""
+    probe=True：健康探测路径——失败不触发熔断（观测不加重故障）。
+    force=True：不看保鲜期，一定重取（_refetch_daily 用）。"""
     symbol = symbol.upper()
     loop_now = asyncio.get_event_loop().time()
     cached = _daily_cache.get(symbol)
-    if cached and loop_now - cached[0] < cached[2]:
+    if not force and cached and loop_now - cached[0] < cached[2]:
         return cached[1]
 
     if symbol in _INTL_HIST_MAP:
@@ -3790,10 +3807,13 @@ _HQ_CLIENT: Optional[httpx.AsyncClient] = None  # 复用连接与 SSL 上下文
 
 
 def _hq_client() -> httpx.AsyncClient:
-    """新浪 hq 共享客户端（懒创建——任何使用方都经此入口，杜绝 None 直用）"""
+    """新浪 hq 共享客户端（懒创建——任何使用方都经此入口，杜绝 None 直用）。
+    本地地址绑 0.0.0.0 = 只走 IPv4：httpx 底下的 anyio 不按解析结果的顺序来（它自己把 IPv6 排在前头，上面的 getaddrinfo 补丁管不到它），
+    2026-12-21 晚实测：默认客户端 6 次里 2 次连接超时，绑了 8 次 8 次 0.1~0.4 秒。绑了 IPv4 的地址再去连 IPv6 会立刻报错、anyio 接着试下一个，
+    所以只有 IPv6 的网络上它照样能连"""
     global _HQ_CLIENT
     if _HQ_CLIENT is None:
-        _HQ_CLIENT = httpx.AsyncClient(timeout=6)
+        _HQ_CLIENT = httpx.AsyncClient(timeout=6, transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"))
     return _HQ_CLIENT
 
 
@@ -3951,12 +3971,25 @@ async def _dominant_contract(symbol: str) -> Optional[str]:
     return cached[1] if cached else None
 
 
+_urgent_at: dict[str, float] = {}      # 合约代码 → 上一次「马上重取」的时刻（事件循环的钟）
+
+
+async def _refetch_daily(code: str) -> list[dict]:
+    """绕过保鲜期马上重取日线；同一个合约一分钟内不重复发。
+    为什么非要绕：get_daily 认的是存进去的保鲜期——收盘后「今天这一根」还没出来的时候存的是 30 分钟；不绕的话，等那一根出来了再
+    拿 max_age=60 去调它，拿回来的还是缓存里那一份，一个请求都没发（2026-12-21 只把网络层换掉试过：两次「紧急重取」发出去 0 个请求）"""
+    loop_now = asyncio.get_event_loop().time()
+    if loop_now - _urgent_at.get(code, float("-inf")) < 60.0:
+        return _daily_cache[code][1] if _daily_cache.get(code) else []
+    _urgent_at[code] = loop_now
+    return await get_daily(code, max_age=60.0, force=True)
+
+
 async def _month_daily(code: str, ref: str, urgent: bool = False) -> Optional[list]:
     """某个月份合约自己的日线（全品种合计要用）。走完的那一根出来之后不会再变：它有 ref（连续合约日线最后一根的日期）那一天的一根，
     就一直是新的、不重取；没有的那种（刚上市没几天的远月、停止交易的当月合约）半小时重取一次。最后一根已经是一个月以前的，
     当它停了交易（进了交割），不再重取。这次取不到、以前取到过：给旧的；从来没有过：None。
-    urgent：_sum_months 查出这个合约还在交易、日线却没有 ref 那一根——多半是刚出、这里缓存里还是旧的，绕过缓存马上重取一次
-    （底层 get_daily 一分钟内不重复发）"""
+    urgent：_sum_months 查出这个合约还在交易、日线却没有 ref 那一根——多半是刚出、这里缓存里还是旧的，马上重取一次（_refetch_daily）"""
     loop_now = asyncio.get_event_loop().time()
     cached = _daily_cache.get(code)
     rows = cached[1] if cached else None
@@ -3970,7 +4003,9 @@ async def _month_daily(code: str, ref: str, urgent: bool = False) -> Optional[li
     if rows and expired:
         return rows
     try:
-        return await get_daily(code, max_age=60.0 if urgent else 1800.0)
+        if urgent:
+            return await _refetch_daily(code)
+        return await get_daily(code, max_age=1800.0)
     except ValueError:
         # 这个月份没有线（没上市的月份合约：豆一只有单月、铝还没挂出 2712）：新浪答的是 (null)，akshare 在空表上起列名时报这个错。
         # 它不是「取不到」——取不到是超时、断网那一类（下面那一支，给旧的、没有就 None，_sum_months 就不加合计）。
@@ -3998,10 +4033,12 @@ async def _sum_months(pfx: str, ref: str, prev: Optional[str] = None, quotes: Op
     加不成返回 None：有合约的日线从来没人取到过（少一个月份就少一截，不拿缺着的数当合计）；主力合约自己的日线还没有 ref 那一根
     （收盘后各月份合约的日线不是同时出的，它都没有，别的高几个数字加起来少它一截）；加起来不到 61 个交易日；最后一根不是 ref。
     prev / quotes 给了的话再多一条：前一个交易日有线、还在交易的合约都必须有 ref 那一天的一根（_lacks_ref）——「今天这一根」出来的时候
-    来回摇摆（_merge_daily），各合约又各走各的，哪个月份少了，加起来就少它那一截"""
+    来回摇摆（_merge_daily），各合约又各走各的，哪个月份少了，加起来就少它那一截。
+    缺着的合约每个都催一遍（马上重取，同一个合约一分钟内不重复发），最后还有缺的才不给——碰到第一个缺的就回头，别的合约永远轮不到重取"""
     dom = _dom_cache.get(pfx)
     dom = dom[1] if dom else None
     totals: dict = {}
+    lacking: list[str] = []
     for code in [f"{pfx}{mo}" for mo in _total_months()]:
         rows = await _month_daily(code, ref)
         if rows is None:
@@ -4009,8 +4046,10 @@ async def _sum_months(pfx: str, ref: str, prev: Optional[str] = None, quotes: Op
         if prev is not None and quotes is not None and _lacks_ref(rows, ref, prev, quotes, code):
             # 还在交易、日线还没有 ref 那一根：多半是刚出、缓存里还是旧的——马上重取一次看；还没有就不加
             rows = await _month_daily(code, ref, True)
-            if rows is None or _lacks_ref(rows, ref, prev, quotes, code):
+            if rows is None:
                 return None
+            if _lacks_ref(rows, ref, prev, quotes, code):
+                lacking.append(code)
         for r in rows[-80:]:
             d = str(r.get("date") or "")[:10]
             if d > ref:
@@ -4020,6 +4059,8 @@ async def _sum_months(pfx: str, ref: str, prev: Optional[str] = None, quotes: Op
             t[1] += _num(r.get("volume")) or 0
         if code == dom and (not rows or str(rows[-1].get("date"))[:10] != ref):
             return None
+    if lacking:
+        return None
     dates = sorted(totals)
     if len(dates) < 61 or dates[-1] != ref:
         return None
@@ -4067,6 +4108,31 @@ async def _variety_total(symbol: str, daily: list) -> Optional[dict]:
             share = held[1][0] / held[0][0]      # 持仓第二大的月份合约 ÷ 最大的那个：它大的时候主力自己的日内持仓变化里带着移仓
             second = held[1][1]                  # 它自己是谁：日内八状态、15 分钟持仓按「主力 + 它」两个合约算（psych_snapshot）
     return {"rows": rows, "position": position, "volume": volume, "next_share": share, "next_code": second}
+
+
+async def _hold_today_bar(symbol: str, quote: dict, daily: list, own: Optional[list]) -> tuple[list, Optional[list], Optional[dict]]:
+    """收盘后「今天这一根」出来了、全品种合计还没到齐（_variety_total 做不成）：把这一根先当没出来——日线（和主力合约自己的日线）只取到
+    上一版合计的最后一根，合计用那一版，行情照成今天这一根接在后面（psychology.with_live_bar，和盘中一个算法）。
+    不这么做的话读数会掉回主连的口径——持仓分位、5 日持仓、资金状态全换成只有一个合约的——等各月份合约的日线到齐了再跳回来
+    （那一根出来之后还要摇摆近一个小时，见 _merge_daily）。
+    只在行情所在交易日就是这一根的时候（刚收盘那一阵）、而且上一版合计真有的时候这么做；别的情况原样返回"""
+    m = re.fullmatch(r"([A-Za-z]{1,2})0", symbol or "")
+    cached = _total_cache.get(m.group(1).upper()) if m else None
+    if not cached or not daily:
+        return daily, own, None
+    ref = cached[0]
+    done = [r for r in daily if not r.get("live")]
+    last = str(done[-1].get("date") or "")[:10] if done else ""
+    if last <= ref or psy._quote_day(quote) != last:
+        return daily, own, None                     # 日线没有比上一版合计更新的一根：不是这个毛病；行情已经是别的交易日了（夜盘开下来了、隔了几天才开）：也不管
+    cut = [r for r in daily if str(r.get("date") or "")[:10] <= ref]
+    if len(cut) < 61:
+        return daily, own, None
+    tot = await _variety_total(symbol, cut)         # 上一版合计还在保鲜期内就直接用它；过期了它会按 ref 重做一遍
+    if not tot:
+        return daily, own, None
+    own = [r for r in (own or []) if str(r.get("date") or "")[:10] <= ref] or None
+    return cut, own, tot
 
 
 def _parse_hf(fields: list) -> dict:
@@ -5604,8 +5670,9 @@ async def psych_snapshot(symbol: str, force: bool = False) -> dict:
             minute = await get_minute(symbol, "1")
         except Exception:
             minute = []
-    directory = await get_directory(max_age=3600)
-    name = directory.get(symbol, {}).get("name", "") or quote.get("name", "")
+    # 名称用行情里的品种名（「甲醇」），和手机版一个样。以前取目录里的「甲醇连续」：读数早就不只是主连的了——持仓、成交按全品种
+    # 所有月份合约加起来，价格按主力合约自己的日线。目录接口也不用在这里等了（它限流时快照照样能算）
+    name = quote.get("name") or _PREFIX_CN.get(_variety_prefix(symbol), "") or symbol
     # 供需温度计与席位追踪（与行情数据并行拉取；侧路缓存不阻塞）
     try:
         fund = await _variety_fundamentals(symbol)
@@ -5622,7 +5689,7 @@ async def psych_snapshot(symbol: str, force: bool = False) -> dict:
                 own = await get_daily(dom)
                 # 它的日线比主连的还短一截（收盘后「今天这一根」出来的时候来回摇摆：主连那根是接回来的，它的还没拿到）：马上再取一次看
                 if own and daily and str(own[-1].get("date"))[:10] < str(daily[-1].get("date"))[:10]:
-                    own = await get_daily(dom, max_age=60.0)
+                    own = await _refetch_daily(dom)
         except Exception:
             own = None
         # 全品种合计（所有月份合约的持仓、成交加起来）：持仓、成交的读数按它算（_variety_total）；取不到当没有
@@ -5630,6 +5697,12 @@ async def psych_snapshot(symbol: str, force: bool = False) -> dict:
             tot = await _variety_total(symbol, daily)
         except Exception:
             tot = None
+        if tot is None:
+            # 今天这一根出来了、各月份合约的还没到齐：当它还没出来，读数接着按上一版合计算（_hold_today_bar）
+            try:
+                daily, own, tot = await _hold_today_bar(symbol, quote, daily, own)
+            except Exception:
+                pass
     # 持仓第二大的那个月份合约的分钟线：日内的八状态、15 分钟持仓按「主力 + 它」两个合约算（psychology.analyze 的 minute2）——
     # 换月的时候主力往次主力移仓，只看主力自己的会把移仓读成「减仓」。取不到当没有，引擎照旧只看主力合约自己的
     minute2 = None
@@ -5645,6 +5718,13 @@ async def psych_snapshot(symbol: str, force: bool = False) -> dict:
         snap["seats"] = await _seat_data(symbol)
     except Exception:
         snap["seats"] = {}
+    # 外盘锚：方向研判第 ⑤ 票读 snap["intl_anchor"]，以前没有谁往快照上挂——原油、黄金这一票在电脑版一直没投过（手机版 ensureSnap 一直在挂）。
+    # 只给用得上的品种挂（_INTL_MAP），fetch_intl 自己有 30 秒缓存
+    if symbol in _INTL_MAP:
+        try:
+            snap["intl_anchor"] = await fetch_intl()
+        except Exception:
+            snap["intl_anchor"] = []
     snap["ts"] = int(datetime.now().timestamp() * 1000)
     _psych_cache[symbol] = (loop_now, snap)
     return snap
@@ -6471,7 +6551,7 @@ PSYCH_AI_PROMPT = """你是反幻想交易教练。以下是程序实时计算�
 _SIGNAL_WEIGHTS = {
     "capital_flow": 3.0,    # 日线资金方向（最重：新钱方向=核心驱动力）
     "regime": 2.0,          # 60日剧本阶段
-    "seats": 1.5,           # 席位净变化方向
+    "seats": 1.5,           # 席位净变化：2026-12-18 起不投票（见 _signal_from_snapshot ③）；键保留——导出给手机版的是同一份
     "supply": 1.5,          # 供需：2026-12-06 起不投票（见 _signal_from_snapshot ④）；键保留——导出给手机版的是同一份
     "intl": 1.0,            # 外盘锚
     "trap_risk": -0.5,      # 高陷阱 → 降置信度
@@ -6513,15 +6593,15 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
     else:  # 震荡
         votes.append(("watch", _SIGNAL_WEIGHTS["regime"] * 0.5, f"{regime_label}（方向不明）"))
 
-    # ③ 席位方向
-    seats = snap.get("seats") or {}
-    net = seats.get("net_chg")
-    if net is not None and abs(net) > 500:
-        bias = seats.get("bias") or ""
-        if "多" in bias:
-            votes.append(("long", _SIGNAL_WEIGHTS["seats"], f"席位净变化{net:+,}（{bias}）"))
-        elif "空" in bias:
-            votes.append(("short", _SIGNAL_WEIGHTS["seats"], f"席位净变化{net:+,}（{bias}）"))
+    # ③ 席位方向：不投票。数据照旧给页面（「主力席位」卡）和 AI 上下文（_seat_text）。原来有一票：净变化过 500 就按 bias 投多 / 空，权重 1.5。
+    #  2026-12-18 拿掉，为什么（46 个品种 2026-06-05 ~ 12-07 的 5,464 个品种·日，收盘后算，看之后到次日 / 5 个交易日后的涨跌）：
+    #  · 席位自己的方向没有可测的预测力：次日方向对的比例 50.2% ± 0.7%，5 个交易日 50.5% ± 0.7%；换月后 3 根日线之内、按净变化大小分档，
+    #    都没有过 2 倍标准误的（只量了收盘后的，盘中更短的关系没量）。
+    #  · 它 88% 的日子都在投，31% 的品种·日方向研判因为它变了——65% 是把观望推成有方向、跟着席位那边走，多空直接反过来的一次没有。
+    #  · 带票的研判没有更好：不是观望的 4,325 个次日顺方向平均 +0.047% ± 0.027，不带票的 3,818 个 +0.060% ± 0.028。
+    #  · 手机版没有这个数据源，从来不投这一票。拿掉之后同一个时刻两边的方向研判一样了（2026-12-18 凌晨 16 个品种逐项对账）。
+    #  只有一条没过线的苗头：席位和资金 / 阶段同向的那些次日 +0.122% ± 0.044，反向的 -0.003% ± 0.052（差值 t ≈ 1.8，四十来个比较里的一个）。
+    #  以后要用席位，方向该是「同向才确认、反向就否决」，得单独定规则、单独回测
 
     # ④ 供需：不投票，只留文字。这里原有两票，2026-12-06 都拿掉了：
     #  · 基差那一票方向写反（按「现货 − 期货」写的，数据是「主力 − 现货」），门槛 50 点跨品种不可比；
@@ -6533,7 +6613,7 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
     inv_chg = f.get("inv_chg2w_pct")
     basis, basis_pct = f.get("basis"), f.get("basis_pct")   # 只用于下面的长期证据文字
 
-    # ⑤ 外盘锚
+    # ⑤ 外盘锚（快照上的 intl_anchor 由 psych_snapshot 挂：以前没有谁挂，这一票一直没投过——2026-12-18 对账才发现）
     intl_refs = _INTL_MAP.get(sym, ())
     if intl_refs:
         intl_data = snap.get("intl_anchor") or []
@@ -6588,11 +6668,10 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
         elif sv and sv.get("verdict") == "减":
             risk_note = f"手数减半（{sv['n']} 笔合计 {_fmt_yuan(sv.get('total_yuan'))}）"
 
-    # 短中长三周期
+    # 短中长三周期（长期证据里的「5日持仓」2026-12-18 删了：它读的 trend.oi_chg5d 这个字段从来没有过，一次也没出来过）
     trend = snap.get("trend") or {}
     pct60 = trend.get("pct60") or 50
     chg20 = trend.get("chg20") or 0
-    oi5 = trend.get("oi_chg5d") or 0
 
     short_dir = direction  # 短期=当前信号
     short_evi = f"资金{cap}，60日{pct60:.0f}%分位"
@@ -6612,8 +6691,6 @@ def _signal_from_snapshot(sym: str, snap: dict, rp_symbols: Optional[dict] = Non
         long_evi_parts.append(f"仓单两周{inv_chg:+.1f}%")
     if basis is not None:
         long_evi_parts.append(f"基差{basis:+.0f}" + (f"（{basis_pct:+.1f}%）" if basis_pct is not None else ""))
-    if oi5:
-        long_evi_parts.append(f"5日持仓{oi5:+.1f}%")
     long_dir = medium_dir  # 长期跟随中期结构
     long_evi = "；".join(long_evi_parts) or "供需数据不足"
 
@@ -10220,8 +10297,12 @@ async def ai_review_save(body: ReviewSaveIn):
 
 # ---------------------------------------------------------------- 历史交易盘面回放（入场快照 + MFE/MAE）
 
-async def _daily_bars_for(symbol: str) -> list[dict]:
-    """get_daily 标准化为升序日线（date/high/low/close/oi），失败返回空"""
+async def _daily_bars_for(symbol: str, totals: bool = False) -> list[dict]:
+    """get_daily 标准化为升序日线（date/high/low/close/oi），失败返回空。
+    totals=True：持仓那一列换成全品种所有月份合约加起来的（_variety_total 的日线，只有最近 70 个交易日有；更早的日期还是主连自己的）。
+    为什么：主连的持仓只是背后那一个合约的，换月过来那天凭空多一截（psychology.capital_flow）。2026-12-21 拿 9 月以来的 106 笔成交数过：
+    逐笔回放的「5 日资金状态」有 35 笔（33%）不一样，全是增减方向反过来的——品种博弈页按合计算、逐笔回放按主连算，同一个市场两种说法。
+    逐笔回放用它（两个复盘入口）；闸门回测、模拟回测要整段同一个口径，合计的日线只有这 70 根，还按主连"""
     try:
         rows = await get_daily(symbol)
     except Exception:
@@ -10240,6 +10321,14 @@ async def _daily_bars_for(symbol: str) -> list[dict]:
         if d and bar["close"] > 0:
             bars.append(bar)
     bars.sort(key=lambda b: b["date"])
+    if totals and bars:
+        try:
+            tot = await _variety_total(symbol, rows)
+        except Exception:
+            tot = None
+        if tot:
+            hold = {str(x.get("date") or "")[:10]: x.get("hold") for x in tot.get("rows") or []}
+            bars = [dict(b, oi=float(hold[b["date"]])) if hold.get(b["date"]) else b for b in bars]
     return bars
 
 
@@ -10477,7 +10566,7 @@ async def ai_trade_review(body: TradeReviewIn):
     symbols_involved = sorted({t["symbol"] for t in closed})
     bars_map, m15_map = {}, {}
     for s in symbols_involved:
-        bars_map[s] = await _daily_bars_for(s)
+        bars_map[s] = await _daily_bars_for(s, totals=True)
         try:
             mrows = await get_minute(s, "15")
         except Exception:
@@ -10528,7 +10617,7 @@ async def ai_trade_review(body: TradeReviewIn):
 【汇总统计】
 {chr(10).join(stat_lines)}
 
-【逐笔明细】（最多最近 40 笔。每笔末尾 [ ] 内为入场时刻的盘面位置：60 日分位/距 MA20/5 日资金状态/当日区间位置，以及持有期最大浮盈/浮亏与浮盈兑现率——日线粒度近似，夜盘成交归属下一交易日。其中的"行为标签"只是对入场位置的客观描述，它和盈亏有没有关系要看数字，不要直接当成错误）
+【逐笔明细】（最多最近 40 笔。每笔末尾 [ ] 内为入场时刻的盘面位置：60 日分位/距 MA20/5 日资金状态/当日区间位置，以及持有期最大浮盈/浮亏与浮盈兑现率——日线粒度近似，夜盘成交归属下一交易日。5 日资金状态里的持仓，最近 70 个交易日的成交按全品种所有月份合约加起来算，更早的按主连算。其中的"行为标签"只是对入场位置的客观描述，它和盈亏有没有关系要看数字，不要直接当成错误）
 {chr(10).join(detail)}
 
 【当前持仓】
@@ -10615,8 +10704,8 @@ async def symbol_review(symbol: str, days: int = 0):
     if official:
         stat_lines.append(f"- 结算单官方平仓盈亏合计 {sum(official):+,.0f} 元（用于交叉验证点数口径）")
 
-    # 盘面回放（复用现有回放器）
-    bars_map = {sym: await _daily_bars_for(sym)}
+    # 盘面回放（复用现有回放器；持仓按全品种合计，见 _daily_bars_for）
+    bars_map = {sym: await _daily_bars_for(sym, totals=True)}
     try:
         mrows = await get_minute(sym, "15")
     except Exception:
