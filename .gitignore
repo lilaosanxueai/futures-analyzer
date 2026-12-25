@@ -22,6 +22,7 @@ shield_state.json
 signal_track.json
 equity_history.json
 ths_fills.json
+totals_hist.json
 app.log
 app_old.log
 _*.py

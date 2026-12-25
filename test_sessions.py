@@ -1038,6 +1038,11 @@ def test_variety_total() -> None:
         check(rows[53] == {"date": "2026-11-29", "hold": 160.0, "volume": 16.0} and rows[54] == {"date": "2026-11-30", "hold": 3165.0, "volume": 44.0}
               and rows[55] == {"date": "2026-12-01", "hold": 150.0, "volume": 15.0},
               f"哪一天没有线就不加：{rows[53]} / {rows[54]} / {rows[55]}")
+        months["LU2707"] = [bar(d) for d in days[-30:]]            # 刚上市 30 天的合约：上市之前的日子不算它
+        r2 = asyncio.run(sum_of("2026-12-15"))
+        check(r2 is not None and (r2[-45]["hold"], r2[-30]["hold"], r2[-1]["hold"]) == (150.0, 160.0, 150.0),
+              f"上市之前的日子不算它，上市那天起加进来（2612 那时还在，11-30 停了）：{(r2[-45]['hold'], r2[-30]['hold'], r2[-1]['hold']) if r2 else None}")
+        months["LU2707"] = [bar(d) for d in days]
         months["LU2702"] = [bar(d) for d in days[:-1]]                    # 主力合约自己的日线还没有最新那一根
         check(asyncio.run(sum_of("2026-12-15")) is None, "主力合约的日线还没有最新那一根：不加（别的高几个数字加起来少它一截）")
         months["LU2702"] = [bar(d) for d in days]
@@ -1068,15 +1073,29 @@ def test_variety_total() -> None:
         months["LU2705"] = [bar(x) for x in days]
         months["LU2706"] = [bar(x) for x in days[:-1]]            # 2706 重取了还是没有
         rushed.clear()
-        check(asyncio.run(sum_with(alive)) is None and rushed == ["LU2706"], f"重取了还没有：不拿缺着的数当合计：{rushed}")
+        r = asyncio.run(sum_with(alive))
+        check(r is not None and rushed == ["LU2706"] and r[-1] == {"date": "2026-12-15", "hold": 150.0, "volume": 14.0},
+              f"重取了还没有、可它只有 7 手（不到全品种的 1%）：当它今天没成交——持仓沿用上一根、成交算 0，合计照做：{r[-1] if r else None}")
+        months["LU2706"] = [bar(x) for x in days[:-4]]            # 连着三天没有线、还在交易：三天都沿用（合计的曲线上不留小坑）
+        r = asyncio.run(sum_with(alive))
+        check(r is not None and [x["hold"] for x in r[-3:]] == [150.0] * 3 and [x["volume"] for x in r[-3:]] == [14.0] * 3,
+              f"还在交易的合约连着几天没成交：这几天持仓都沿用上一根的：{[x['hold'] for x in r[-3:]] if r else None}")
+        months["LU2706"] = [bar(x) for x in days[:-1]]
+        base = 51747.0 + 31064.0                                   # 别的还在交易的合约的持仓
+        check(asyncio.run(sum_with(dict(alive, LU2706=(1, base * 0.0111, "2026-12-15")))) is None, "缺着的合约占全品种持仓 1% 以上：照旧不给（少它一截不能当没有）")
+        check(asyncio.run(sum_with(dict(alive, LU2706=(1, base * 0.009, "2026-12-15")))) is not None, "差一点不到 1%：不作废")
         months["LU2705"] = [bar(x) for x in days[:-1]]            # 两个都缺：每个都催一遍——以前碰到第一个缺的就回头，排在它后面的合约永远轮不到重取
         rushed.clear()
-        check(asyncio.run(sum_with(alive)) is None and rushed == ["LU2705", "LU2706"], f"缺着的合约每个都催一遍（2705 催到了、2706 没有）：{rushed}")
+        r = asyncio.run(sum_with(alive))
+        check(r is not None and rushed == ["LU2705", "LU2706"] and r[-1]["volume"] == 14.0,
+              f"缺着的合约每个都催一遍（2705 催到了；2706 没有、可它只有 7 手：沿用上一根）：{rushed} / {r[-1] if r else None}")
         months["LU2705"] = [bar(x) for x in days]
+        months["LU2706"] = [bar(x) for x in days[:-1]]
         check(asyncio.run(sum_with(dict(alive, LU2706=(1, 5.0, "2026-12-10")))) is not None, "它的行情是几天前的（停止交易了）：不算它")
         thin = dict(alive)
         thin.pop("LU2706")
-        check(asyncio.run(sum_with(thin)) is not None, "行情那批里没有它：没法判，不算它")
+        r = asyncio.run(sum_with(thin))
+        check(r is not None and r[-1]["hold"] == 140.0, f"行情那批里没有它：没法判、不算它缺；它也不再交易，最后一天 140 手：{r[-1] if r else None}")
         months["LU2706"] = [bar(x) for x in days]
 
         async def fake_quotes(pfx: str):
@@ -1467,8 +1486,12 @@ def test_replay_oi_by_total() -> None:
     async def broken(sym, rows):
         raise OSError("断网")
 
-    saved = (app.get_daily, app._variety_total)
+    async def no_history(sym, since, rows):
+        return {}
+
+    saved = (app.get_daily, app._variety_total, app._history_total, app._replay_since)
     app.get_daily, app._variety_total = fake_daily, fake_total
+    app._history_total, app._replay_since = no_history, (lambda: "")   # 更早那一段的合计另有单测（test_history_total）：这里不碰成交记录、不发请求
     try:
         plain = asyncio.run(app._daily_bars_for("MA0"))
         mixed = asyncio.run(app._daily_bars_for("MA0", totals=True))
@@ -1484,7 +1507,174 @@ def test_replay_oi_by_total() -> None:
         new, _ = app._replay_tag(trade, mixed)
         check("5日减仓" in old and "5日增仓" in new, f"同一笔成交：按主连是减仓、按全品种合计是在增仓——{re.search('5日.+? 当日', old).group(0) if old else ''} 对 {re.search('5日.+? 当日', new).group(0) if new else ''}")
     finally:
-        app.get_daily, app._variety_total = saved
+        app.get_daily, app._variety_total, app._history_total, app._replay_since = saved
+
+
+def test_history_total() -> None:
+    """逐笔回放的全品种合计从头做（_history_total）：从最早那笔成交往前 40 天（退到月初）起，各月份合约的日线——交割了的也查得到——
+    从头加一遍，做一次落到 totals_hist.json；接得上最近 70 根就一直用（不发请求），接不上再重做；有合约的日线从来没取到过就不做、不落盘。
+    2026-12-24 拿全部 643 笔成交数过：279 笔（43%）的 5 日资金状态和按合计算的不一样（上一版只盖最近 70 个交易日）。
+    开机就在后台先备好（_warmup → _hist_warm_job）：头一回 11 个品种要一分来钟，它在做的时候点复盘，等它、不重复取"""
+    import app
+    import json
+    import tempfile
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    end = date(2026, 12, 21)
+    days, cur = [], end
+    while len(days) < 270:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.reverse()                                     # 270 个交易日，2025 年 11 月底 ~ 2026-12-21
+    later, cur = [], end
+    while len(later) < 81:
+        if cur.weekday() < 5:
+            later.append(cur.isoformat())
+        cur += timedelta(days=1)
+    later = later[1:]                                  # 12-21 之后的 80 个交易日
+    bar = lambda d, hold=10: {"date": d, "close": 1.0, "high": 1.0, "low": 1.0, "hold": hold, "volume": 1.0}
+    daily = [bar(d, 999) for d in days]
+    months = app._months_back_to("2026-04", "2712")
+    check(months[:3] == ["2504", "2505", "2506"] and months[8:10] == ["2512", "2601"] and months[-3:] == ["2710", "2711", "2712"] and len(months) == 33,
+          f"从那个月往前 12 个月到当前范围的最后一个月：{months[0]} … {months[-1]}，{len(months)} 个")
+    books, holds = {}, {}
+    for j, mo in enumerate(months):
+        books[f"LU{mo}"] = days[:150 + 8 * j] if mo <= "2603" else days[60 + 6 * (j - 12):]     # 交割了的线拖到后面某一天停；还活着的越晚上市起点越后
+        holds[f"LU{mo}"] = 3 + j
+    hole = days[-6]
+    books["LU2705"] = [d for d in books["LU2705"] if d != hole]                        # 2705 这一天没有线、可它还在交易
+    asked, fail = [], {"code": ""}
+
+    async def fake_daily(code, ref, urgent=False):
+        asked.append(code)
+        if code == fail["code"]:
+            return None
+        return [bar(d, holds[code]) for d in books[code]]
+
+    async def fake_quotes(pfx):
+        return {"LU0": (1, 1.0, days[-1]), "LU2705": (1, 100.0, days[-1]), "LU2701": (1, 50.0, days[-1])}
+
+    def fake_trades():
+        return [{"ts": int(datetime(2026, 6, 1, 10, 0).timestamp() * 1000), "symbol": "LU0"}]
+
+    def strict(d):                                                                      # 只把有线的那一天的加起来
+        return float(sum(holds[c] for c in books if d in books[c]))
+
+    saved = (app._month_daily, app._month_quotes, app._total_months, app._load_full_trades, app._TOTALS_HIST_FILE, app.get_daily, app._variety_total,
+             app.call_ak, app._ensure_gate_bt, app._compute_trading_desk)
+    tmp = Path(tempfile.mkdtemp()) / "totals_hist.json"
+    app._month_daily, app._month_quotes, app._load_full_trades = fake_daily, fake_quotes, fake_trades
+    app._total_months, app._TOTALS_HIST_FILE = (lambda: months[-17:]), tmp
+    app._totals_hist.clear()
+    app._HIST_WARM["task"] = None
+    try:
+        since = app._replay_since()
+        check(since == "2026-04-01", f"最早一笔成交 6 月 1 日：往前 40 天再退到月初 = {since}")
+        check(asyncio.run(app._history_total("LU0", "", daily)) == {} and asyncio.run(app._history_total("IF0", since, daily)) == {}
+              and asyncio.run(app._history_total("LU0", since, daily[:50])) == {} and not asked,
+              "没说起从哪天、金融期货、日线不够长：不做，也不发请求")
+        got = asyncio.run(app._history_total("LU0", since, daily))
+        exp = {d: strict(d) for d in days if d >= since}
+        exp[hole] += holds["LU2705"]                    # 2705 这一天没有线、还在交易：沿用上一根的
+        check(got == exp and len(got) > 150 and got[days[-1]] == strict(days[-1]),
+              f"从 {since} 到最近一根走完的每一天都有（{len(got)} 天）；最后一根 {got.get(days[-1])}（各合约那一根加起来 {strict(days[-1])}）")
+        check(got[hole] == strict(hole) + holds["LU2705"], f"2705 在 {hole} 没有线、还在交易：持仓沿用上一根的（{got.get(hole)}）")
+        dead = "LU2603"
+        last_dead = books[dead][-1]
+        check(got[last_dead] == strict(last_dead) and got[days[days.index(last_dead) + 1]] == strict(days[days.index(last_dead) + 1])
+              and strict(last_dead) - strict(days[days.index(last_dead) + 1]) == holds[dead],
+              f"交割了的合约（{dead}）最后一根以后就不加了：{got.get(last_dead)} → {got.get(days[days.index(last_dead) + 1])}")
+        check(asked == [f"LU{mo}" for mo in months], f"33 个月份合约各取一次，从 2504 到 2712：{len(asked)} 个，{asked[:2]} … {asked[-1:]}")
+        on_disk = tmp.read_text(encoding="utf-8")
+        check(json.loads(on_disk)["LU"]["from"] == since and json.loads(on_disk)["LU"]["hold"][days[-1]] == strict(days[-1]), "落到 totals_hist.json")
+
+        app._totals_hist.clear()                        # 下一次启动：内存里是空的，从文件读
+        asked.clear()
+        again = asyncio.run(app._history_total("LU0", since, daily))
+        check(again == got and not asked, f"文件里有、接得上最近 70 根：直接用，一个请求都不发（发了 {len(asked)} 个）")
+
+        asked.clear()
+        asyncio.run(app._history_total("LU0", since, daily + [bar(d) for d in later]))
+        check(len(asked) == 33, f"日线往前走了 80 个交易日、接不上了（三个多月没开 App）：重做一遍（发了 {len(asked)} 个请求）")
+
+        app._totals_hist.clear()
+        tmp.unlink()
+        asked.clear()
+        fail["code"] = "LU2510"
+        check(asyncio.run(app._history_total("LU0", since, daily)) == {} and not tmp.exists() and len(asked) == 33,
+              f"有合约的日线从来没取到过：不做，不落盘（不拿缺着的数当合计）；问了 {len(asked)} 个")
+        fail["code"] = ""
+
+        async def fake_get(code, max_age=60.0, probe=False, force=False):
+            return daily
+
+        async def fake_total(sym, rows):
+            return {"rows": [{"date": d, "hold": 1000.0, "volume": 1.0} for d in days[-70:]], "position": None, "volume": None, "next_share": None, "next_code": None}
+
+        app.get_daily, app._variety_total = fake_get, fake_total
+        mixed = asyncio.run(app._daily_bars_for("LU0", totals=True))
+        check(mixed[0]["oi"] == 999.0 and mixed[days.index(since)]["oi"] == strict(since) and mixed[-71]["oi"] == strict(days[-71])
+              and mixed[-70]["oi"] == 1000.0 and len(mixed) == len(days),
+              f"逐笔回放的日线：{since} 之前的还是主连的，{since} 起到最近 70 根之前是更早那一段的合计，最近 70 根是 _variety_total 的："
+              f"{mixed[0]['oi']} / {mixed[days.index(since)]['oi']} / {mixed[-71]['oi']} / {mixed[-70]['oi']}")
+        note = asyncio.run(app._warm_history(["LU0", "V0", "LU0"]))
+        check("2026-04-01 起的成交" in note and "V0 最近 70 个交易日以外的成交按主连算" in note,
+              f"给 AI 的那句话：合计从哪天起都有、哪个品种没做成的写出来：{note}")
+
+        # 开机后台那一份：_warmup 一开头就起；它在做的时候点复盘，等它、不重复取；它自己不会等自己
+        app._totals_hist.clear()
+        tmp.unlink()
+        gate, hits = asyncio.Event(), {"n": 0}
+
+        async def counting(code, ref, urgent=False):
+            hits["n"] += 1
+            if hits["n"] == 1:
+                await gate.wait()                 # 第一个合约的日线卡住：后台那一份还在做
+            return await fake_daily(code, ref, urgent)
+
+        app._month_daily = counting
+
+        async def boot():
+            async def no_ak(*a, **k):
+                raise OSError("没网")
+
+            async def no_bt():
+                return None
+
+            async def no_desk():
+                return {}
+
+            ak_saved = (app.call_ak, app._ensure_gate_bt, app._compute_trading_desk)
+            app.call_ak, app._ensure_gate_bt, app._compute_trading_desk = no_ak, no_bt, no_desk
+            try:
+                await app._warmup()
+            finally:
+                (app.call_ak, app._ensure_gate_bt, app._compute_trading_desk) = ak_saved
+            job = app._HIST_WARM["task"]
+            check(isinstance(job, asyncio.Task) and not job.done(), f"开机预热起了一个后台任务（{type(job).__name__}）")
+            caller = asyncio.create_task(app._warm_history(["LU0"]))
+            await asyncio.sleep(0.05)
+            check(hits["n"] == 1 and not caller.done(), f"后台那一份还在做：点复盘的等它，自己不先取（取了 {hits['n']} 次）")
+            gate.set()
+            note = await asyncio.wait_for(caller, 10)
+            check(hits["n"] == 33 and "2026-04-01 起的成交" in note and job.done() and job.exception() is None,
+                  f"等它做完：33 个合约各取一次（取了 {hits['n']} 次），没有重复；后台那一份自己没卡住、没出错")
+            check(tmp.exists() and json.loads(tmp.read_text(encoding="utf-8"))["LU"]["from"] == since, "后台做完的也落到 totals_hist.json")
+            app._HIST_WARM["task"] = None
+
+        asyncio.run(boot())
+        app._month_daily = fake_daily
+    finally:
+        (app._month_daily, app._month_quotes, app._total_months, app._load_full_trades, app._TOTALS_HIST_FILE,
+         app.get_daily, app._variety_total, app.call_ak, app._ensure_gate_bt, app._compute_trading_desk) = saved
+        app._totals_hist.clear()
+        app._HIST_WARM["task"] = None
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def main() -> int:

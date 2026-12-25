@@ -412,15 +412,27 @@ const [NEW, OLD] = S.KLINE_URLS;
     assert.strictEqual(S.sumMonths(S.parseHq(hq("LU2702", 50000, 51747, "2026-12-15") + hq("LU2703", 51747, 31064, "2026-12-15")), "LU", months, "").second, "LU2703");   // 持仓一样多：代码大的算次主力，和电脑版一个样
     assert.deepStrictEqual([S.sumMonths(q, "LU", ["2612", "2704"], "2026-12-14"), S.sumMonths({}, "LU", months, ""), S.sumMonths(null, "LU", months, "")], [null, null, null]);
 
-    // 日线怎么加：每个交易日一行；哪个合约哪天没有线（没成交）那天就不加
+    // 日线怎么加：每个交易日一行；哪个合约哪天没有线（没成交）就当它没成交——持仓沿用上一根的、成交是 0；上市之前、停止交易之后不算
     const d = (date, hold, volume) => ({ date, hold, volume });
+    const p = (mo, list) => ({ mo: mo, rows: list });
     const a = [d("2026-12-11", 100, 10), d("2026-12-14", 110, 11)], b = [d("2026-12-14", 200, 0), d("2026-12-15", 210, 5)];
-    assert.deepStrictEqual(S.totalRows([a, b]), [d("2026-12-11", 100, 10), d("2026-12-14", 310, 11), d("2026-12-15", 210, 5)]);
-    assert.deepStrictEqual([S.totalRows([a, null, undefined]), S.totalRows([]), S.totalRows(null)], [a, [], []]);
-    const long = Array.from({ length: 80 }, (_, i) => [d("2026-" + (1000 + i), 1, 1)]);
-    assert.deepStrictEqual([S.totalRows(long).length, S.totalRows(long)[0].date, S.totalRows(long)[69].date], [70, "2026-1010", "2026-1079"]);   // 只留最后 70 个交易日
+    const base = [d("2026-12-11", 100, 10), d("2026-12-14", 310, 11), d("2026-12-15", 210, 5)];
+    // a 在 12-15 没有线：行情日期比 ref 早（停了）→ 不加；还在交易 → 持仓沿用 110、成交 0
+    assert.deepStrictEqual(S.totalRows([p("2701", a), p("2702", b)], { LU2701: { date: "2026-12-14", position: 110 }, LU2702: { date: "2026-12-15", position: 210 } }, "LU", "2026-12-15"), base);
+    assert.deepStrictEqual(S.totalRows([p("2701", a), p("2702", b)], { LU2701: { date: "2026-12-15", position: 110 }, LU2702: { date: "2026-12-15", position: 210 } }, "LU", "2026-12-15"),
+      [d("2026-12-11", 100, 10), d("2026-12-14", 310, 11), d("2026-12-15", 320, 5)]);
+    // 没给行情：都当停了；持仓已经是 0 的也当停了（沿用旧的持仓就错了）
+    assert.deepStrictEqual([S.totalRows([p("2701", a), p("2702", b)], null, "LU", "2026-12-15"),
+      S.totalRows([p("2701", a), p("2702", b)], { LU2701: { date: "2026-12-15", position: 0 }, LU2702: { date: "2026-12-15", position: 210 } }, "LU", "2026-12-15")], [base, base]);
+    // 中间缺的一天也补上：12-14 没成交，沿用 100、成交 0
+    assert.deepStrictEqual(S.totalRows([p("2701", [d("2026-12-11", 100, 10), d("2026-12-15", 120, 4)]), p("2702", b)], null, "LU", "2026-12-15"),
+      [d("2026-12-11", 100, 10), d("2026-12-14", 300, 0), d("2026-12-15", 330, 9)]);
+    assert.deepStrictEqual(S.totalRows([p("2701", a), p("2702", b)], null, "LU", "2026-12-14"), [d("2026-12-11", 100, 10), d("2026-12-14", 310, 11)]);   // 比 ref 晚的线不算
+    assert.deepStrictEqual([S.totalRows([p("2701", a), null, undefined], null, "LU", "").length, S.totalRows([], null, "LU", ""), S.totalRows(null, null, "LU", "")], [2, [], []]);
+    const long = Array.from({ length: 80 }, (_, i) => p(String(i), [d("2026-" + (1000 + i), 1, 1)]));
+    assert.deepStrictEqual([S.totalRows(long, null, "LU", "").length, S.totalRows(long, null, "LU", "")[0].date, S.totalRows(long, null, "LU", "")[69].date], [70, "2026-1010", "2026-1079"]);   // 只留最后 70 个交易日
   }
-  ok("全品种合计：取当月往前 4 个月到往后 12 个月的合约；此刻的持仓按行情加、停止交易的合约不算；日线按交易日加、只留最后 70 根");
+  ok("全品种合计：取当月往前 4 个月到往后 12 个月的合约；此刻的持仓按行情加、停止交易的合约不算；日线按交易日加、只留最后 70 根，哪天没成交持仓沿用上一根");
 
   // ---- 日线「今天这一根」出来时的摇摆：见过的一根不再丢；全品种合计的最后一根加全了才要（数字取自 2026-12-16 收盘后每分钟看一次的真实记录：甲醇 16:06 ~ 16:56 翻了 20 多次）
   {
@@ -448,10 +460,13 @@ const [NEW, OLD] = S.KLINE_URLS;
     assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: "2026-12-16", position: 50 } })), "LU2702");              // 还在交易、日线还没有今天这一根
     assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: "2026-12-16 21:05:00", position: 50 } })), "LU2702");   // 夜盘里行情日期照样不比 ref 早
     assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: "2026-12-15", position: 50 } })), null);                  // 行情日期比 ref 早：停止交易了，不算它
+    assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: REF, position: 0.11 } })), "LU2702");                  // 缺着的合约占全品种持仓 1% 以上（0.11 / 10.11）：照旧算它没凑齐
+    assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: REF, position: 0.09 } })), null);                      // 差一点不到 1%：当它今天没成交（持仓沿用上一根），不作废
+    assert.strictEqual(S.totalsIncomplete(lag, "LU", REF, PREV, Object.assign({}, quotes, { LU2702: { date: REF, position: 0 } })), null);                          // 已经没有持仓了：更不算
     assert.deepStrictEqual([S.totalsIncomplete(lag, "LU", REF, null, quotes), S.totalsIncomplete(lag, "LU", REF, PREV, null), S.totalsIncomplete(null, "LU", REF, PREV, quotes), S.totalsIncomplete(lag, "LU", "", PREV, quotes)],
       [null, null, null, null]);                                                                                                                                   // 没法判的时候不下结论
   }
-  ok("日线摇摆：见过的一根不丢；合计的最后一根——还在交易的合约都有今天这一根才要，停了的、刚上市的、没法判的不算");
+  ok("日线摇摆：见过的一根不丢；合计的最后一根——还在交易的合约都有今天这一根才要，停了的、刚上市的、没法判的不算，持仓不到全品种 1% 的小合约也不算");
 
   // ---- 收盘后「今天这一根」出来了、全品种合计还没到齐：接着用上一版合计，日线（和主力合约自己的）截到它的最后一根（sources.holdDaily）
   {

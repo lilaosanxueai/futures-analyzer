@@ -346,38 +346,63 @@
       second: held.length > 1 ? held[1].code : null };
   }
 
-  /**
-   * 各月份合约的日线加成全品种合计：每个交易日一行 { date, hold, volume }，按日期升序，只留最后 70 个交易日。
-   * 哪个合约哪一天没有线（没人做、没成交）那天就不加——和交易所的「没成交就没有这一天的数」是一个意思。
-   * parts = 每个合约的日线（parseDaily 的结果，不要的可以不给）
-   */
-  function totalRows(parts) {
-    const by = {};
-    for (const rows of parts || []) {
-      for (const r of rows || []) {
-        const t = by[r.date] || (by[r.date] = [0, 0]);
-        t[0] += r.hold || 0;
-        t[1] += r.volume || 0;
+  /** 各月份合约的日线加成全品种合计：每个交易日一行 { date, hold, volume }，按日期升序，只留最后 70 个交易日（电脑版 _total_rows 逐行对应）。
+   * 哪个合约哪一天没有线，持仓就沿用它上一根的、成交记 0。新浪的日线对成交稀少的合约会缺日子（2026-12-24 数过：48 个品种的 17 个月份合约，
+   * 热卷 2708 最近 70 个交易日缺 26 天），缺的那天不一定没成交——这只是最近似：不加的话整份合计少它全部持仓，沿用上一根最多差它那一天的增减
+   * （8 月中旬以来只缺一天的 432 处：误差中位是全品种持仓的 0.0007%，九成在 0.3% 以内、最大 0.68%；不加的话中位 0.013%）。
+   * 上市之前的不算；停止交易之后（最后一根以后、行情日期又比 ref 早的，或者已经没有持仓的）也不算。以前是「没有线那天就不加」：合计的曲线上留着一个个小坑。
+   * parts = [{ mo, rows }]（各月份合约的日线）；quotes = 认主力合约那批行情（判还在不在交易）；ref = 最后一根走完的日期（比它晚的线不算） */
+  function totalRows(parts, quotes, pfx, ref) {
+    const all = {}, mine = [];
+    for (const x of parts || []) {
+      if (!x) continue;
+      const hold = {};
+      for (const r of x.rows || []) if (!ref || r.date <= ref) hold[r.date] = [r.hold || 0, r.volume || 0];
+      const ds = Object.keys(hold).sort();
+      if (!ds.length) continue;
+      for (const d of ds) all[d] = true;
+      const q = quotes && quotes[pfx + x.mo];
+      mine.push({ hold: hold, last: ds[ds.length - 1], alive: !!q && q.position > 0 && String(q.date || "") >= (ref || ds[ds.length - 1]) });
+    }
+    const days = Object.keys(all).sort(), by = {};
+    for (const m of mine) {
+      let cur = null;
+      for (const d of days) {
+        if (m.hold[d]) cur = m.hold[d];
+        else if (!cur || (d > m.last && !m.alive)) continue;
+        const t = by[d] || (by[d] = [0, 0]);
+        t[0] += cur[0];
+        t[1] += m.hold[d] ? cur[1] : 0;
       }
     }
-    return Object.keys(by).sort().slice(-70).map(date => ({ date: date, hold: by[date][0], volume: by[date][1] }));
+    return days.slice(-70).map(date => ({ date: date, hold: by[date][0], volume: by[date][1] }));
   }
+
+  /** 缺「今天这一根」的合约，此刻的持仓不到全品种的这么多：当它今天没成交（持仓沿用上一根），不作废整份合计 */
+  const LACK_MAX_SHARE = 0.01;
 
   /**
    * 全品种合计的最后一根（ref 那一天）加全了没有。收盘后各月份合约的日线不是同时出的：主力合约有了今天这一根、别的月份还没有
    * （上面说的摇摆里，各合约又各走各的），加起来就少那几个合约——不查的话「今日持仓」凭空多出它们的持仓，这份合计还要落到本机用一整天。
    * 规矩：ref 的前一个交易日（prev）有线、行情日期不比 ref 早（还在交易）的合约，必须也有 ref 那一天的一根。
    * 前一天没有线的（刚上市的远月、早就停了的）、行情日期比 ref 早的（停止交易了）、没有行情可对的，都不算它。
+   * 持仓不到全品种 1% 的也不算它——它这一天多半就是没成交、或者成交极少，日线缺这一根，持仓沿用上一根（totalRows）。2026-12-24 拿 48 个品种最近 70 个交易日数过：
+   * 合计被作废 404 个品种·日（12%），98% 只是因为这么一个小合约——纯碱 2711 只有 64 手、两天没有线，整份合计作废，读数掉回主连的口径一整天。
    * parts = [{ mo, rows }]（各月份合约的日线，没上市的是 null）；quotes = 认主力合约那批行情。
    * 返回没凑齐的那个合约的代码；都齐了、或者没法判（没给 prev / quotes）返回 null
    */
   function totalsIncomplete(parts, pfx, ref, prev, quotes) {
     if (!ref || !prev || !quotes) return null;
+    let live = 0;
+    for (const code in quotes) {
+      const q = quotes[code];
+      if (code !== pfx + "0" && code.indexOf(pfx) === 0 && q.position > 0 && String(q.date || "") >= ref) live += q.position;
+    }
     for (const x of parts || []) {
       const rows = x.rows || [];
       if (!rows.length || rows.some(r => r.date === ref) || !rows.some(r => r.date === prev)) continue;
       const q = quotes[pfx + x.mo];
-      if (q && String(q.date || "") >= ref) return pfx + x.mo;
+      if (q && String(q.date || "") >= ref && !(live > 0 && q.position < live * LACK_MAX_SHARE)) return pfx + x.mo;
     }
     return null;
   }

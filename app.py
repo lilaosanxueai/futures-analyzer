@@ -1915,6 +1915,8 @@ async def backup_loop():
 
 
 async def _warmup():
+    # ★ 逐笔回放的合计：开机就在后台备好（头一回 11 个品种要一分来钟）；_warm_history 认得它，点复盘时等它、不重做
+    _HIST_WARM["task"] = asyncio.create_task(_hist_warm_job())
     try:
         await call_ak(ak.futures_zh_spot, symbol="RB0", market="CF", adjust="0")
         await call_ak(ak.futures_zh_daily_sina, symbol="RB0")
@@ -2505,6 +2507,9 @@ async def lifespan(_app):
               care_task, ths_task, backup_task, poshealth_task, report_task, selfcheck_task,
               fillsauto_task, brief_task, obs_task):
         t.cancel()
+    if _HIST_WARM.get("task") is not None:      # 后台备合计的那一个也收掉
+        _HIST_WARM["task"].cancel()
+        _HIST_WARM["task"] = None
 
 
 app = FastAPI(title="期货心理博弈分析助手", lifespan=lifespan)
@@ -4028,43 +4033,192 @@ def _lacks_ref(rows: Optional[list], ref: str, prev: str, quotes: dict, code: st
     return bool(q) and str(q[2])[:10] >= ref
 
 
+_LACK_MAX_SHARE = 0.01     # 缺「今天这一根」的合约，此刻的持仓不到全品种的这么多：当它今天没成交，持仓沿用上一根，不作废整份合计
+
+
+def _total_rows(parts: dict, ref: str, alive: set) -> list:
+    """各月份合约的日线加成全品种合计（纯函数，安卓版 sources.totalRows 逐行对应）：[{date, hold, volume}]，升序。
+    parts = {合约代码: 日线}，ref = 最后一根走完的日期，alive = 还在交易的合约（行情日期不比 ref 早、还有持仓）。
+    哪个合约哪一天没有线，持仓就沿用它上一根的、成交记 0。新浪的日线对成交稀少的合约会缺日子（2026-12-24 数过：48 个品种的 17 个月份合约，
+    热卷 2708 最近 70 个交易日缺 26 天），缺的那天不一定没成交——前后两根的持仓 2,383 处里有 1,725 处不一样，所以这只是最近似：
+    不加的话整份合计少它全部持仓，沿用上一根最多差它那一天的增减（8 月中旬以来只缺一天的 432 处：误差中位是全品种持仓的 0.0007%，
+    九成在 0.3% 以内、最大 0.68%；不加的话中位 0.013%）。上市之前的不算；停止交易之后（最后一根以后、又不在 alive 里的）也不算"""
+    mine: dict = {}
+    for code, rows in parts.items():
+        m = {}
+        for r in rows or []:
+            d = str(r.get("date") or "")[:10]
+            if d and d <= ref:
+                m[d] = (_num(r.get("hold")) or 0.0, _num(r.get("volume")) or 0.0)
+        if m:
+            mine[code] = m
+    dates = sorted({d for m in mine.values() for d in m})
+    by: dict = {}
+    for code, m in mine.items():
+        cur = None
+        last = max(m)
+        for d in dates:
+            if d in m:
+                cur = m[d]
+            elif cur is None or (d > last and code not in alive):
+                continue
+            t = by.setdefault(d, [0.0, 0.0])
+            t[0] += cur[0]
+            t[1] += cur[1] if d in m else 0.0
+    return [{"date": d, "hold": t[0], "volume": t[1]} for d, t in sorted(by.items())]
+
+
+_TOTALS_HIST_FILE = BASE_DIR / "totals_hist.json"    # 逐笔回放用的全品种合计（更早的那一段），从新浪各月份合约的日线加出来的；不进 git
+_totals_hist: dict = {}                              # pfx → {"from", "last", "hold": {日期: 持仓}}，内存里的；头一回用的时候从文件读
+_hist_fetches = asyncio.Semaphore(6)                 # 做历史合计时同时发出去的日线请求：十来个品种一起做，别一下子压过去
+_HIST_WARM: dict = {}                                 # 开机后台备合计的那个任务（_hist_warm_job）：{"task": Task}；点复盘时它还在做就等它，不重复取
+
+
+def _months_back_to(first: str, last: str) -> list:
+    """从 first 那个月（"2026-04"）往前 12 个月起，到 last 那个月（"2712"）为止的月份代码（"2504" 这种），升序"""
+    y, m = int(first[:4]), int(first[5:7])
+    y, m = y + (m - 13) // 12, (m - 13) % 12 + 1
+    out = []
+    while True:
+        out.append(f"{y % 100:02d}{m:02d}")
+        if out[-1] == last:
+            return out
+        m += 1
+        if m > 12:
+            m, y = 1, y + 1
+
+
+def _replay_since() -> str:
+    """逐笔回放的全品种合计从哪一天起要有：最早那笔成交往前推 40 天（5 日、20 日的窗口都够），再退到月初——
+    月份合约从那个月往前 12 个月起取，那个月起每个交易日活着的合约都在里面，合计一个不漏。没有成交返回空"""
+    try:
+        ts = [t.get("ts") for t in _load_full_trades() if t.get("ts")]
+    except Exception:
+        return ""
+    if not ts:
+        return ""
+    return (datetime.fromtimestamp(min(ts) / 1000).date() - timedelta(days=40)).replace(day=1).isoformat()
+
+
+async def _history_total(symbol: str, since: str, daily: list) -> dict:
+    """更早那一段的全品种合计（逐笔回放用）：{日期: 持仓}，从 since 到最近一根走完的日线都有。
+    为什么要有：_variety_total 只给最近 70 个交易日（读数最多看 61 根），可 2026 年的成交 84% 在 6 月～8 月——2026-12-24 数过，
+    643 笔里 279 笔（43%）逐笔回放的「5 日资金状态」和按合计算的不一样，「逆5日资金」这个标签 53 笔不一样。
+    做法：各月份合约的日线（交割了的也查得到，新浪一直留着）从头加一遍（_total_rows），做一次落到 totals_hist.json；
+    那以后只要它接得上最近这 70 根（_variety_total 管的那一段的头一天之前有数）就一直用，接不上（三个多月没开过 App）再重做。
+    哪一步没成返回 {}（那几笔照旧按主连算，下一次再试）：不拿缺着的数当合计"""
+    m = re.fullmatch(r"([A-Za-z]{1,2})0", symbol or "")
+    done = [r for r in daily or [] if not r.get("live") and _num(r.get("close")) is not None]
+    if not m or not since or len(done) < 75 or m.group(1).upper() in _CFFEX_PREFIX:
+        return {}
+    pfx = m.group(1).upper()
+    ref = str(done[-1].get("date") or "")[:10]
+    if not _totals_hist:
+        try:
+            _totals_hist.update(json.loads(_TOTALS_HIST_FILE.read_text(encoding="utf-8")) or {})
+        except Exception:
+            pass
+    need = str(done[-71].get("date") or "")[:10]      # 最近 70 根归 _variety_total 管；它头一天之前的那一天，这里得有
+    got = _totals_hist.get(pfx) or {}
+    if got.get("from", "") <= since and got.get("last", "") >= need and isinstance(got.get("hold"), dict):
+        return {d: h for d, h in got["hold"].items() if d >= since}
+
+    async def one(code: str):
+        async with _hist_fetches:
+            return await _month_daily(code, ref)
+
+    parts: dict = {}
+    for code in [f"{pfx}{mo}" for mo in _months_back_to(since[:7], _total_months()[-1])]:
+        parts[code] = await one(code)
+    if any(rows is None for rows in parts.values()):
+        return {}          # 有合约的日线从来没取到过
+    mq = await _month_quotes(pfx)
+    if not mq:
+        return {}
+    alive = {code for code, (v, h, d) in mq.items() if code != f"{pfx}0" and h > 0 and str(d)[:10] >= ref}
+    hold = {r["date"]: r["hold"] for r in _total_rows(parts, ref, alive) if r["date"] >= since}
+    if len(hold) < 61:
+        return {}
+    _totals_hist[pfx] = {"from": since, "last": max(hold), "hold": hold}
+    try:
+        _TOTALS_HIST_FILE.write_text(json.dumps(_totals_hist, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return dict(hold)
+
+
+async def _warm_history(symbols: list) -> str:
+    """先把这几个品种更早那一段的全品种合计备好——头一回 11 个品种要一分来钟（2026-12-25 量的 62.8 秒），所以开机就在后台先做（_hist_warm_job），
+    这里它在做就等它做完；给 AI 的说明里那句话也在这里拼：合计从哪一天起都有，哪个品种没做成的（最近 70 个交易日以外的成交按主连算）写出来。没有成交返回空"""
+    since = _replay_since()
+    symbols = sorted(set(symbols))
+    if not since or not symbols:
+        return ""
+    task = _HIST_WARM.get("task")
+    if task is not None and task is not asyncio.current_task() and not task.done():
+        try:
+            await asyncio.shield(task)     # 开机后台那一份还在做：等它做完再查，不重复取一遍（shield：请求这一边断了也不打断它）
+        except Exception:
+            pass
+
+    async def one(sym: str):
+        try:
+            return sym, await _history_total(sym, since, await get_daily(sym))
+        except Exception:
+            return sym, {}
+
+    got = dict(await asyncio.gather(*(one(s) for s in symbols)))
+    ok = [s for s in symbols if got.get(s)]
+    if not ok:
+        return "5 日资金状态里的持仓按主连算（全品种合计没做出来）。"
+    lacking = [s for s in symbols if not got.get(s)]
+    tail = f"；{'、'.join(lacking)} 最近 70 个交易日以外的成交按主连算" if lacking else ""
+    return f"5 日资金状态里的持仓按全品种所有月份合约加起来算（{min(min(got[s]) for s in ok)} 起的成交{tail}）。"
+
+
+async def _hist_warm_job() -> None:
+    """开机后台把逐笔回放要用的更早那一段合计备好：有过成交的品种都做一遍。放到点复盘的时候现做，头一回得干等一分来钟"""
+    try:
+        await _warm_history(sorted({t["symbol"] for t in _load_full_trades() if t.get("symbol")}))
+    except Exception:
+        pass
+
+
 async def _sum_months(pfx: str, ref: str, prev: Optional[str] = None, quotes: Optional[dict] = None) -> Optional[list]:
-    """各月份合约的日线加成全品种合计：[{date, hold, volume}]，升序，最近 70 个交易日。哪个合约哪一天没有线那天就不加。
-    加不成返回 None：有合约的日线从来没人取到过（少一个月份就少一截，不拿缺着的数当合计）；主力合约自己的日线还没有 ref 那一根
-    （收盘后各月份合约的日线不是同时出的，它都没有，别的高几个数字加起来少它一截）；加起来不到 61 个交易日；最后一根不是 ref。
+    """各月份合约的日线加成全品种合计：[{date, hold, volume}]，升序，最近 70 个交易日（_total_rows：哪个合约哪一天没有线，持仓就沿用它上一根的、成交记 0）。加不成返回 None：有合约的日线从来没人取到过（少一个月份就少一截，不拿缺着的数当合计）；主力合约自己的日线
+    还没有 ref 那一根（收盘后各月份合约的日线不是同时出的，它都没有，别的高几个数字加起来少它一截）；加起来不到 61 个交易日；最后一根不是 ref。
     prev / quotes 给了的话再多一条：前一个交易日有线、还在交易的合约都必须有 ref 那一天的一根（_lacks_ref）——「今天这一根」出来的时候
-    来回摇摆（_merge_daily），各合约又各走各的，哪个月份少了，加起来就少它那一截。
-    缺着的合约每个都催一遍（马上重取，同一个合约一分钟内不重复发），最后还有缺的才不给——碰到第一个缺的就回头，别的合约永远轮不到重取"""
+    来回摇摆（_merge_daily），各合约又各走各的，哪个月份少了，加起来就少它那一截。缺着的合约每个都催一遍（马上重取，同一个合约一分钟内不重复发），
+    最后还缺的：持仓不到全品种 1% 的不算——它这一天多半就是没成交、或者成交极少，日线缺这一根（2026-12-24 拿 48 个品种最近 70 个交易日数过：合计被作废 404 个品种·日，
+    12%，其中 98% 只是因为这么一个小合约——纯碱 2711 只有 64 手、两天没有线，整份合计作废，读数掉回主连的口径一整天）；1% 以上的照旧不给"""
     dom = _dom_cache.get(pfx)
     dom = dom[1] if dom else None
-    totals: dict = {}
+    parts: dict = {}
     lacking: list[str] = []
     for code in [f"{pfx}{mo}" for mo in _total_months()]:
         rows = await _month_daily(code, ref)
         if rows is None:
             return None
         if prev is not None and quotes is not None and _lacks_ref(rows, ref, prev, quotes, code):
-            # 还在交易、日线还没有 ref 那一根：多半是刚出、缓存里还是旧的——马上重取一次看；还没有就不加
+            # 还在交易、日线还没有 ref 那一根：多半是刚出、缓存里还是旧的——马上重取一次看；还没有的先记下，最后按它有多大再定
             rows = await _month_daily(code, ref, True)
             if rows is None:
                 return None
             if _lacks_ref(rows, ref, prev, quotes, code):
                 lacking.append(code)
-        for r in rows[-80:]:
-            d = str(r.get("date") or "")[:10]
-            if d > ref:
-                continue
-            t = totals.setdefault(d, [0.0, 0.0])
-            t[0] += _num(r.get("hold")) or 0
-            t[1] += _num(r.get("volume")) or 0
         if code == dom and (not rows or str(rows[-1].get("date"))[:10] != ref):
             return None
-    if lacking:
+        parts[code] = rows
+    mq = quotes or {}
+    alive = {code for code, (v, h, d) in mq.items() if code != f"{pfx}0" and h > 0 and str(d)[:10] >= ref}
+    live = sum(mq[code][1] for code in alive)
+    for code in lacking:
+        if live <= 0 or mq[code][1] >= live * _LACK_MAX_SHARE:
+            return None          # 持仓占全品种 1% 以上：它少一截不能当没有，照旧不给
+    rows = _total_rows(parts, ref, alive)
+    if len(rows) < 61 or rows[-1]["date"] != ref:
         return None
-    dates = sorted(totals)
-    if len(dates) < 61 or dates[-1] != ref:
-        return None
-    return [{"date": d, "hold": totals[d][0], "volume": totals[d][1]} for d in dates[-70:]]
+    return rows[-70:]
 
 
 async def _variety_total(symbol: str, daily: list) -> Optional[dict]:
@@ -10299,10 +10453,11 @@ async def ai_review_save(body: ReviewSaveIn):
 
 async def _daily_bars_for(symbol: str, totals: bool = False) -> list[dict]:
     """get_daily 标准化为升序日线（date/high/low/close/oi），失败返回空。
-    totals=True：持仓那一列换成全品种所有月份合约加起来的（_variety_total 的日线，只有最近 70 个交易日有；更早的日期还是主连自己的）。
-    为什么：主连的持仓只是背后那一个合约的，换月过来那天凭空多一截（psychology.capital_flow）。2026-12-21 拿 9 月以来的 106 笔成交数过：
-    逐笔回放的「5 日资金状态」有 35 笔（33%）不一样，全是增减方向反过来的——品种博弈页按合计算、逐笔回放按主连算，同一个市场两种说法。
-    逐笔回放用它（两个复盘入口）；闸门回测、模拟回测要整段同一个口径，合计的日线只有这 70 根，还按主连"""
+    totals=True：持仓那一列换成全品种所有月份合约加起来的。两段接起来：最近 70 个交易日用 _variety_total 的（和品种博弈页同一份），
+    更早的用 _history_total 的（从最早那笔成交往前 40 天起，各月份合约的日线从头加，落在 totals_hist.json）；两段都没有的日期还是主连自己的。
+    为什么：主连的持仓只是背后那一个合约的，换月过来那天凭空多一截（psychology.capital_flow）。2026-12-24 拿全部 643 笔成交数过：
+    逐笔回放的「5 日资金状态」有 288 笔（45%）和按合计算的不一样，「逆5日资金」这个标签 53 笔——品种博弈页按合计算、逐笔回放按主连算，同一个市场两种说法。
+    逐笔回放用它（两个复盘入口）；闸门回测、模拟回测要整段同一个口径，还按主连"""
     try:
         rows = await get_daily(symbol)
     except Exception:
@@ -10322,13 +10477,20 @@ async def _daily_bars_for(symbol: str, totals: bool = False) -> list[dict]:
             bars.append(bar)
     bars.sort(key=lambda b: b["date"])
     if totals and bars:
+        hold: dict = {}
+        try:
+            since = _replay_since()
+            if since:
+                hold.update(await _history_total(symbol, since, rows))
+        except Exception:
+            pass
         try:
             tot = await _variety_total(symbol, rows)
         except Exception:
             tot = None
         if tot:
-            hold = {str(x.get("date") or "")[:10]: x.get("hold") for x in tot.get("rows") or []}
-            bars = [dict(b, oi=float(hold[b["date"]])) if hold.get(b["date"]) else b for b in bars]
+            hold.update({str(x.get("date") or "")[:10]: x.get("hold") for x in tot.get("rows") or []})
+        bars = [dict(b, oi=float(hold[b["date"]])) if hold.get(b["date"]) else b for b in bars]
     return bars
 
 
@@ -10564,6 +10726,7 @@ async def ai_trade_review(body: TradeReviewIn):
     # 盘面回放：预载涉及品种的日线（V8 队列串行，但每品种 30 分钟缓存，只拉一次）
     # 与 15 分钟线（约 2 个月覆盖——持有窗口在其内的交易 MFE/MAE 用日内精度）
     symbols_involved = sorted({t["symbol"] for t in closed})
+    basis_note = await _warm_history(symbols_involved) or "5 日资金状态里的持仓按主连算。"   # 更早那一段的合计先备好（几个品种同时做），说明里那句也它给
     bars_map, m15_map = {}, {}
     for s in symbols_involved:
         bars_map[s] = await _daily_bars_for(s, totals=True)
@@ -10617,7 +10780,7 @@ async def ai_trade_review(body: TradeReviewIn):
 【汇总统计】
 {chr(10).join(stat_lines)}
 
-【逐笔明细】（最多最近 40 笔。每笔末尾 [ ] 内为入场时刻的盘面位置：60 日分位/距 MA20/5 日资金状态/当日区间位置，以及持有期最大浮盈/浮亏与浮盈兑现率——日线粒度近似，夜盘成交归属下一交易日。5 日资金状态里的持仓，最近 70 个交易日的成交按全品种所有月份合约加起来算，更早的按主连算。其中的"行为标签"只是对入场位置的客观描述，它和盈亏有没有关系要看数字，不要直接当成错误）
+【逐笔明细】（最多最近 40 笔。每笔末尾 [ ] 内为入场时刻的盘面位置：60 日分位/距 MA20/5 日资金状态/当日区间位置，以及持有期最大浮盈/浮亏与浮盈兑现率——日线粒度近似，夜盘成交归属下一交易日。{basis_note}其中的"行为标签"只是对入场位置的客观描述，它和盈亏有没有关系要看数字，不要直接当成错误）
 {chr(10).join(detail)}
 
 【当前持仓】

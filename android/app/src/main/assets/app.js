@@ -388,7 +388,8 @@
    * 不拿缺着的数当合计用）；接口答了话、只是这个月份没有线（没上市）的，跳过。
    * 做不成返回 null：①加起来不到 61 个交易日；②最后一根不是 ref；③还有在交易的合约日线没有 ref 那一根——
    * 收盘后各月份合约的日线不是同时出的（「今天这一根」出来的时候还来回摇摆，见 sources.mergeDaily），主力合约自己的先看，
-   * 别的合约最后一起看（sources.totalsIncomplete）：少一个月份，加起来就少一截。有合约没取到（抛出去，getTotals 接住）也一样。都等下一次重算再试
+   * 别的合约最后一起看（sources.totalsIncomplete）：少一个月份，加起来就少一截；持仓不到全品种 1% 的小合约不算（它多半就是今天没成交，
+   * 持仓沿用上一根，见 sources.totalRows）。有合约没取到（抛出去，getTotals 接住）也一样。都等下一次重算再试
    */
   async function buildTotals(sym, ref, daily) {
     const pfx = pfxOf(sym), months = S.totalMonths(Date.now()), parts = [];
@@ -399,11 +400,12 @@
         if (!rows && String(text).indexOf("(null)") < 0) throw new Error("月份合约 " + pfx + mo + " 的日线看不懂");
         return { mo: mo, rows: rows };
       })));
-      for (const x of got) if (x.rows) parts.push(x.rows);
+      for (const x of got) if (x.rows) parts.push(x);
       const domPart = got.find(x => x.rows && pfx + x.mo === st.dom[sym]);
       if (domPart && String(domPart.rows[domPart.rows.length - 1].date).slice(0, 10) !== ref) return null;
     }
-    const rows = S.totalRows(parts);
+    // 哪个合约哪一天没有线就当它没成交：持仓沿用上一根的、成交是 0；还在交易的合约按认主力合约那批行情判
+    const rows = S.totalRows(parts, st.domQ[sym], pfx, ref);
     if (rows.length < 61 || rows[rows.length - 1].date !== ref) return null;
     // ref 的前一个交易日：连续合约日线里 ref 那一根的前一根
     const i = daily.findIndex(r => String(r.date).slice(0, 10) === ref);
