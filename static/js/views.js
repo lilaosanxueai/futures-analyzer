@@ -1856,7 +1856,8 @@ ${(() => {
       el.innerHTML = (rows
         ? '<table class="table"><thead><tr><th>规则</th><th>模式</th><th class="r">样本</th><th class="r">5日期望</th><th class="r">胜率</th><th class="r">3日期望</th><th class="r">最差</th><th class="r">5日95%逆行</th></tr></thead><tbody>' + rows + "</tbody></table>"
         : '<div class="empty">样本不足（自选品种历史太短）</div>') + unb +
-        '<div class="hint">口径：日级近似条件触发后按被拦方向模拟开仓的前向收盘收益；期望为负=闸门拦得值。品种范围为当前自选。</div>';
+        '<div class="hint">口径：日级近似条件触发后按被拦方向模拟开仓的前向收盘收益；期望为负=闸门拦得值。品种范围为当前自选。' +
+        (d.basis_note ? esc(d.basis_note) + "。" : "") + '</div>';
     } catch (e) {
       el.innerHTML = '<span style="color:var(--danger)">回测失败：' + esc(e.message) + "</span>";
     }

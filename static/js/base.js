@@ -593,7 +593,9 @@
               (bt.exp_pct > 0 ? "+" : "") + bt.exp_pct + '%/笔</b> · 均持 ' + bt.avg_bars + ' bar · 最差 ' + bt.worst + '% / 最好 +' + bt.best + '%' +
               '<br>多 ' + (bt.long_n || 0) + ' 笔(胜率' + (bt.long_wr != null ? bt.long_wr + "%" : "--") + '，期望' + (bt.long_exp > 0 ? "+" : "") + (bt.long_exp != null ? bt.long_exp : "--") + '%)' +
               ' ｜ 空 ' + (bt.short_n || 0) + ' 笔(胜率' + (bt.short_wr != null ? bt.short_wr + "%" : "--") + '，期望' + (bt.short_exp > 0 ? "+" : "") + (bt.short_exp != null ? bt.short_exp : "--") + '%)' +
-              ' <span class="muted">品种: ' + (bt.universe || []).join(",") + '</span></span>';
+              ' <span class="muted">品种: ' + (bt.universe || []).join(",") + '</span>' +
+              (bt.basis_note ? '<br><span class="muted">' + FA.esc(bt.basis_note) + '</span>' : '') +
+              '</span>';
           } catch (e) {
             body.innerHTML = '<span class="muted small">回测失败：' + FA.esc(e.message) + "</span>";
           }

@@ -4072,6 +4072,8 @@ _TOTALS_HIST_FILE = BASE_DIR / "totals_hist.json"    # 逐笔回放用的全品�
 _totals_hist: dict = {}                              # pfx → {"from", "last", "hold": {日期: 持仓}}，内存里的；头一回用的时候从文件读
 _hist_fetches = asyncio.Semaphore(6)                 # 做历史合计时同时发出去的日线请求：十来个品种一起做，别一下子压过去
 _HIST_WARM: dict = {}                                 # 开机后台备合计的那个任务（_hist_warm_job）：{"task": Task}；点复盘时它还在做就等它，不重复取
+_BT_TOTALS_SINCE = "2021-01-01"                       # 闸门回测里用持仓的那条（G3）、模拟回测：持仓按全品种合计，从这一天起有——
+                                                      # 新浪各月份合约的日线一直留到 2020 年初上市的合约（2026-12-25 查过：甲醇 / 螺纹 / PTA 一个不缺，豆粕缺的只是它本来就没有的月份）
 
 
 def _months_back_to(first: str, last: str) -> list:
@@ -4100,13 +4102,14 @@ def _replay_since() -> str:
     return (datetime.fromtimestamp(min(ts) / 1000).date() - timedelta(days=40)).replace(day=1).isoformat()
 
 
-async def _history_total(symbol: str, since: str, daily: list) -> dict:
+async def _history_total(symbol: str, since: str, daily: list, build: bool = True) -> dict:
     """更早那一段的全品种合计（逐笔回放用）：{日期: 持仓}，从 since 到最近一根走完的日线都有。
     为什么要有：_variety_total 只给最近 70 个交易日（读数最多看 61 根），可 2026 年的成交 84% 在 6 月～8 月——2026-12-24 数过，
     643 笔里 279 笔（43%）逐笔回放的「5 日资金状态」和按合计算的不一样，「逆5日资金」这个标签 53 笔不一样。
     做法：各月份合约的日线（交割了的也查得到，新浪一直留着）从头加一遍（_total_rows），做一次落到 totals_hist.json；
     那以后只要它接得上最近这 70 根（_variety_total 管的那一段的头一天之前有数）就一直用，接不上（三个多月没开过 App）再重做。
-    哪一步没成返回 {}（那几笔照旧按主连算，下一次再试）：不拿缺着的数当合计"""
+    哪一步没成返回 {}（那几笔照旧按主连算，下一次再试）：不拿缺着的数当合计。
+    build=False：这回不做（闸门回测、模拟回测那种不好让请求干等的地方）——文件里有的那一段照给，哪怕它接不上最近 70 根；接不上的日子由调用方按主连算"""
     m = re.fullmatch(r"([A-Za-z]{1,2})0", symbol or "")
     done = [r for r in daily or [] if not r.get("live") and _num(r.get("close")) is not None]
     if not m or not since or len(done) < 75 or m.group(1).upper() in _CFFEX_PREFIX:
@@ -4120,8 +4123,11 @@ async def _history_total(symbol: str, since: str, daily: list) -> dict:
             pass
     need = str(done[-71].get("date") or "")[:10]      # 最近 70 根归 _variety_total 管；它头一天之前的那一天，这里得有
     got = _totals_hist.get(pfx) or {}
-    if got.get("from", "") <= since and got.get("last", "") >= need and isinstance(got.get("hold"), dict):
+    cached = isinstance(got.get("hold"), dict)
+    if cached and got.get("from", "") <= since and got.get("last", "") >= need:
         return {d: h for d, h in got["hold"].items() if d >= since}
+    if not build:
+        return {d: h for d, h in got["hold"].items() if d >= since} if cached else {}
 
     async def one(code: str):
         async with _hist_fetches:
@@ -4141,16 +4147,20 @@ async def _history_total(symbol: str, since: str, daily: list) -> dict:
         return {}
     _totals_hist[pfx] = {"from": since, "last": max(hold), "hold": hold}
     try:
-        _TOTALS_HIST_FILE.write_text(json.dumps(_totals_hist, ensure_ascii=False), encoding="utf-8")
+        side = _TOTALS_HIST_FILE.with_name(_TOTALS_HIST_FILE.name + ".tmp")
+        side.write_text(json.dumps(_totals_hist, ensure_ascii=False), encoding="utf-8")
+        os.replace(side, _TOTALS_HIST_FILE)      # 先写在旁边再换名：另一个进程正好在读，也不会读到写了一半的
     except Exception:
         pass
     return dict(hold)
 
 
-async def _warm_history(symbols: list) -> str:
+async def _warm_history(symbols: list, since: Optional[str] = None) -> str:
     """先把这几个品种更早那一段的全品种合计备好——头一回 11 个品种要一分来钟（2026-12-25 量的 62.8 秒），所以开机就在后台先做（_hist_warm_job），
-    这里它在做就等它做完；给 AI 的说明里那句话也在这里拼：合计从哪一天起都有，哪个品种没做成的（最近 70 个交易日以外的成交按主连算）写出来。没有成交返回空"""
-    since = _replay_since()
+    这里它在做就等它做完；给 AI 的说明里那句话也在这里拼：合计从哪一天起都有，哪个品种没做成的（最近 70 个交易日以外的成交按主连算）写出来。
+    since 不给就是逐笔回放用的那个（最早那笔成交往前 40 天、退到月初），没有成交返回空"""
+    replay = _replay_since()
+    since = since or replay
     symbols = sorted(set(symbols))
     if not since or not symbols:
         return ""
@@ -4173,13 +4183,23 @@ async def _warm_history(symbols: list) -> str:
         return "5 日资金状态里的持仓按主连算（全品种合计没做出来）。"
     lacking = [s for s in symbols if not got.get(s)]
     tail = f"；{'、'.join(lacking)} 最近 70 个交易日以外的成交按主连算" if lacking else ""
-    return f"5 日资金状态里的持仓按全品种所有月份合约加起来算（{min(min(got[s]) for s in ok)} 起的成交{tail}）。"
+    return f"5 日资金状态里的持仓按全品种所有月份合约加起来算（{max(replay, min(min(got[s]) for s in ok))} 起的成交{tail}）。"
+
+
+def _bust_bt_caches() -> None:
+    """两个回测的缓存作废：下一次点开重算。key 得换成一个谁都对不上的、ts 归到负无穷——只把 key 设成 None 不行：
+    不带品种的那一次调用 key 本来就是 None，空的那份会被当成现成的，最长一整天（2026-12-25 拿真实数据走的时候撞到过）"""
+    _gate_bt_cache.update({"key": "!stale", "ts": -1e18, "stats": {}})
+    _sim_bt_cache.update({"key": "!stale", "ts": -1e18})
 
 
 async def _hist_warm_job() -> None:
-    """开机后台把逐笔回放要用的更早那一段合计备好：有过成交的品种都做一遍。放到点复盘的时候现做，头一回得干等一分来钟"""
+    """开机后台把合计备好：有过成交的品种（逐笔回放用）+ 回测要看的那几个品种（闸门回测里用持仓的 G3、模拟回测也按合计算，从 _BT_TOTALS_SINCE 起）。
+    放到点复盘的时候现做，头一回得干等一分来钟。备好以后两个回测的缓存作废：它们开机时可能先按手里已有的那一段算过一遍"""
     try:
-        await _warm_history(sorted({t["symbol"] for t in _load_full_trades() if t.get("symbol")}))
+        watch = sorted(_MONITOR["watch"])[:12] or _BT_UNIVERSE_FALLBACK
+        await _warm_history(sorted({t["symbol"] for t in _load_full_trades() if t.get("symbol")} | set(watch)), since=_BT_TOTALS_SINCE)
+        _bust_bt_caches()
     except Exception:
         pass
 
@@ -4703,8 +4723,9 @@ _BT_RULE_NAMES = {
     "G4": "追涨（日内高位急涨做多）",
 }
 _BT_UNBACKTESTABLE = ["G5", "G6", "G7", "G8", "G9", "G10", "G11"]  # 持仓/账户状态类，无市场回测
-_gate_bt_cache: dict = {"key": None, "ts": 0.0, "stats": {}}
+_gate_bt_cache: dict = {"key": "!none", "ts": -1e18, "stats": {}}     # 一开头就是「谁都对不上、早过期了」：不带品种的那次调用 key 本来就是 None，不能让一份空的被当成现成的
 GATE_BT_TTL = 86400.0
+BT_EMPTY_TTL = 600.0          # 算出来是空的（多半是没取到日线）只记这么久，过了一会儿再试——不让「样本不足」挂一整天
 
 
 def _bt_features(bars: list[dict], i: int) -> dict:
@@ -4747,19 +4768,46 @@ def _bt_triggers(f: dict) -> list[tuple[str, int]]:
     return out
 
 
+def _g3_basis(s: dict, short: bool = False) -> str:
+    """G3 的持仓口径说明：几个品种按全品种合计、从哪个月起，几个没做成合计按主连。short 给拦截弹窗那一行用"""
+    t, m, since = s.get("basis_total") or 0, s.get("basis_main") or 0, (s.get("since") or "")[:7]
+    if t and not m:
+        return f"持仓按全品种合计（{since} 起）" if short else f"G3 的持仓按全品种合计（{since} 起，{t} 个品种）"
+    if t and m:
+        return (f"持仓：{t} 个品种按全品种合计、{m} 个按主连" if short
+                else f"G3 的持仓：{t} 个品种按全品种合计（{since} 起），{m} 个没做成合计、按主连")
+    return "持仓按主连" if short else "G3 的持仓按主连（全品种合计没做出来）"
+
+
 def _bt_run(bars_map: dict[str, list]) -> dict:
-    """对全部品种日线逐日扫描：规则触发 → 模拟被拦方向开仓的前向收益（1/3/5 日收盘口径）"""
+    """对全部品种日线逐日扫描：规则触发 → 模拟被拦方向开仓的前向收益（1/3/5 日收盘口径）。
+    用持仓的只有 G3：日线带合计（oi_total）的品种，只在「今天和往前 5 天都是合计」的日子上算它——跨在两种口径上的那几天不算，
+    没有合计的品种照旧按主连。所以 G3 的样本、年数只数算过的那些天（别的规则还是全部日线）"""
     acc: dict[str, dict] = {c: {"n": 0, "win": 0, "s1": 0.0, "s3": 0.0, "s5": 0.0,
                                 "worst": 0.0, "best": 0.0, "mae": []} for c in _BT_RULE_NAMES}
+    g3 = {"total": [], "main": [], "days": 0, "since": ""}     # G3 按哪种口径数的品种、数了多少个品种·日、合计从哪天起
     n_days = 0
     for sym, bars in bars_map.items():
         if len(bars) < 70:
             continue
         n_days += len(bars)
+        has_total = any(b.get("oi_total") for b in bars)
+        g3["total" if has_total else "main"].append(sym)
+        if has_total:
+            g3_ok = {i for i in range(60, len(bars) - 5) if bars[i].get("oi_total") and bars[i - 5].get("oi_total")}
+            g3["days"] += len(g3_ok)
+            if g3_ok:
+                first = bars[min(g3_ok) - 5]["date"]
+                g3["since"] = min(g3["since"] or first, first)
+        else:
+            g3_ok = None            # 没有合计的品种：每天都能算，照旧按主连
+            g3["days"] += max(0, len(bars) - 65)
         for i in range(60, len(bars) - 5):
             f = _bt_features(bars, i)
             c0 = bars[i]["close"]
             for code, sign in _bt_triggers(f):
+                if code == "G3" and g3_ok is not None and i not in g3_ok:
+                    continue
                 a = acc[code]
                 r1 = (bars[i + 1]["close"] / c0 - 1) * 100 * sign
                 r3 = (bars[i + 3]["close"] / c0 - 1) * 100 * sign
@@ -4791,11 +4839,14 @@ def _bt_run(bars_map: dict[str, list]) -> dict:
             "worst": round(a["worst"], 1), "best": round(a["best"], 1),
             "p95_mae": round(mae_sorted[min(len(mae_sorted) - 1, int(len(mae_sorted) * 0.95))], 1),
         }
+        if code == "G3":
+            out[code].update(years=round(g3["days"] / 244, 1), basis_total=len(g3["total"]), basis_main=len(g3["main"]), since=g3["since"])
+            out[code]["basis_note"] = _g3_basis(out[code])
     return out
 
 
 async def _ensure_gate_bt(symbols: Optional[list] = None) -> dict:
-    """回测统计（自选品种或默认主力全集；24h 内存缓存）"""
+    """回测统计（自选品种或默认主力全集；24h 内存缓存）。持仓按全品种合计（_BT_TOTALS_SINCE 起），更早那一段只用手头已有的、不现做"""
     key = tuple(sorted(symbols)) if symbols else None
     loop_now = asyncio.get_event_loop().time()
     if _gate_bt_cache["key"] == key and loop_now - _gate_bt_cache["ts"] < GATE_BT_TTL:
@@ -4804,13 +4855,13 @@ async def _ensure_gate_bt(symbols: Optional[list] = None) -> dict:
     bars_map = {}
     for s in syms:
         try:
-            bars = await _daily_bars_for(s)
+            bars = await _daily_bars_for(s, totals=True, since=_BT_TOTALS_SINCE, build=False)
         except Exception:
             bars = []
         if len(bars) >= 70:
             bars_map[s] = bars
     stats = await asyncio.to_thread(_bt_run, bars_map)
-    _gate_bt_cache.update({"key": key, "ts": loop_now, "stats": stats})
+    _gate_bt_cache.update({"key": key, "ts": loop_now if stats else loop_now - GATE_BT_TTL + BT_EMPTY_TTL, "stats": stats})
     return stats
 
 
@@ -4819,7 +4870,8 @@ def _bt_line(code: str, stats: dict) -> str:
     s = stats.get(code)
     if not s or s["n"] < 20:
         return ""
-    return (f"历史回测（约 {s['years']:.0f} 年 {s['n']} 次同模式）：5 日期望 {s['exp5']:+.2f}%、"
+    basis = ("，" + _g3_basis(s, short=True)) if code == "G3" and s.get("basis_note") else ""
+    return (f"历史回测（约 {s['years']:.0f} 年 {s['n']} 次同模式{basis}）：5 日期望 {s['exp5']:+.2f}%、"
             f"胜率 {s['win5']:.0f}%，最差 {s['worst']:+.1f}%，5 日内平均最深逆行 {s['p95_mae']:+.1f}%")
 
 
@@ -4828,7 +4880,7 @@ async def gate_backtest(symbols: str = ""):
     """闸门规则历史回测：市场类规则（G1-G4）的触发期望；账户状态类无市场回测如实标注"""
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()] or None
     stats = await _ensure_gate_bt(syms)
-    return {"ok": True, "stats": stats,
+    return {"ok": True, "stats": stats, "basis_note": (stats.get("G3") or {}).get("basis_note", ""),
             "unbacktestable": [{"code": c, "note": "持仓/账户状态类规则，依赖你的交易记录，无市场回测"} for c in _BT_UNBACKTESTABLE]}
 
 
@@ -5163,22 +5215,41 @@ async def auto_sim_get():
             "hour_stats": _sim_hour_stats()}
 
 
-_sim_bt_cache: dict = {"key": None, "ts": 0.0, "result": {}}
+_sim_bt_cache: dict = {"key": "!none", "ts": -1e18, "result": {}}    # 同 _gate_bt_cache：一开头就是谁都对不上的、早过期了的
+
+
+def _sim_basis_note(basis: dict) -> str:
+    """模拟回测的持仓口径说明：几个品种按全品种合计，哪个品种有几天没做成合计没算，哪个没做成合计按主连"""
+    parts = []
+    if basis["total"]:
+        parts.append(f"{len(basis['total'])} 个品种的持仓按全品种合计")
+    if basis["partial"]:
+        parts.append("、".join(f"{s} 有 {n} 天没做成合计、没算" for s, n in sorted(basis["partial"].items())))
+    if basis["main"]:
+        parts.append("、".join(basis["main"]) + " 没做成合计、按主连")
+    return "；".join(parts)
 
 
 def _sim_bt_run(mb_map: dict[str, list], daily_map: dict[str, list]) -> dict:
     """历史重演自动模拟信号（15 分钟线口径近似）：
     入场=当前 bar 有向(≥0.08%) 且与 2-bar 走势同向（共振近似）+ 当日日线资金增仓同向（顺资金）；
-    出场=触损(当日已走波幅的30%)/触盈(2:1)/当日末bar强平。统计期望/胜率/持仓bar数。"""
+    出场=触损(当日已走波幅的30%)/触盈(2:1)/当日末bar强平。统计期望/胜率/持仓bar数。
+    持仓和实盘的信号一个口径：日线带合计（oi_total）的品种按全品种合计定资金状态，只在「今天和往前 5 天都是合计」的日子上算——
+    那几天之外这个品种不算（跨在两种口径上）；没有合计的品种照旧按主连。basis 里写明谁按哪种"""
     agg = {"n": 0, "win": 0, "ret_sum": 0.0, "bars_held": 0, "worst": 0.0, "best": 0.0,
            "by_dir": {"long": [0, 0, 0.0], "short": [0, 0, 0.0]}}   # [n, win, ret_sum]
+    basis = {"total": [], "main": [], "partial": {}}
     for sym, bars in mb_map.items():
         dly = daily_map.get(sym) or []
+        has_total = any(b.get("oi_total") for b in dly)
         # 日线资金状态按日期索引
-        cap_by_date = {}
+        cap_by_date, ok_days = {}, set()
         if len(dly) >= 25:
             for i in range(5, len(dly)):
+                if has_total and not (dly[i].get("oi_total") and dly[i - 5].get("oi_total")):
+                    continue
                 d = str(dly[i].get("date", ""))[:10]
+                ok_days.add(d)
                 o5 = dly[i].get("oi") or 0
                 o0 = dly[i - 5].get("oi") or 0
                 c1 = dly[i].get("close") or 0
@@ -5190,12 +5261,20 @@ def _sim_bt_run(mb_map: dict[str, list], daily_map: dict[str, list]) -> dict:
                     cap_by_date[d] = "增仓上行"
                 elif adding and c1 < c0:
                     cap_by_date[d] = "增仓下行"
-        # 按 bar 扫描（15 分钟线）
+        # 按 bar 扫描（15 分钟线）。零点以后的夜盘 K 线日期是第二天（原油到 2:30，周五夜的就是周六），日线里没有这种日子：不算
+        dly_dates = {str(b.get("date", ""))[:10] for b in dly}
         by_day: dict[str, list] = {}
         for b in bars:
             by_day.setdefault(str(b["datetime"])[:10], []).append(b)
+        counted = [day for day, dbars in by_day.items() if len(dbars) >= 10 and day in dly_dates]
+        if not has_total:
+            basis["main"].append(sym)
+        elif all(day in ok_days for day in counted):
+            basis["total"].append(sym)
+        else:
+            basis["partial"][sym] = sum(1 for day in counted if day not in ok_days)
         for day, dbars in by_day.items():
-            if len(dbars) < 10:
+            if day not in dly_dates or len(dbars) < 10 or (has_total and day not in ok_days):
                 continue
             cap = cap_by_date.get(day)
             day_hi, day_lo = max(x["high"] for x in dbars), min(x["low"] for x in dbars)
@@ -5254,8 +5333,9 @@ def _sim_bt_run(mb_map: dict[str, list], daily_map: dict[str, list]) -> dict:
                 agg["by_dir"][dd][2] += ret
                 i += 8   # 冷却 2 小时（8 根 15 分钟 bar）
     n = agg["n"]
+    note = _sim_basis_note(basis)
     if not n:
-        return {"n": 0}
+        return {"n": 0, "basis": basis, "basis_note": note}
     bd = agg["by_dir"]
     return {
         "n": n, "win_rate": round(agg["win"] / n * 100, 1),
@@ -5266,6 +5346,7 @@ def _sim_bt_run(mb_map: dict[str, list], daily_map: dict[str, list]) -> dict:
         "long_exp": round(bd["long"][2] / bd["long"][0], 3) if bd["long"][0] else None,
         "short_n": bd["short"][0], "short_wr": round(bd["short"][1] / bd["short"][0] * 100, 1) if bd["short"][0] else None,
         "short_exp": round(bd["short"][2] / bd["short"][0], 3) if bd["short"][0] else None,
+        "basis": basis, "basis_note": note,
     }
 
 
@@ -5285,13 +5366,13 @@ async def _ensure_sim_bt(symbols: list) -> dict:
                 mb_map[s] = mb
         except Exception:
             pass
-        try:
-            daily_map[s] = await _daily_bars_for(s)
+        try:    # 持仓按全品种合计（_BT_TOTALS_SINCE 起）；更早那一段只用手头已有的、不现做——最近这几个月的合计 _variety_total 现算就有
+            daily_map[s] = await _daily_bars_for(s, totals=True, since=_BT_TOTALS_SINCE, build=False)
         except Exception:
             daily_map[s] = []
     result = await asyncio.to_thread(_sim_bt_run, mb_map, daily_map)
     result["universe"] = sorted(mb_map.keys())
-    _sim_bt_cache.update({"key": key, "ts": loop_now, "result": result})
+    _sim_bt_cache.update({"key": key, "ts": loop_now if result.get("n") else loop_now - 86400 + BT_EMPTY_TTL, "result": result})
     return result
 
 
@@ -10451,13 +10532,14 @@ async def ai_review_save(body: ReviewSaveIn):
 
 # ---------------------------------------------------------------- 历史交易盘面回放（入场快照 + MFE/MAE）
 
-async def _daily_bars_for(symbol: str, totals: bool = False) -> list[dict]:
+async def _daily_bars_for(symbol: str, totals: bool = False, since: Optional[str] = None, build: bool = True) -> list[dict]:
     """get_daily 标准化为升序日线（date/high/low/close/oi），失败返回空。
-    totals=True：持仓那一列换成全品种所有月份合约加起来的。两段接起来：最近 70 个交易日用 _variety_total 的（和品种博弈页同一份），
-    更早的用 _history_total 的（从最早那笔成交往前 40 天起，各月份合约的日线从头加，落在 totals_hist.json）；两段都没有的日期还是主连自己的。
+    totals=True：持仓那一列换成全品种所有月份合约加起来的，换过的那一根带 oi_total=True。两段接起来：最近 70 个交易日用 _variety_total 的（和品种博弈页同一份），
+    更早的用 _history_total 的（各月份合约的日线从头加，落在 totals_hist.json）；两段都没有的日期还是主连自己的（不带 oi_total）。
+    since 不给就是逐笔回放用的那个（最早那笔成交往前 40 天、退到月初）；build=False 的话更早那一段只用文件里已有的、不现做（回测用，不让请求干等）。
     为什么：主连的持仓只是背后那一个合约的，换月过来那天凭空多一截（psychology.capital_flow）。2026-12-24 拿全部 643 笔成交数过：
     逐笔回放的「5 日资金状态」有 288 笔（45%）和按合计算的不一样，「逆5日资金」这个标签 53 笔——品种博弈页按合计算、逐笔回放按主连算，同一个市场两种说法。
-    逐笔回放用它（两个复盘入口）；闸门回测、模拟回测要整段同一个口径，还按主连"""
+    逐笔回放用它（两个复盘入口）；闸门回测里用持仓的 G3、模拟回测也用它，从 _BT_TOTALS_SINCE 起（2026-12-25 量过：同一段日子 43% 的品种·日两套读法不一样）"""
     try:
         rows = await get_daily(symbol)
     except Exception:
@@ -10478,10 +10560,10 @@ async def _daily_bars_for(symbol: str, totals: bool = False) -> list[dict]:
     bars.sort(key=lambda b: b["date"])
     if totals and bars:
         hold: dict = {}
+        start = since or _replay_since()
         try:
-            since = _replay_since()
-            if since:
-                hold.update(await _history_total(symbol, since, rows))
+            if start:
+                hold.update(await _history_total(symbol, start, rows, build=build))
         except Exception:
             pass
         try:
@@ -10490,7 +10572,7 @@ async def _daily_bars_for(symbol: str, totals: bool = False) -> list[dict]:
             tot = None
         if tot:
             hold.update({str(x.get("date") or "")[:10]: x.get("hold") for x in tot.get("rows") or []})
-        bars = [dict(b, oi=float(hold[b["date"]])) if hold.get(b["date"]) else b for b in bars]
+        bars = [dict(b, oi=float(hold[b["date"]]), oi_total=True) if hold.get(b["date"]) else b for b in bars]
     return bars
 
 

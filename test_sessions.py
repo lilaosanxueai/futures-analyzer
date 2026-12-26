@@ -1563,7 +1563,7 @@ def test_history_total() -> None:
         return float(sum(holds[c] for c in books if d in books[c]))
 
     saved = (app._month_daily, app._month_quotes, app._total_months, app._load_full_trades, app._TOTALS_HIST_FILE, app.get_daily, app._variety_total,
-             app.call_ak, app._ensure_gate_bt, app._compute_trading_desk)
+             app.call_ak, app._ensure_gate_bt, app._compute_trading_desk, app._BT_TOTALS_SINCE, app._MONITOR["watch"])
     tmp = Path(tempfile.mkdtemp()) / "totals_hist.json"
     app._month_daily, app._month_quotes, app._load_full_trades = fake_daily, fake_quotes, fake_trades
     app._total_months, app._TOTALS_HIST_FILE = (lambda: months[-17:]), tmp
@@ -1572,6 +1572,7 @@ def test_history_total() -> None:
     try:
         since = app._replay_since()
         check(since == "2026-04-01", f"最早一笔成交 6 月 1 日：往前 40 天再退到月初 = {since}")
+        app._BT_TOTALS_SINCE, app._MONITOR["watch"] = since, {"LU0"}     # 开机那一份连回测的品种一起做：这里回测的品种只有 LU0
         check(asyncio.run(app._history_total("LU0", "", daily)) == {} and asyncio.run(app._history_total("IF0", since, daily)) == {}
               and asyncio.run(app._history_total("LU0", since, daily[:50])) == {} and not asked,
               "没说起从哪天、金融期货、日线不够长：不做，也不发请求")
@@ -1595,8 +1596,15 @@ def test_history_total() -> None:
         again = asyncio.run(app._history_total("LU0", since, daily))
         check(again == got and not asked, f"文件里有、接得上最近 70 根：直接用，一个请求都不发（发了 {len(asked)} 个）")
 
+        later_bars = daily + [bar(d) for d in later]
         asked.clear()
-        asyncio.run(app._history_total("LU0", since, daily + [bar(d) for d in later]))
+        stale = asyncio.run(app._history_total("LU0", since, later_bars, build=False))
+        check(stale == again and not asked, "接不上了、可这回不现做（回测那种不好让请求干等的地方）：文件里有的那一段照给，不发请求")
+        older = asyncio.run(app._history_total("LU0", "2025-01-01", daily, build=False))
+        check(older == again and not asked, "要从更早算起、可这回不现做：有的那一段照给，不发请求")
+
+        asked.clear()
+        asyncio.run(app._history_total("LU0", since, later_bars))
         check(len(asked) == 33, f"日线往前走了 80 个交易日、接不上了（三个多月没开 App）：重做一遍（发了 {len(asked)} 个请求）")
 
         app._totals_hist.clear()
@@ -1662,19 +1670,183 @@ def test_history_total() -> None:
             check(hits["n"] == 33 and "2026-04-01 起的成交" in note and job.done() and job.exception() is None,
                   f"等它做完：33 个合约各取一次（取了 {hits['n']} 次），没有重复；后台那一份自己没卡住、没出错")
             check(tmp.exists() and json.loads(tmp.read_text(encoding="utf-8"))["LU"]["from"] == since, "后台做完的也落到 totals_hist.json")
+            check(app._gate_bt_cache["stats"] == {} and app._sim_bt_cache["key"] != ("LU0",), "备好以后两个回测的缓存作废（它们开机时可能先按手里已有的那一段算过）")
+
+            async def fake_bars(s, totals=False, since=None, build=True):
+                calls.append((s, since, build))
+                return []
+
+            calls, bars_saved = [], app._daily_bars_for
+            app._daily_bars_for = fake_bars
+            try:
+                check((await app._ensure_gate_bt()) == {} and calls == [("LU0", app._BT_TOTALS_SINCE, False)],
+                      "作废以后不带品种的那一次会重算、不现做合计——不是把空的那份当成现成的（只把 key 设成 None 就会这样）")
+            finally:
+                app._daily_bars_for = bars_saved
             app._HIST_WARM["task"] = None
 
         asyncio.run(boot())
         app._month_daily = fake_daily
     finally:
         (app._month_daily, app._month_quotes, app._total_months, app._load_full_trades, app._TOTALS_HIST_FILE,
-         app.get_daily, app._variety_total, app.call_ak, app._ensure_gate_bt, app._compute_trading_desk) = saved
+         app.get_daily, app._variety_total, app.call_ak, app._ensure_gate_bt, app._compute_trading_desk,
+         app._BT_TOTALS_SINCE, app._MONITOR["watch"]) = saved
         app._totals_hist.clear()
         app._HIST_WARM["task"] = None
         try:
             tmp.unlink()
         except OSError:
             pass
+
+
+def test_backtest_totals_basis() -> None:
+    """闸门回测里用持仓的 G3、模拟回测：持仓按全品种合计，和实盘的信号一个口径（2026-12-25 拿自选 8 个品种数过：同一段日子 43% 的品种·日
+    两套读法不一样，模拟回测 188 → 239 笔）。带合计的品种只在「今天和往前 5 天都是合计」的日子上算，跨在两种口径上的不算；
+    没有合计的照旧按主连，并且写明谁按哪种"""
+    import app
+    from datetime import date, timedelta
+
+    days, cur = [], date(2026, 6, 1)
+    while len(days) < 100:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur += timedelta(days=1)
+    n = len(days)
+    up, down = (lambda k: 1000.0 * (1 + 0.01 * k)), (lambda k: 1000.0 * (1 - 0.01 * k))
+
+    def bar(k: int, hold: float) -> dict:
+        return {"date": days[k], "high": 110.0, "low": 90.0, "close": 100.0 * (1 - 0.01 * k), "oi": hold}      # 价格一天跌 1%
+
+    def series(start: int = 0) -> list:
+        """start 起是合计（持仓一天比一天多）、带 oi_total；之前是主连（持仓一天比一天少）。start=0 整段都是合计"""
+        return [dict(bar(k, up(k)), oi_total=True) if k >= start else bar(k, down(k)) for k in range(n)]
+
+    whole, stitched, main_only = series(0), series(70), [bar(k, down(k)) for k in range(n)]
+    s_total = app._bt_run({"LU0": whole})
+    s_mix = app._bt_run({"LU0": stitched, "RB0": main_only})
+    n_i = n - 65                                      # 能触发的那一段：第 60 根到倒数第 6 根
+    st = s_total["G3"]
+    check(st["n"] == n_i and st["basis_total"] == 1 and st["basis_main"] == 0 and st["years"] == round(n_i / 244, 1) and st["since"] == days[55]
+          and st["basis_note"] == f"G3 的持仓按全品种合计（{days[55][:7]} 起，1 个品种）",
+          f"整段都是合计：G3 每天都算（{st['n']} 次），年数只数算过的那些天，合计从 {st['since']} 起；{st['basis_note']}")
+    check("G3" not in app._bt_run({"LU0": main_only}), "按主连持仓一天比一天少：没有「增仓」，G3 一次都不触发（和以前一样）")
+    g3 = s_mix["G3"]
+    check(g3["n"] == 20 and g3["since"] == days[70] and g3["basis_total"] == 1 and g3["basis_main"] == 1 and g3["years"] == round(55 / 244, 1),
+          f"一半合计一半主连：合计那头只有「今天和往前 5 天都是合计」的 20 天算 G3（算了 {g3['n']} 次，从 {g3['since']} 起，年数 {g3['years']}），"
+          f"跨在两种口径上的那 5 天不算；主连那头不触发")
+    check(g3["basis_note"] == f"G3 的持仓：1 个品种按全品种合计（{days[70][:7]} 起），1 个没做成合计、按主连", f"写明谁按哪种：{g3['basis_note']}")
+    check(s_mix["G1"]["n"] == 2 * s_total["G1"]["n"] and s_mix["G1"]["years"] == round(2 * n / 244, 1),
+          "只看价格的规则（G1）：两套持仓一个样，还是全部日线")
+    line = app._bt_line("G3", s_mix)
+    check("持仓：1 个品种按全品种合计、1 个按主连" in line and "5 日期望" in line, f"拦截弹窗那一行写明口径：{line}")
+    check("持仓" not in app._bt_line("G1", s_mix), "只看价格的规则不提持仓")
+
+    # 模拟回测：15 分钟线两天，后一天和往前 5 天都是合计，前一天跨在两种口径上
+    sd, cur = [], date(2026, 7, 1)
+    while len(sd) < 30:
+        if cur.weekday() < 5:
+            sd.append(cur.isoformat())
+        cur += timedelta(days=1)
+
+    def dbar(k: int, hold: float, marked: bool) -> dict:
+        b = {"date": sd[k], "high": 110.0, "low": 90.0, "close": 100.0 * (1 + 0.005 * k), "oi": hold}      # 价格一天涨 0.5%
+        return dict(b, oi_total=True) if marked else b
+
+    def dseries(start: int) -> list:
+        return [dbar(k, up(k), True) if k >= start else dbar(k, down(k), False) for k in range(30)]
+
+    def minutes(day: int, m: int) -> list:
+        return [{"datetime": sd[day] + " 09:00:00", "open": 100.0 + 0.2 * j, "high": 100.05 + 0.2 * j, "low": 99.95 + 0.2 * j,
+                 "close": 100.0 + 0.2 * j} for j in range(m)]
+
+    mb0, mb1 = minutes(17, 20), minutes(20, 12)
+    r_all = app._sim_bt_run({"LU0": mb0 + mb1}, {"LU0": dseries(0)})
+    r_cut = app._sim_bt_run({"LU0": mb0 + mb1}, {"LU0": dseries(15)})
+    r0 = app._sim_bt_run({"LU0": mb0}, {"LU0": dseries(0)})
+    r1 = app._sim_bt_run({"LU0": mb1}, {"LU0": dseries(15)})
+    r_main = app._sim_bt_run({"LU0": mb0 + mb1}, {"LU0": [dbar(k, down(k), False) for k in range(30)]})
+    check(r0["n"] > 0 and r1["n"] > 0 and r_all["n"] == r0["n"] + r1["n"] and r_all["basis"] == {"total": ["LU0"], "main": [], "partial": {}}
+          and r_all["basis_note"] == "1 个品种的持仓按全品种合计",
+          f"整段都是合计：两天都算（{r_all['n']} 笔 = {r0['n']} + {r1['n']}），写明按合计")
+    check(r_cut["n"] == r1["n"] and r_cut["basis"]["partial"] == {"LU0": 1} and r_cut["basis_note"] == "LU0 有 1 天没做成合计、没算",
+          f"前一天跨在两种口径上：不算（{r_cut['n']} 笔，只有后一天的）；写明有 1 天没算")
+    saturday = [{"datetime": "2026-07-04 00:00:00", "open": 100.0 + 0.2 * j, "high": 100.05 + 0.2 * j, "low": 99.95 + 0.2 * j,
+                 "close": 100.0 + 0.2 * j} for j in range(12)]
+    r_ph = app._sim_bt_run({"LU0": mb0 + saturday}, {"LU0": dseries(0)})
+    check(r_ph["n"] == r0["n"] and r_ph["basis"] == {"total": ["LU0"], "main": [], "partial": {}},
+          "零点以后的夜盘 K 线（原油到 2:30，周五夜的是周六）：日线里没有这种日子，不算，也不算成「没做成合计」")
+    check(r_main == {"n": 0, "basis": {"total": [], "main": ["LU0"], "partial": {}}, "basis_note": "LU0 没做成合计、按主连"},
+          "没有合计：照旧按主连（持仓一天比一天少，一笔信号都没有），写明按主连")
+
+    # 逐笔回放的日线：换过合计的那几根带 oi_total，别的不带
+    async def fake_hist(sym, since, rows, build=True):
+        return {days[k]: 5000.0 + k for k in range(80, 90)}
+
+    async def fake_tot(sym, rows):
+        return {"rows": [{"date": days[k], "hold": 7000.0 + k} for k in range(90, 100)]}
+
+    async def fake_get(sym, *a, **k):
+        return [{"date": days[k], "high": 1.0, "low": 1.0, "close": 100.0 + k, "hold": 10.0 + k} for k in range(100)]
+
+    saved = (app._history_total, app._variety_total, app.get_daily, app._replay_since)
+    app._history_total, app._variety_total, app.get_daily, app._replay_since = fake_hist, fake_tot, fake_get, (lambda: days[0])
+    try:
+        mixed = asyncio.run(app._daily_bars_for("LU0", totals=True, since=days[0], build=False))
+        check([b["date"] for b in mixed if b.get("oi_total")] == days[80:100] and "oi_total" not in mixed[79]
+              and (mixed[79]["oi"], mixed[80]["oi"], mixed[90]["oi"], mixed[99]["oi"]) == (89.0, 5080.0, 7090.0, 7099.0),
+              f"更早那一段（80 ~ 89）和最近 10 根（90 ~ 99）带 oi_total，再往前的主连不带：{mixed[79]['oi']} / {mixed[80]['oi']} / {mixed[90]['oi']} / {mixed[99]['oi']}")
+        plain = asyncio.run(app._daily_bars_for("LU0"))
+        check(all("oi_total" not in b for b in plain) and plain[80]["oi"] == 90.0, "不要合计：和以前一样")
+    finally:
+        (app._history_total, app._variety_total, app.get_daily, app._replay_since) = saved
+
+    # 两个回测的缓存：算出来是空的只记 10 分钟（没取到日线不至于「样本不足」挂一整天），算出来了记一天；作废以后下一次一定重算
+    saved_bt = (app._daily_bars_for, app.get_minute, app._MONITOR["watch"], dict(app._gate_bt_cache), dict(app._sim_bt_cache))
+    calls = []
+    state = {"bars": []}
+
+    async def fake_bars(s, totals=False, since=None, build=True):
+        calls.append(("bars", s))
+        return state["bars"]
+
+    async def fake_minute(s, period):
+        calls.append(("minute", s))
+        return state.get("mb", [])
+
+    app._daily_bars_for, app.get_minute, app._MONITOR["watch"] = fake_bars, fake_minute, {"LU0"}
+    try:
+        app._bust_bt_caches()
+        check(asyncio.run(app._ensure_gate_bt()) == {} and len(calls) == 1, "作废以后第一次：重算")
+        asyncio.run(app._ensure_gate_bt())
+        check(len(calls) == 1, "算出来是空的：10 分钟内还是它，不重算")
+        app._gate_bt_cache["ts"] -= 700
+        asyncio.run(app._ensure_gate_bt())
+        check(len(calls) == 2, "过了 10 分钟：再试一次（不让「样本不足」挂一整天）")
+        app._bust_bt_caches()
+        state["bars"] = whole
+        res = asyncio.run(app._ensure_gate_bt())
+        n_calls = len(calls)
+        app._gate_bt_cache["ts"] -= 700
+        check(asyncio.run(app._ensure_gate_bt()) is res and "G1" in res and len(calls) == n_calls, "算出来了：记一天，过一会儿再点还是它")
+        state["bars"] = []
+        app._bust_bt_caches()
+        asyncio.run(app._ensure_sim_bt(["LU0"]))
+        n_calls = len(calls)
+        asyncio.run(app._ensure_sim_bt(["LU0"]))
+        check(len(calls) == n_calls, "模拟回测空的：10 分钟内不重算")
+        app._sim_bt_cache["ts"] -= 700
+        asyncio.run(app._ensure_sim_bt(["LU0"]))
+        check(len(calls) == n_calls + 2, "模拟回测空的：过了 10 分钟再试（分钟线、日线各取一次）")
+        app._bust_bt_caches()
+        state["bars"], state["mb"] = dseries(0), mb1 * 10          # 模拟回测要 100 根以上的 15 分钟线才收这个品种
+        res = asyncio.run(app._ensure_sim_bt(["LU0"]))
+        n_calls = len(calls)
+        app._sim_bt_cache["ts"] -= 700
+        check(asyncio.run(app._ensure_sim_bt(["LU0"])) is res and res["n"] > 0 and len(calls) == n_calls, "模拟回测算出来了：记一天")
+    finally:
+        (app._daily_bars_for, app.get_minute, app._MONITOR["watch"]) = saved_bt[:3]
+        app._gate_bt_cache.update(saved_bt[3])
+        app._sim_bt_cache.update(saved_bt[4])
 
 
 def main() -> int:
