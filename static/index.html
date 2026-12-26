@@ -11,8 +11,8 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="散户之盾">
-<script>try{var T=["default","light","warm","cool","mint","cream","dark"];var t=localStorage.getItem("fa_theme");if(t==="dark")document.documentElement.setAttribute("data-theme","dark");else if(t&&T.indexOf(t)>=0&&t!=="default"&&t!=="light")document.documentElement.setAttribute("data-theme",t);else if(t&&T.indexOf(t)<0)localStorage.removeItem("fa_theme")}catch(e){}</script>
-<link rel="stylesheet" href="/static/style.css?v=20261226k">
+<script>try{var T=["default","dark","warm","cool","mint","cream","light"],r=localStorage.getItem("fa_theme"),t=null;if(r!=null){try{t=JSON.parse(r)}catch(e){t=r}}if(t&&typeof t==="string"){if(T.indexOf(t)>=0&&t!=="default"&&t!=="light")document.documentElement.setAttribute("data-theme",t);else if(T.indexOf(t)<0)localStorage.removeItem("fa_theme")}}catch(e){}</script>
+<link rel="stylesheet" href="/static/style.css?v=20261226p">
 </head>
 <body>
 
@@ -507,8 +507,8 @@
   </div>
 </div>
 
-<script src="/static/js/base.js?v=20261226k"></script>
-<script src="/static/js/views.js?v=20261226k"></script>
-<script src="/static/js/chat.js?v=20261226k"></script>
+<script src="/static/js/base.js?v=20261226p"></script>
+<script src="/static/js/views.js?v=20261226p"></script>
+<script src="/static/js/chat.js?v=20261226p"></script>
 </body>
 </html>

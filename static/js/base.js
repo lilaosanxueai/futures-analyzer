@@ -124,10 +124,12 @@
     psychSymbol: "",
   };
 
-  // ---------- 皮肤（4 套主题，色卡选择器 + localStorage + 防闪烁恢复在 index.html 内联脚本） ----------
+  // ---------- 皮肤（6 套主题，色卡选择器 + localStorage + 防闪烁恢复在 index.html 内联脚本） ----------
+  // 不带 data-theme 的底色是浅色，深夜蓝是 data-theme="dark"。11-06 把底色翻成浅色以后这张表没跟着改：
+  // 「深夜蓝」挂在 default 上，选它等于去掉主题属性——那之后点了就是浅色。存着旧代号 light 的照旧落到浅色。
   const THEMES = [
-    { id: "default", name: "深夜蓝", bg: "#0d1117", panel: "#1c2330", accent: "#3b82f6" },
-    { id: "light", name: "浅色", bg: "#f3f5f9", panel: "#ffffff", accent: "#2563eb" },
+    { id: "default", name: "浅色", bg: "#f3f5f9", panel: "#ffffff", accent: "#2563eb" },
+    { id: "dark", name: "深夜蓝", bg: "#0d1117", panel: "#1c2330", accent: "#3b82f6" },
     { id: "warm", name: "暖白纸面", bg: "#faf8f4", panel: "#f2efe8", accent: "#b8720a" },
     { id: "cool", name: "冷灰蓝", bg: "#f0f4f8", panel: "#e6edf5", accent: "#0a6ebd" },
     { id: "mint", name: "薄荷绿", bg: "#f0f8f3", panel: "#e4f1ea", accent: "#0e9f6e" },
@@ -138,7 +140,8 @@
     const known = THEMES.some((t) => t.id === id);
     if (id && known && id !== "default") document.documentElement.setAttribute("data-theme", id);
     else document.documentElement.removeAttribute("data-theme");
-    try { localStorage.setItem("fa_theme", known ? id : "default"); } catch (e) { /* ignore */ }
+    // 存走 LS（带引号的 JSON）：下面是 LS.get 读的，以前这里存裸字符串、读回来解析失败，选好的主题一刷新就丢
+    try { LS.set("fa_theme", known ? id : "default"); } catch (e) { /* ignore */ }
     const pop = $("#themePop");
     if (pop) {
       pop.innerHTML = THEMES.map((t) =>

@@ -317,8 +317,20 @@ ${(() => {
   }
 
   // 品种博弈页有四千多像素长：顶上一条分区跳转，吸在品种条下面，滚到哪儿亮到哪儿
-  const JUMP_STICKY = 206;                      // 顶栏 + 页签 + 品种条 + 这一条自己：点的时候给吸在顶上的这些让位
   let jumpTargets = [], jumpRaf = 0;
+  // 吸在顶上的那一摞有多高——量出来的，不写死：窄屏顶栏会折行，品种条在 800 宽也折成两行（97 px，1280 宽是 64 px）
+  function jumpMetrics() {
+    const nav = $("#psychBody .jump-nav"), bar = $(".psych-top"), app = $(".appbar");
+    const barTop = bar ? (app ? app.offsetHeight : 0) : 0;           // 品种条吸在导航条正下方（placeSticky 定的）
+    const navTop = bar ? barTop + bar.offsetHeight + 4 : 0;          // 这一条贴着品种条的底边
+    return { nav, navTop, line: navTop + (nav ? nav.offsetHeight : 44) + 10 };   // line：分区顶边落到这条线下面才算「到了」
+  }
+  function placeSticky() {                     // 品种条吸在导航条下面、跳转条吸在品种条下面：都按实际高度定
+    const bar = $(".psych-top"), app = $(".appbar");
+    if (bar && app) bar.style.top = app.offsetHeight + "px";
+    const nav = $("#psychBody .jump-nav");
+    if (nav) nav.style.top = jumpMetrics().navTop + "px";
+  }
   function buildJumpNav() {
     const body = $("#psychBody");
     $$(".jump-nav", body).forEach((n) => n.remove());
@@ -337,28 +349,33 @@ ${(() => {
     nav.addEventListener("click", (e) => {
       const b = e.target.closest("button[data-i]");
       const t = b && jumpTargets[+b.getAttribute("data-i")];
-      if (t) window.scrollTo({ top: t.el.getBoundingClientRect().top + window.scrollY - JUMP_STICKY, behavior: "smooth" });
+      if (t) window.scrollTo({ top: t.el.getBoundingClientRect().top + window.scrollY - jumpMetrics().line, behavior: "smooth" });
     });
     body.insertBefore(nav, body.firstChild);
+    placeSticky();
     markJump();
   }
   function markJump() {
     jumpRaf = 0;
-    const nav = $("#psychBody .jump-nav");
-    if (!nav || !jumpTargets.length) return;
+    const m = jumpMetrics();
+    if (!m.nav || !jumpTargets.length) return;
     let cur = 0;
-    jumpTargets.forEach((x, i) => { if (x.el.getBoundingClientRect().top <= JUMP_STICKY + 24) cur = i; });
+    const line = m.line + 24;
+    jumpTargets.forEach((x, i) => { if (x.el.getBoundingClientRect().top <= line) cur = i; });
     if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) cur = jumpTargets.length - 1;   // 滚到底了：最后几块够不着那条线，也算到位
-    const btns = $$("button", nav);
+    const btns = $$("button", m.nav);
     btns.forEach((b, i) => b.classList.toggle("on", i === cur));
-    if (cur !== nav._cur && btns[cur]) {       // 换了分区：把亮着的这枚滚到条中间
-      nav._cur = cur;
-      nav.scrollLeft = btns[cur].offsetLeft - nav.clientWidth / 2 + btns[cur].offsetWidth / 2;
+    if (cur !== m.nav._cur && btns[cur]) {       // 换了分区：把亮着的这枚滚到条中间
+      m.nav._cur = cur;
+      m.nav.scrollLeft = btns[cur].offsetLeft - m.nav.clientWidth / 2 + btns[cur].offsetWidth / 2;
     }
   }
   window.addEventListener("scroll", () => {
     if (!jumpRaf && FA.state.currentView === "psych") jumpRaf = requestAnimationFrame(markJump);
   }, { passive: true });
+  window.addEventListener("resize", () => {      // 窗口变宽变窄：顶栏、品种条可能从不折行变成折两行，吸顶的位置跟着重量
+    if ($("#psychBody .jump-nav")) placeSticky();
+  });
 
   // 迷你收盘价折线（纯价格位置，无指标）
   async function loadMiniChart(sym) {

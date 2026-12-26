@@ -664,14 +664,18 @@ body { font-family: var(--font); line-height: 1.55; -webkit-font-smoothing: anti
 ::selection { background: color-mix(in srgb, var(--primary) 22%, transparent); }
 
 /* 顶栏 + 页签：宽屏上合成一条吸顶的导航条，高度写死，下面吸顶的品种条、分区跳转才对得齐 */
+/* 原来的 html, body { height: 100% } 把 body 钉成一屏高，内容溢在外面——吸顶的元素不能跑出父元素，
+   所以顶栏最多吸到「一屏减去它自己」就被拽走了。改成最小一屏、随内容长高，才能一路吸到底 */
+body { min-height: 100%; height: auto; }
+/* 导航条所有宽度都吸顶（窄屏顶栏会折行、高度不固定，所以不在样式里写死，品种条的位置由 views.js 量着定） */
+.appbar { position: sticky; top: 0; z-index: 50; box-shadow: 0 1px 0 var(--line-soft); }
 @media (min-width: 769px) {
-  .appbar { position: sticky; top: 0; z-index: 50; box-shadow: 0 1px 0 var(--line-soft); }
   .topbar { position: static; height: 58px; padding: 0 20px; }
   .tabs { position: static; height: 44px; align-items: center; padding: 0 16px; gap: 4px; }
   .tab { border-radius: 8px; padding: 6px 14px; border-bottom: none; font-weight: 500; font-size: 13.5px; }
   .tab:hover { background: color-mix(in srgb, var(--panel-2) 70%, transparent); }
   .tab.active { color: var(--primary); background: color-mix(in srgb, var(--primary) 11%, transparent); border-bottom-color: transparent; font-weight: 700; }
-  .psych-top { top: 102px; }
+  .psych-top { top: 102px; }   /* 品种条吸在导航条下面；打开品种页时 views.js 按导航条实际高度再定一次 */
   main { padding: 14px 16px 28px; }
   .table { font-size: 12.5px; }
   .table th { font-size: 11px; padding: 7px 10px; letter-spacing: .4px; background: color-mix(in srgb, var(--panel-2) 45%, transparent); }
@@ -713,7 +717,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
 @keyframes modalIn { from { transform: translateY(-6px); opacity: 0; } to { transform: none; opacity: 1; } }
 .modal-mask { backdrop-filter: blur(2px); }
 .modal-head h2 { font-size: 16px; }
-.theme-pop { border-radius: 12px; }
+.theme-pop { border-radius: 12px; min-width: 150px; }
+.theme-item > span:last-child { white-space: nowrap; }   /* 弹层贴着很窄的容器收缩，名字以前被挤成两行 */
+.theme-item.active { background: color-mix(in srgb, var(--primary) 11%, transparent); color: var(--primary); }
 
 /* 品种博弈：还没选品种时的起点（自选一点就进），和选了以后的分区跳转 */
 .psych-start { max-width: 720px; margin: 36px auto; text-align: center; }
@@ -731,7 +737,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
   color: var(--muted); font-size: 12.5px; cursor: pointer; white-space: nowrap; transition: color .12s, border-color .12s, background .12s; }
 .jump-nav button:hover { color: var(--text-strong); border-color: var(--primary); }
 .jump-nav button.on { background: color-mix(in srgb, var(--primary) 13%, transparent); border-color: color-mix(in srgb, var(--primary) 45%, transparent); color: var(--primary); font-weight: 700; }
-@media (min-width: 769px) { .jump-nav { position: sticky; top: 156px; z-index: 9; } }   /* 顶栏 + 页签 102，品种条约 54 */
+@media (min-width: 769px) { .jump-nav { position: sticky; z-index: 9; } }   /* top 不写死：views.js 的 jumpMetrics 按品种条实际多高来定（窄的时候品种条折成两行） */
 
 /* 滚动条细一点、圆一点 */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
