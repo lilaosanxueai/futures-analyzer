@@ -104,6 +104,15 @@
       const inp = document.querySelector("#chatInput");
       if (inp) { document.querySelector('[data-view="coach"]').click(); inp.focus(); }
     }
+    // Esc：从上往下收——最上面那个弹窗、皮肤选单、加品种的搜索框
+    if (e.key === "Escape") {
+      const open = $$(".modal-mask:not(.hidden)");
+      if (open.length) { open[open.length - 1].classList.add("hidden"); return; }
+      const pop = $("#themePop");
+      if (pop && !pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
+      const search = $("#symbolSearch");
+      if (search && !search.classList.contains("hidden")) search.classList.add("hidden");
+    }
   });
 
   // ---------- 状态 ----------

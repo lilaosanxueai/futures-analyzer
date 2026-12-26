@@ -17,8 +17,23 @@
       if (v === "sim") { loadSimTrades(); loadSimStats(); loadVersus(); loadTrial(); }
       if (v === "persona") { loadFlaws(); loadMineRules(); loadProfileSummary(); loadNotSupported(); loadRiskProfile(); loadMonthly(); loadNotes(); }
       if (v === "notes") loadNotes(); // 兼容旧入口
+      if (v === "psych" && !FA.state.psychSymbol) renderPsychStart();
     });
   });
+
+  // 品种博弈还没选品种时：把自选摆出来一点就进，别让人对着一个空页面找下拉框
+  function renderPsychStart() {
+    const syms = FA.watch() || [];
+    const names = {};
+    (FA.state.dirItems || []).forEach((it) => { names[it.symbol] = it.name; });
+    $("#psychBody").innerHTML = '<div class="psych-start"><div class="psych-start-t">选一个品种，看它此刻的博弈</div>' +
+      '<div class="muted small">点下面的自选品种，或者用上面的下拉框选别的</div><div class="quickpicks">' +
+      (syms.length
+        ? syms.map((s) => '<button class="quickpick" data-sym="' + esc(s) + '"><b>' + esc(names[s] || s) + "</b><span>" + esc(s) + "</span></button>").join("")
+        : '<span class="muted small">还没有自选品种——回工作台点「添加」</span>') +
+      "</div></div>";
+    $$(".quickpick", $("#psychBody")).forEach((b) => b.addEventListener("click", () => FA.openPsych(b.getAttribute("data-sym"))));
+  }
 
   // 所有 data-close 按钮关闭弹窗
   $$("[data-close]").forEach((b) => {
@@ -298,7 +313,52 @@ ${(() => {
         <div class="md-block" id="psychAiBody"></div>
       </div>`;
     $("#psychBody").innerHTML = html;
+    buildJumpNav();
   }
+
+  // 品种博弈页有四千多像素长：顶上一条分区跳转，吸在品种条下面，滚到哪儿亮到哪儿
+  const JUMP_STICKY = 206;                      // 顶栏 + 页签 + 品种条 + 这一条自己：点的时候给吸在顶上的这些让位
+  let jumpTargets = [], jumpRaf = 0;
+  function buildJumpNav() {
+    const body = $("#psychBody");
+    $$(".jump-nav", body).forEach((n) => n.remove());
+    const named = { "regime-banner": "大势", "psych-grid": "四方立场", "psych-cols": "资金证据" };
+    jumpTargets = Array.from(body.children).filter((el) => !el.classList.contains("jump-nav") && el.id !== "psychAiCard").map((el) => {
+      let label = "";
+      for (const k of Object.keys(named)) if (el.classList.contains(k)) label = named[k];
+      const h2 = el.querySelector(".card-head h2");
+      if (!label && h2) label = (h2.textContent || "").replace(/^[^\u4e00-\u9fa5A-Za-z0-9]+/, "").split(/\s+/)[0].slice(0, 8);
+      return { el, label };
+    }).filter((x) => x.label);
+    if (jumpTargets.length < 3) return;
+    const nav = document.createElement("div");
+    nav.className = "jump-nav";
+    nav.innerHTML = jumpTargets.map((x, i) => '<button type="button" data-i="' + i + '">' + esc(x.label) + "</button>").join("");
+    nav.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-i]");
+      const t = b && jumpTargets[+b.getAttribute("data-i")];
+      if (t) window.scrollTo({ top: t.el.getBoundingClientRect().top + window.scrollY - JUMP_STICKY, behavior: "smooth" });
+    });
+    body.insertBefore(nav, body.firstChild);
+    markJump();
+  }
+  function markJump() {
+    jumpRaf = 0;
+    const nav = $("#psychBody .jump-nav");
+    if (!nav || !jumpTargets.length) return;
+    let cur = 0;
+    jumpTargets.forEach((x, i) => { if (x.el.getBoundingClientRect().top <= JUMP_STICKY + 24) cur = i; });
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) cur = jumpTargets.length - 1;   // 滚到底了：最后几块够不着那条线，也算到位
+    const btns = $$("button", nav);
+    btns.forEach((b, i) => b.classList.toggle("on", i === cur));
+    if (cur !== nav._cur && btns[cur]) {       // 换了分区：把亮着的这枚滚到条中间
+      nav._cur = cur;
+      nav.scrollLeft = btns[cur].offsetLeft - nav.clientWidth / 2 + btns[cur].offsetWidth / 2;
+    }
+  }
+  window.addEventListener("scroll", () => {
+    if (!jumpRaf && FA.state.currentView === "psych") jumpRaf = requestAnimationFrame(markJump);
+  }, { passive: true });
 
   // 迷你收盘价折线（纯价格位置，无指标）
   async function loadMiniChart(sym) {

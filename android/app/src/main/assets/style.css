@@ -374,3 +374,52 @@ body.kb main { padding-bottom: 12px; }
 .closing input { max-width: 130px; }
 #checkCard .wide { margin: 10px 0 4px; }
 #checkCard .regline { margin-top: 10px; }
+
+/* ---------- 2026-12 体验升级（叠加层，放在最后：只动样子和手感，不动口径和数字） ---------- */
+/* 顶栏分两行：第一行名字和两个按钮，第二行钟点和状态胶囊。胶囊占满一行，再长也不截断
+   （以前挤在右上角，「周末休市 · 40:42:26 后开…」被切掉半个） */
+#top { flex-wrap: wrap; row-gap: 2px; padding: 8px 12px 9px; background: linear-gradient(180deg, #0f1a2e, rgba(11, 18, 32, .97)); }
+#top .brand { flex: 1 1 auto; min-width: 0; }
+#top .right { order: 3; flex: 1 1 100%; flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
+.pill { white-space: normal; text-align: right; overflow: visible; text-overflow: clip; font-weight: 600; padding: 2px 10px; }
+.clock { font-size: 12px; }
+.ptr { top: calc(var(--sat) + 84px); }   /* 顶栏高了一行，下拉刷新的提示跟着往下 */
+
+/* 字体、颜色、层次：数字用等宽字形，卡片大一号圆角带一点投影 */
+:root { --accent: #4f8ef7; --line: #24355a; --muted: #94a9cc; }
+body { font-family: -apple-system, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+.px, .qcell .v, .kv, .closedrow .c1, .posrow .r, .clock, .row3 i, .tf b, .amt { font-variant-numeric: tabular-nums; }
+.brand { font-size: 18px; letter-spacing: .3px; }
+.iconbtn { border-radius: 12px; transition: transform .12s, background .12s; }
+.card, .sec { border-radius: 16px; box-shadow: 0 8px 22px rgba(0, 0, 0, .20); }
+.movers { border-radius: 16px; }
+.cardtitle { font-size: 15px; }
+.qcard { transition: transform .12s, background .12s; }
+.qcard:active { transform: scale(.985); }
+.qcard .px { font-size: 24px; letter-spacing: -.3px; }
+.qcard .nm { font-size: 16px; }
+.row3 { font-size: 12px; }
+.sec h4 { display: flex; align-items: center; gap: 7px; font-size: 14.5px; color: var(--fg); }
+.sec h4::before { content: ""; flex: 0 0 auto; width: 3px; height: 13px; border-radius: 2px; background: var(--accent); }
+.kv { font-size: 14px; }
+.concl { font-size: 15px; }
+ul.plain, .party, .trap { font-size: 14px; }
+button { transition: transform .1s, filter .1s; }
+button:active:not(:disabled) { transform: scale(.97); filter: brightness(1.2); }   /* 按下去要有反馈 */
+.back, .star { border-radius: 12px; }
+.symtab, .ptab { transition: background .12s, color .12s; }
+.alert, .stale, .strip, .hint { border-radius: 14px; }
+
+/* 底栏：选中的那个是一枚高亮的胶囊，不再是底下一条线 */
+#tabs { background: rgba(13, 22, 39, .97); backdrop-filter: blur(10px); }
+#tabs button { border-radius: 12px; margin: 5px 6px 3px; padding: 4px 0 3px; transition: color .15s, background .15s; }
+#tabs button.on { background: rgba(79, 142, 247, .16); color: #fff; box-shadow: none; }
+#tabs button.on svg { color: #9cc0ff; }
+
+/* 品种页：页头里的分区跳转（页面有四千多像素长），点哪块滚到哪块，滚到哪儿亮到哪儿 */
+.sheet-head { background: linear-gradient(180deg, #0f1a2e, rgba(11, 18, 32, .97)); }
+.jumpnav { display: flex; gap: 6px; overflow-x: auto; margin-top: 7px; padding: 1px 0; scrollbar-width: none; }
+.jumpnav::-webkit-scrollbar { display: none; }
+.jumpnav button { flex: 0 0 auto; padding: 3px 11px; min-height: 0; font-size: 12.5px; font-weight: 600; border-radius: 999px; background: var(--card2); color: var(--muted); }
+.jumpnav button.on { background: rgba(79, 142, 247, .18); border-color: rgba(79, 142, 247, .6); color: #d6e4ff; }
+@media (prefers-reduced-motion: reduce) { button, .qcard, .iconbtn { transition: none; } }

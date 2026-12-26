@@ -564,6 +564,24 @@
     return pack("closed", "已收盘", until(h < 21 ? 0 : 1, 21, 0), "夜盘 21:00");
   }
 
+  /**
+   * 顶栏胶囊上的字（marketSession 的结果 → 一句话）。离下一个钟点两小时以内报倒计时（「已收盘 · 28:05 后夜盘」），和以前一样；
+   * 再远就只说几点开（「周末休市 · 周一 09:00 开盘」）——「周末休市 · 40:42:26 后周一日盘」既看不懂，窄屏上还被截断
+   * （2026-12-26 周六在内置浏览器里看到的）。夜盘交易中只说「夜盘交易中」：各品种收得不一样（23 点 / 01:00 / 02:30），不说下一个钟点
+   */
+  function sessionPill(s) {
+    const t = s.countdown_s || 0, next = s.nextLabel || "";
+    if (!t) return s.label;
+    if (t < 7200) {
+      const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60;
+      return s.label + " · " + (h ? h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0") : m + ":" + String(sec).padStart(2, "0"))
+        + " 后" + next.replace(/ [0-9:]+$/, "");
+    }
+    if (s.state === "night") return s.label;
+    const time = (next.match(/[0-9]{1,2}:[0-9]{2}/) || [""])[0], day = (next.match(/^周[一二三四五六日]/) || [""])[0];
+    return s.label + " · " + (day ? day + " " : "") + time + (/收盘/.test(next) ? " 收" : " 开盘");
+  }
+
   const api = {
     HQ_URL: HQ_URL,
     INTL_LIST: INTL_LIST,
@@ -601,6 +619,7 @@
     notOpenNow: notOpenNow,
     dropOffSession: dropOffSession,
     marketSession: marketSession,
+    sessionPill: sessionPill,
   };
   return api;
 });

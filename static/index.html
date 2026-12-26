@@ -12,10 +12,11 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="散户之盾">
 <script>try{var T=["default","light","warm","cool","mint","cream","dark"];var t=localStorage.getItem("fa_theme");if(t==="dark")document.documentElement.setAttribute("data-theme","dark");else if(t&&T.indexOf(t)>=0&&t!=="default"&&t!=="light")document.documentElement.setAttribute("data-theme",t);else if(t&&T.indexOf(t)<0)localStorage.removeItem("fa_theme")}catch(e){}</script>
-<link rel="stylesheet" href="/static/style.css?v=20261226a">
+<link rel="stylesheet" href="/static/style.css?v=20261226k">
 </head>
 <body>
 
+<div class="appbar">
 <header class="topbar">
   <div class="brand">
     <span class="logo">♜</span>
@@ -51,6 +52,7 @@
   <button class="tab" data-view="persona">交易人格分析</button>
   <button class="tab" data-view="coach">AI教练</button>
 </nav>
+</div>
 
 <main id="main">
 
@@ -147,7 +149,7 @@
       </div>
     </div>
 
-    <div id="psychBody"><div class="empty pad">从工作台点击品种，或在此选择品种开始分析</div></div>
+    <div id="psychBody"><div class="psych-start"><div class="psych-start-t">选一个品种，看它此刻的博弈</div><div class="muted small">点下面的自选品种，或者用上面的下拉框选别的</div></div></div>
   </section>
 
   <!-- ============ 交易诊断 ============ -->
@@ -505,8 +507,8 @@
   </div>
 </div>
 
-<script src="/static/js/base.js?v=20261226a"></script>
-<script src="/static/js/views.js?v=20261226a"></script>
-<script src="/static/js/chat.js?v=20261226a"></script>
+<script src="/static/js/base.js?v=20261226k"></script>
+<script src="/static/js/views.js?v=20261226k"></script>
+<script src="/static/js/chat.js?v=20261226k"></script>
 </body>
 </html>

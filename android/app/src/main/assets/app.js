@@ -694,10 +694,6 @@
     const d = S.bjDate();
     $("#clock").textContent = "北京时间 " + [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, "0")).join(":");
     const s = S.marketSession();
-    const t = s.countdown_s;
-    const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60;
-    const left = h ? h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0")
-      : m + ":" + String(sec).padStart(2, "0");
     const el = $("#session");
     // 按钟点该在交易、可这一节一直没新成交（节假日）：只说看到的事实——不说「今天是节假日」，万一真是交易日那就是行情没跟上
     const noOpen = marketNotOpen();
@@ -708,8 +704,7 @@
       return;
     }
     el.className = "pill " + s.state;
-    // 「夜盘 21:00 还有 1 小时 18 分 05 秒」太长会被截断，压成「已收盘 · 1:18:05 后夜盘」
-    el.textContent = s.label + (t ? " · " + left + " 后" + s.nextLabel.replace(/ [0-9:]+$/, "") : "");
+    el.textContent = S.sessionPill(s);   // 两小时以内倒计时，再远只说几点开（「40:42:26 后…」看不懂，还被截断）
   }
 
   /** 算停手线要用的：乘数、行情（手里单子的浮动按最新价算）、今天到没到过线的锁 */
@@ -1043,6 +1038,7 @@
     el.innerHTML = st.V.sheet();
     el._key = key;
     applyWidths(el);
+    buildJump(el);   // 页头里那条分区跳转（整页重建了才有，只改数字的那次不碰）
     el.scrollTop = y;
     mountChart();
     renderStale();   // 页头刚重建，里面那两条提示是空的：马上补上，别空一秒
@@ -1082,6 +1078,58 @@
     $("#sheet").scrollTop = Math.max(0, el.offsetTop - head.offsetHeight - 8);
     if (id === "alertbar") { const inp = $("#alertPrice"); if (inp) inp.focus(); }
   }
+
+  /** 品种页有四千多像素长：页头里加一条分区跳转——点哪块滚到哪块，滚到哪儿亮到哪儿（2026-12-26 加） */
+  const JUMP_SHORT = { "方向研判": "研判", "行情阶段 · 博弈周期": "阶段", "资金（日线）": "资金", "日内（分钟线）": "日内", "四方立场": "四方", "陷阱与警告": "陷阱", "关联外盘": "外盘", "品种档案": "档案" };
+  function sheetJumps(el) {
+    const items = [];
+    const add = (node, label) => { if (node) items.push({ node: node, label: label }); };
+    add(el.querySelector(".chartcard"), "走势");
+    add(el.querySelector("#checkCard"), "自检");
+    const concl = el.querySelector(".concl");
+    add(concl && concl.closest(".card"), "结论");
+    el.querySelectorAll(".sec > h4").forEach(h => {        // 只要标题自己的字（「资金（日线）」后面可能跟着「含今天盘中」的标签）
+      const t = ((h.childNodes[0] && h.childNodes[0].nodeValue) || "").trim();
+      if (t) add(h.parentElement, JUMP_SHORT[t] || t.slice(0, 4));
+    });
+    return items;
+  }
+  function buildJump(el) {
+    el._jumpMark = null;
+    const head = el.querySelector(".sheet-head");
+    if (!head) return;
+    const old = head.querySelector(".jumpnav");
+    if (old) old.remove();
+    const items = sheetJumps(el);
+    if (items.length < 3) return;
+    const nav = document.createElement("div");
+    nav.className = "jumpnav";
+    nav.innerHTML = items.map((x, i) => '<button type="button" data-jump="' + i + '">' + esc(x.label) + "</button>").join("");
+    nav.addEventListener("click", e => {
+      const b = e.target.closest("button[data-jump]"), x = b && items[+b.dataset.jump];
+      if (!x) return;
+      const smooth = !(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
+      el.scrollTo({ top: Math.max(0, x.node.offsetTop - head.offsetHeight - 8), behavior: smooth ? "smooth" : "auto" });
+    });
+    head.appendChild(nav);
+    const mark = () => {
+      const at = el.scrollTop + head.offsetHeight + 28;
+      let cur = 0;
+      items.forEach((x, i) => { if (x.node.offsetTop <= at) cur = i; });
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2) cur = items.length - 1;   // 滚到底了：最后几块够不着那条线，也算到位
+      const btns = nav.querySelectorAll("button");
+      let changed = false;
+      btns.forEach((b, i) => { const on = i === cur, was = b.classList.contains("on"); b.classList.toggle("on", on); if (was !== on) changed = true; });
+      if (changed && btns[cur]) nav.scrollLeft = btns[cur].offsetLeft - nav.clientWidth / 2 + btns[cur].offsetWidth / 2;   // 换了分区：把亮着的这枚滚到条中间
+    };
+    el._jumpMark = mark;
+    mark();
+  }
+  $("#sheet").addEventListener("scroll", () => {
+    const el = $("#sheet");
+    if (!el._jumpMark || el._jumpRaf) return;
+    el._jumpRaf = requestAnimationFrame(() => { el._jumpRaf = 0; if (el._jumpMark) el._jumpMark(); });
+  }, { passive: true });
 
   /**
    * 到价提醒的快捷档位：按现价上下百分之几填好价格和方向。不重建页面（输入框正带着焦点、键盘开着），只改输入框和高亮。
